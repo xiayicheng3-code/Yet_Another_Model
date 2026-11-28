@@ -1,0 +1,191 @@
+"""Tensorized Engram (TN-gram, arXiv:2606.08347) in JAX/Flax.
+
+Computes multi-order suffix n-gram memory (n = 2..N) via shared Canonical Polyadic
+(CP) token-position factor tables A_1..A_N and order-absorption vectors w_1..w_{N-2},
+avoiding hash collisions while sharing latents across nested n-grams.
+
+Key TPU / numerics features:
+  1. Unit-scale initialization of A_k and w_k + FP32 Hadamard products & RMSNorm
+     prevent BF16 underflow on 5-way products.
+  2. Token-only precomputation (`precompute`) runs ONCE in parallel over `[B, T]`
+     before the chunk-128 recurrent scan, leaving only a cheap scalar gate + 4-tap
+     depthwise conv inside the scan loop.
+  3. Zero-initialized M_V ensures TN-gram starts as an exact identity residual.
+"""
+
+from __future__ import annotations
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+
+from yam.config import YAMConfig
+from yam.nn_ops import causal_conv1d_short, identity_conv_init
+
+
+def _order_absorb_init(key: jax.Array, shape: tuple[int, ...], dtype=jnp.float32) -> jax.Array:
+  """Initialize order-absorption vectors near 1.0 with slight noise for diversity."""
+  return jnp.ones(shape, dtype=dtype) + 0.05 * jax.random.normal(key, shape, dtype=dtype)
+
+
+class TNGramMemory(nn.Module):
+  """Shared CP-factorized n-gram tables and absorbed K/V projections.
+
+  Run once in parallel over `[B, T]` before the recurrent chunk scan.
+  """
+
+  cfg: YAMConfig
+
+  @nn.compact
+  def __call__(
+      self,
+      input_ids: jax.Array,
+      prev_token_ids: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Precompute context-independent TN-gram Keys and Values for all injection layers.
+
+    Args:
+      input_ids: Integer token IDs `[B, T]`.
+      prev_token_ids: Optional `[B, N-1]` history of immediately preceding token IDs
+        (for single-token autoregressive decoding). If None, padded with `pad_id = V`.
+
+    Returns:
+      Tuple `(k_all, v_all, next_token_ids)`:
+        - `k_all`: `[n_inject, B, T, d_model]` in `cfg.dtype`
+        - `v_all`: `[n_inject, B, T, d_model]` in `cfg.dtype`
+        - `next_token_ids`: `[B, N-1]` trailing token IDs for incremental decoding
+    """
+    n_order = self.cfg.tn_gram_max_order
+    rank = self.cfg.tn_gram_rank
+    vocab_size = self.cfg.vocab_size
+    pad_id = vocab_size  # Dedicated BOS/left-pad row at index V
+    n_inject = len(self.cfg.tn_gram_layers)
+    d_model = self.cfg.d_model
+    dtype = self.cfg.dtype
+
+    # Shared CP token-position factors A_1..A_N (oldest -> newest).
+    # Unit-std init prevents 5-way Hadamard product underflow!
+    factors = self.param(
+        "factors",
+        nn.initializers.normal(stddev=1.0),
+        (n_order, vocab_size + 1, rank),
+        jnp.float32,
+    )
+    # Order-absorption vectors w_1..w_{N-2} for orders n = 2..N-1
+    order_absorb = self.param(
+        "order_absorb",
+        _order_absorb_init,
+        (max(n_order - 2, 0), rank),
+        jnp.float32,
+    )
+    # Learnable per-order log-scales l_2..l_N (s_n = exp(l_n))
+    log_scales = self.param(
+        "log_scales",
+        nn.initializers.zeros,
+        (n_order - 1,),
+        jnp.float32,
+    )
+
+    concat_dim = (n_order - 1) * rank
+    m_k = self.param(
+        "m_k",
+        nn.initializers.lecun_normal(),
+        (n_inject, concat_dim, d_model),
+        jnp.float32,
+    )
+    # Zero-init M_V so TN-gram starts as an exact identity perturbation.
+    m_v = self.param(
+        "m_v",
+        nn.initializers.zeros,
+        (n_inject, concat_dim, d_model),
+        jnp.float32,
+    )
+
+    bsz, seq_len = input_ids.shape
+    pad_len = n_order - 1
+    if prev_token_ids is None:
+      prev_token_ids = jnp.full((bsz, pad_len), pad_id, dtype=input_ids.dtype)
+
+    padded = jnp.concatenate([prev_token_ids, input_ids], axis=1)  # [B, T + N - 1]
+    next_token_ids = padded[:, -pad_len:]
+
+    # Gather token-position factors in FP32 to prevent multi-way product underflow.
+    # f_list[k] corresponds to A_{k+1}[x_{t - (N-1-k)}], from oldest (k=0) to newest (k=N-1).
+    f_list = []
+    for k in range(n_order):
+      tok_k = padded[:, k : k + seq_len]  # [B, T]
+      f_list.append(factors[k, tok_k].astype(jnp.float32))  # [B, T, R]
+
+    # Prefix products of order-absorption vectors:
+    # pref[m] = w_0 * ... * w_{m-1} (with pref[0] = 1).
+    pref = [jnp.ones((1, 1, rank), dtype=jnp.float32)]
+    for m in range(n_order - 2):
+      pref.append(pref[-1] * order_absorb[m][None, None, :].astype(jnp.float32))
+
+    # Suffix products of token factors:
+    # suf_n = f_{N-n} * ... * f_{N-1} for n = 2..N.
+    suf = f_list[n_order - 1]  # newest token f_{N-1}
+    e_orders = []
+    eps = self.cfg.rms_norm_eps
+    for n in range(2, n_order + 1):
+      suf = f_list[n_order - n] * suf  # [B, T, R] in FP32
+      b_n = pref[n_order - n] * suf  # Eq. (9) in arXiv:2606.08347
+      inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(b_n), axis=-1, keepdims=True) + eps)
+      scale_n = jnp.exp(log_scales[n - 2].astype(jnp.float32))
+      e_n = (scale_n * b_n * inv_rms).astype(dtype)  # Eq. (10)
+      e_orders.append(e_n)
+
+    e_concat = jnp.concatenate(e_orders, axis=-1)  # [B, T, (N-1)*R]
+
+    # Absorbed Key/Value projections across all injection layers (Eq. 12).
+    k_all = jnp.einsum("btc,ncd->nbtd", e_concat, m_k.astype(dtype))
+    v_all = jnp.einsum("btc,ncd->nbtd", e_concat, m_v.astype(dtype))
+    return k_all, v_all, next_token_ids
+
+
+class TNGramGate(nn.Module):
+  """Per-layer context-aware gating + 4-tap depthwise causal conv for TN-gram."""
+
+  cfg: YAMConfig
+
+  @nn.compact
+  def __call__(
+      self,
+      h: jax.Array,
+      k_tn: jax.Array,
+      v_tn: jax.Array,
+      prev_conv_state: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Filter precomputed TN-gram values using the layer's current hidden state.
+
+    Args:
+      h: Current hidden state `[B, T, d_model]`.
+      k_tn: Precomputed TN-gram keys `[B, T, d_model]`.
+      v_tn: Precomputed TN-gram values `[B, T, d_model]`.
+      prev_conv_state: Optional `[B, K-1, d_model]` conv history from previous chunk.
+
+    Returns:
+      Tuple `(delta, next_conv_state)` where `delta` has shape `[B, T, d_model]`.
+    """
+    d_model = self.cfg.d_model
+    eps = self.cfg.rms_norm_eps
+    conv_w = self.param(
+        "conv_weight",
+        identity_conv_init,
+        (self.cfg.tn_gram_conv_kernel, d_model),
+        jnp.float32,
+    )
+
+    h_f32 = h.astype(jnp.float32)
+    k_f32 = k_tn.astype(jnp.float32)
+    h_norm = h_f32 * jax.lax.rsqrt(jnp.mean(jnp.square(h_f32), axis=-1, keepdims=True) + eps)
+    k_norm = k_f32 * jax.lax.rsqrt(jnp.mean(jnp.square(k_f32), axis=-1, keepdims=True) + eps)
+
+    # Eq. (5) scalar context gate in FP32
+    gate_logit = jnp.sum(h_norm * k_norm, axis=-1, keepdims=True) / jnp.sqrt(float(d_model))
+    alpha = jax.nn.sigmoid(gate_logit)
+    gated = (alpha * v_tn.astype(jnp.float32)).astype(h.dtype)
+
+    conv_out, next_conv_state = causal_conv1d_short(gated, conv_w, prev_conv_state)
+    delta = gated + jax.nn.silu(conv_out)
+    return delta, next_conv_state

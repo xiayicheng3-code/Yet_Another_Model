@@ -1,0 +1,195 @@
+"""Model and training configurations for Yet Another Model (YAM)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import jax.numpy as jnp
+
+
+@dataclass(frozen=True)
+class YAMConfig:
+  """Architecture configuration for YAM.
+
+  Default configuration targets ~408M dense backbone + ~399M TN-gram (~807M total)
+  with GPT-2 padded vocabulary (50,304) and T=2048 (16 chunks of 128) for
+  Kaggle TPU v5e-8.
+  """
+
+  # Vocabulary and sequence geometry
+  vocab_size: int = 50_304
+  seq_len: int = 2048
+  chunk_size: int = 128  # Exact sliding-window size W and parallel chunk size
+
+  # Backbone depth/width (8 AttnRes blocks x 3 layers; blocks 0..6 write global KV,
+  # block 7 is the parallel coda block outside the recurrent cycle).
+  d_model: int = 1024
+  n_layers: int = 24
+  n_blocks: int = 8
+  drop_last_block_from_kv: bool = True
+
+  # Per-layer GQA + Joint Softmax (Local SWA-128 + Global <= t-128)
+  n_heads: int = 16
+  n_kv_heads: int = 4
+  head_dim: int = 128
+  rope_fraction: float = 0.25
+  rope_theta: float = 10_000.0
+  kv_conv_kernel: int = 4  # Inkling 4-tap causal depthwise KV conv
+  attn_gate_mode: Literal["head", "elementwise"] = "head"
+
+  # Dense SwiGLU FFN
+  d_ff: int = 3072
+
+  # Unified Global TPA KV Writer (varying AttnRes mix per rank -> per-layer GQA)
+  tpa_rank_k: int = 8
+  tpa_rank_v: int = 8
+  attnres_kv_noise_std: float = 0.1  # Scaled by 1/sqrt(d_model) so logit std ~0.1
+  kv_hop_gamma: float = 1.0  # 1.0 = exact full BPTT; <1.0 = exponential hop damping
+
+  # Tensorized Engram (TN-gram, arXiv:2606.08347)
+  use_tn_gram: bool = True
+  tn_gram_max_order: int = 5  # Suffix 2-, 3-, 4-, 5-grams
+  tn_gram_rank: int = 1536  # 5 * 50,304 * 1,536 = 386.3M + 12.6M M_K/M_V = ~399M
+  tn_gram_layers: tuple[int, ...] = (1,)  # Injection layer indices (0-based)
+  tn_gram_conv_kernel: int = 4
+
+  # Embeddings & numerics
+  tie_embeddings: bool = True
+  rms_norm_eps: float = 1e-6
+  dtype_str: Literal["bfloat16", "float32"] = "bfloat16"
+
+  # Execution backend knobs
+  attn_backend: Literal["online_einsum", "splash"] = "online_einsum"
+  splash_interpret: bool = False
+  use_custom_vjp_scan: bool = True
+  remat_coda_layers: bool = True
+
+  def __post_init__(self) -> None:
+    if self.n_layers % self.n_blocks != 0:
+      raise ValueError(
+          f"n_layers ({self.n_layers}) must be divisible by n_blocks ({self.n_blocks})"
+      )
+    if self.seq_len % self.chunk_size != 0:
+      raise ValueError(
+          f"seq_len ({self.seq_len}) must be divisible by chunk_size ({self.chunk_size})"
+      )
+    if self.n_heads % self.n_kv_heads != 0:
+      raise ValueError(
+          f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
+      )
+    rot_dim = int(self.head_dim * self.rope_fraction)
+    if rot_dim % 2 != 0:
+      raise ValueError(
+          f"head_dim * rope_fraction ({rot_dim}) must be even for RoPE"
+      )
+    if self.drop_last_block_from_kv and self.n_blocks < 2:
+      raise ValueError("drop_last_block_from_kv=True requires n_blocks >= 2")
+    if self.use_tn_gram and self.tn_gram_max_order < 2:
+      raise ValueError("tn_gram_max_order must be >= 2")
+    for l_idx in self.tn_gram_layers:
+      if not (0 <= l_idx < self.n_layers):
+        raise ValueError(f"tn_gram layer index {l_idx} out of range [0, {self.n_layers})")
+
+  @property
+  def dtype(self) -> jnp.dtype:
+    return jnp.bfloat16 if self.dtype_str == "bfloat16" else jnp.float32
+
+  @property
+  def layers_per_block(self) -> int:
+    return self.n_layers // self.n_blocks
+
+  @property
+  def n_write_blocks(self) -> int:
+    """Number of AttnRes blocks participating in the recurrent global-KV trunk."""
+    return self.n_blocks - 1 if self.drop_last_block_from_kv else self.n_blocks
+
+  @property
+  def n_write_layers(self) -> int:
+    """Number of layers inside the chunk-128 recurrent trunk."""
+    return self.n_write_blocks * self.layers_per_block
+
+  @property
+  def n_coda_layers(self) -> int:
+    """Number of layers in the parallel coda block outside the recurrent cycle."""
+    return self.n_layers - self.n_write_layers
+
+  @property
+  def n_kv_sources(self) -> int:
+    """Number of Block AttnRes states fed into the Global TPA KV Writer (emb + write blocks)."""
+    return self.n_write_blocks + 1
+
+  @property
+  def n_chunks(self) -> int:
+    return self.seq_len // self.chunk_size
+
+  @property
+  def rotary_dim(self) -> int:
+    return int(self.head_dim * self.rope_fraction)
+
+  @property
+  def kv_groups(self) -> int:
+    return self.n_heads // self.n_kv_heads
+
+  @classmethod
+  def default_800m(cls, **overrides) -> "YAMConfig":
+    """~408M dense backbone + ~399M TN-gram for Kaggle TPU v5e-8."""
+    return cls(**overrides)
+
+  @classmethod
+  def tiny_for_test(cls, **overrides) -> "YAMConfig":
+    """Fast CPU-friendly config exercising every architectural component."""
+    defaults = dict(
+        vocab_size=256,
+        seq_len=32,
+        chunk_size=8,
+        d_model=64,
+        n_layers=6,
+        n_blocks=3,  # 2 layers/block -> blocks 0..1 recurrent (4L), block 2 coda (2L)
+        n_heads=4,
+        n_kv_heads=2,
+        head_dim=16,
+        rope_fraction=0.25,  # 4 rotary dims (2 pairs)
+        kv_conv_kernel=4,
+        d_ff=128,
+        tpa_rank_k=4,
+        tpa_rank_v=4,
+        use_tn_gram=True,
+        tn_gram_max_order=5,
+        tn_gram_rank=32,
+        tn_gram_layers=(1,),
+        tn_gram_conv_kernel=4,
+        dtype_str="float32",
+        attn_backend="online_einsum",
+        use_custom_vjp_scan=True,
+        remat_coda_layers=False,
+    )
+    defaults.update(overrides)
+    return cls(**defaults)
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+  """Training hyperparameters tuned for Kaggle TPU v5e-8 (8 x 16 GB HBM, ZeRO-1)."""
+
+  batch_size_per_device: int = 8  # Global batch = 64 seqs * 2048 = 131,072 tok/microstep
+  grad_accum_steps: int = 2  # Effective batch = 262,144 tokens/step
+  total_steps: int = 20_000
+  warmup_steps: int = 500
+  decay_steps: int = 2_000  # WSD cooldown phase
+
+  # Optimizer learning rates (Muon on 2D matrices, AdamW on embeddings/norms, higher LR on TN-gram)
+  muon_lr: float = 1e-3
+  adamw_lr: float = 3e-4
+  tn_gram_lr: float = 1e-3  # ~3.3x AdamW LR for sparse n-gram CP tables
+  min_lr_ratio: float = 0.1
+
+  muon_weight_decay: float = 0.01
+  adamw_weight_decay: float = 0.01
+  muon_consistent_rms: float = 0.2
+  grad_clip_norm: float = 1.0
+
+  seed: int = 42
+  log_every: int = 10
+  ckpt_every: int = 1000
+  ckpt_dir: str = "checkpoints/yam_800m"

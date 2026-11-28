@@ -1,0 +1,750 @@
+"""Build a self-contained Kaggle TPU v5e-8 Jupyter notebook from the tested `yam/` package.
+
+Cell 1 (index 0) contains ALL hyperparameters and run settings.
+Subsequent cells inline the exact tested `yam/` source modules with inter-module
+`from yam.* import ...` statements stripped, followed by model inspection,
+data loading (`synthetic`, memmapped `.bin`, or streaming HF + tiktoken),
+ZeRO-1 training + Orbax checkpointing + Run-1 KV gradient diagnostics, and
+a FlashTPA single-token decode check.
+
+Usage:
+  python scripts/build_kaggle_notebook.py
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import re
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+YAM_DIR = REPO_ROOT / "yam"
+OUT_PATH = REPO_ROOT / "notebooks" / "yam_kaggle_tpu_v5e8.ipynb"
+
+
+def _strip_yam_imports(src: str) -> str:
+  """Remove `from yam... import ...` and `from __future__ import annotations` from module source."""
+  tree = ast.parse(src)
+  lines = src.splitlines()
+  remove_lines: set[int] = set()
+
+  for node in ast.walk(tree):
+    if isinstance(node, ast.ImportFrom):
+      mod = node.module or ""
+      if mod.startswith("yam") or mod == "__future__":
+        assert node.end_lineno is not None
+        for ln in range(node.lineno, node.end_lineno + 1):
+          remove_lines.add(ln)
+    elif isinstance(node, ast.Import):
+      if any(alias.name.startswith("yam") for alias in node.names):
+        assert node.end_lineno is not None
+        for ln in range(node.lineno, node.end_lineno + 1):
+          remove_lines.add(ln)
+
+  kept = [line for idx, line in enumerate(lines, start=1) if idx not in remove_lines]
+  cleaned = "\n".join(kept)
+  # Collapse excessive blank lines left by removed imports
+  cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+  return cleaned
+
+
+def _code_cell(source: str, cell_id: str) -> dict:
+  lines = source.rstrip("\n").splitlines(keepends=True)
+  if lines and not lines[-1].endswith("\n"):
+    lines[-1] = lines[-1]
+  return {
+      "cell_type": "code",
+      "id": cell_id,
+      "metadata": {},
+      "execution_count": None,
+      "outputs": [],
+      "source": lines,
+  }
+
+
+def _md_cell(source: str, cell_id: str) -> dict:
+  lines = source.rstrip("\n").splitlines(keepends=True)
+  return {
+      "cell_type": "markdown",
+      "id": cell_id,
+      "metadata": {},
+      "source": lines,
+  }
+
+
+CELL_0_HYPERPARAMS = '''\
+# =============================================================================
+# CELL 1: ALL HYPERPARAMETERS & RUN CONFIGURATION (Edit ONLY this cell!)
+# =============================================================================
+# Yet Another Model (YAM): Chunk-128 Recurrent Unified TPA-KV Transformer
+#   - Block Attention Residuals (Kimi, arXiv:2603.15031)
+#   - Unified per-token TPA KV Writer (R_K=R_V=8 -> per-layer GQA 16/4, d_h=128)
+#   - Joint Softmax (Local SWA-128 + Global <= t-128) + Partial RoPE 0.25 + Output Gate
+#   - Inkling 4-tap Causal KV Conv + Parallel Coda Block (Block 7 outside scan)
+#   - Tensorized Engram (TN-gram, order 5, ~399M) + ~408M Dense SwiGLU Backbone
+#   - ZeRO-1 (Replicated BF16 weights + Sharded FP32 Master/Muon/AdamW) for TPU v5e-8
+
+# Set True for a fast (~15s) tiny-model sanity check before a full 800M TPU run.
+QUICK_TINY_TEST = False
+
+# --- 1. Architecture (~408M dense backbone + ~399M TN-gram = ~807M total) ---
+VOCAB_SIZE = 50_304             # GPT-2 (50,257) padded to multiple of 128
+SEQ_LEN = 2048                  # 16 chunks of CHUNK_SIZE=128
+CHUNK_SIZE = 128                # Exact sliding-window size W and parallel chunk size
+
+D_MODEL = 1024
+N_LAYERS = 24
+N_BLOCKS = 8                    # 8 AttnRes blocks x 3 layers/block
+DROP_LAST_BLOCK_FROM_KV = True  # Blocks 0..6 (21L) write global KV; Block 7 (3L) is parallel coda
+
+N_HEADS = 16                    # Query heads (GQA 4:1 -> 512 FLOPs/byte > 240 v5e ridge)
+N_KV_HEADS = 4                  # Per-layer GQA KV heads
+HEAD_DIM = 128                  # TPU v5e MXU / Splash Attention sweet spot
+ROPE_FRACTION = 0.25            # 32 rotary dims (16 pairs) shared by SWA & TPA
+ROPE_THETA = 10_000.0
+KV_CONV_KERNEL = 4              # Inkling 4-tap causal depthwise KV conv
+ATTN_GATE_MODE = "head"         # "head" (per-head sigmoid) or "elementwise"
+D_FF = 3072                     # Dense SwiGLU intermediate dim (3x d_model)
+
+TPA_RANK_K = 8                  # Unified global TPA key rank
+TPA_RANK_V = 8                  # Unified global TPA value rank
+ATTNRES_KV_NOISE_STD = 0.1      # Gentle symmetry-breaking noise (scaled by 1/sqrt(d_model))
+KV_HOP_GAMMA = 1.0              # 1.0 = exact full BPTT (Run 1); try 0.85 if kv_g0/gL blows up
+
+USE_TN_GRAM = True              # Tensorized Engram (arXiv:2606.08347)
+TN_GRAM_MAX_ORDER = 5           # Suffix 2-, 3-, 4-, 5-grams
+TN_GRAM_RANK = 1536             # 5 * 50,305 * 1,536 = 386.3M + 12.6M M_K/M_V = ~399M
+TN_GRAM_LAYERS = (1,)           # Layer indices (0-based) receiving TN-gram memory
+TN_GRAM_CONV_KERNEL = 4
+
+TIE_EMBEDDINGS = True
+DTYPE = "bfloat16"              # "bfloat16" on TPU v5e-8 ("float32" for CPU debugging)
+ATTN_BACKEND = "online_einsum"  # "online_einsum" (zero KV copy) or "splash" (TPU Pallas Splash)
+USE_CUSTOM_VJP_SCAN = True      # Memory-safe O(1)-KV-buffer reverse scan
+REMAT_CODA_LAYERS = True        # Activation checkpointing on parallel coda block
+
+# --- 2. Training & Optimizer (Muon + AdamW + High-LR TN-gram AdamW) ---
+BATCH_SIZE_PER_DEVICE = 8       # 8 chips x 8 = 64 seqs/microstep = 131,072 tok/microstep
+GRAD_ACCUM_STEPS = 2            # Effective batch = 262,144 tokens/step
+TOTAL_STEPS = 20_000            # ~5.24B tokens at 262k tok/step
+WARMUP_STEPS = 500
+DECAY_STEPS = 2_000             # WSD cosine cooldown length
+
+MUON_LR = 1e-3                  # 2D & batched-3D hidden projection matrices
+ADAMW_LR = 3e-4                 # Embeddings, norms, AttnRes pseudo-queries, conv taps
+TN_GRAM_LR = 1e-3               # ~3.3x AdamW LR with 0 weight decay for sparse CP tables
+MIN_LR_RATIO = 0.1
+MUON_WEIGHT_DECAY = 0.01
+ADAMW_WEIGHT_DECAY = 0.01
+MUON_CONSISTENT_RMS = 0.2
+GRAD_CLIP_NORM = 1.0
+SEED = 42
+
+# --- 3. Data, Evaluation, Checkpointing & Environment ---
+# DATA_MODE options:
+#   "synthetic" -> random tokens (zero-setup throughput & HBM benchmark)
+#   "bin"       -> memmapped uint16/uint32 token file (e.g. FineWeb GPT-2 .bin on Kaggle)
+#   "hf_stream" -> streaming HuggingFace dataset tokenized on CPU via tiktoken (gpt2)
+DATA_MODE = "synthetic"
+TRAIN_BIN_PATH = "/kaggle/input/fineweb-edu-gpt2/train.bin"
+VAL_BIN_PATH = None             # Optional path to validation .bin file
+TOKEN_DTYPE = "uint16"          # "uint16" (GPT-2) or "uint32"
+
+HF_DATASET_NAME = "HuggingFaceFW/fineweb-edu"
+HF_DATASET_CONFIG = "sample-10BT"
+HF_DATASET_SPLIT = "train"
+HF_TEXT_FIELD = "text"
+
+LOG_EVERY = 10
+EVAL_EVERY = 500                # Only runs if VAL_BIN_PATH is set (or synthetic val check)
+EVAL_STEPS = 10
+
+CKPT_DIR = "/kaggle/working/checkpoints/yam_800m"
+CKPT_EVERY = 1000               # Set 0 to disable periodic checkpointing
+RESUME_CKPT_PATH = None         # Set to checkpoint dir (e.g. ".../step_5000") to resume
+
+RUN_DECODE_SANITY_CHECK = True  # Run compact FlashTPA single-token decode check at end
+AUTO_INSTALL_DEPS = False       # Set True if Kaggle image needs newer optax for Muon
+
+# Optional tiny override for fast smoke verification
+if QUICK_TINY_TEST:
+  VOCAB_SIZE = 256
+  SEQ_LEN = 32
+  CHUNK_SIZE = 8
+  D_MODEL = 64
+  N_LAYERS = 6
+  N_BLOCKS = 3
+  N_HEADS = 4
+  N_KV_HEADS = 2
+  HEAD_DIM = 16
+  D_FF = 128
+  TPA_RANK_K = 4
+  TPA_RANK_V = 4
+  TN_GRAM_RANK = 32
+  TN_GRAM_LAYERS = (1,)
+  DTYPE = "float32"
+  REMAT_CODA_LAYERS = False
+  BATCH_SIZE_PER_DEVICE = 2
+  GRAD_ACCUM_STEPS = 1
+  TOTAL_STEPS = 5
+  WARMUP_STEPS = 1
+  DECAY_STEPS = 1
+  LOG_EVERY = 1
+  CKPT_EVERY = 0
+'''
+
+
+CELL_ENV_AND_CONFIG = '''\
+# =============================================================================
+# CELL 2: Environment, TPU v5e-8 Check, Imports & Config Dataclasses
+# =============================================================================
+from __future__ import annotations
+
+import inspect
+import math
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from functools import lru_cache, partial
+from pathlib import Path
+from typing import Any, Literal, NamedTuple
+
+import numpy as np
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+import flax
+import flax.linen as nn
+import optax
+
+if AUTO_INSTALL_DEPS and not hasattr(optax.contrib, "muon"):
+  print("Upgrading optax for optax.contrib.muon...", flush=True)
+  subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "optax"])
+  import importlib
+  importlib.reload(optax)
+
+assert hasattr(optax.contrib, "muon"), (
+    "optax.contrib.muon not found. Set AUTO_INSTALL_DEPS = True in Cell 1 or run "
+    "`!pip install -q -U optax` and restart kernel."
+)
+
+print(f"JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}")
+print(f"Devices ({jax.device_count()}): {jax.devices()}")
+
+
+def print_tpu_hbm(tag: str = "") -> None:
+  """Print live HBM usage on device 0 when running on TPU/GPU."""
+  dev = jax.devices()[0]
+  if hasattr(dev, "memory_stats"):
+    stats = dev.memory_stats()
+    if stats:
+      used = stats.get("bytes_in_use", 0) / (1024**3)
+      peak = stats.get("peak_bytes_in_use", 0) / (1024**3)
+      limit = stats.get("bytes_limit", 0) / (1024**3)
+      prefix = f"[{tag}] " if tag else ""
+      print(f"{prefix}Device 0 HBM: {used:.2f} GiB in use | {peak:.2f} GiB peak | {limit:.2f} GiB limit")
+
+
+'''
+
+
+CELL_CONFIG_INSTANTIATION = '''\
+model_cfg = YAMConfig(
+    vocab_size=VOCAB_SIZE,
+    seq_len=SEQ_LEN,
+    chunk_size=CHUNK_SIZE,
+    d_model=D_MODEL,
+    n_layers=N_LAYERS,
+    n_blocks=N_BLOCKS,
+    drop_last_block_from_kv=DROP_LAST_BLOCK_FROM_KV,
+    n_heads=N_HEADS,
+    n_kv_heads=N_KV_HEADS,
+    head_dim=HEAD_DIM,
+    rope_fraction=ROPE_FRACTION,
+    rope_theta=ROPE_THETA,
+    kv_conv_kernel=KV_CONV_KERNEL,
+    attn_gate_mode=ATTN_GATE_MODE,
+    d_ff=D_FF,
+    tpa_rank_k=TPA_RANK_K,
+    tpa_rank_v=TPA_RANK_V,
+    attnres_kv_noise_std=ATTNRES_KV_NOISE_STD,
+    kv_hop_gamma=KV_HOP_GAMMA,
+    use_tn_gram=USE_TN_GRAM,
+    tn_gram_max_order=TN_GRAM_MAX_ORDER,
+    tn_gram_rank=TN_GRAM_RANK,
+    tn_gram_layers=tuple(TN_GRAM_LAYERS),
+    tn_gram_conv_kernel=TN_GRAM_CONV_KERNEL,
+    tie_embeddings=TIE_EMBEDDINGS,
+    dtype_str=DTYPE,
+    attn_backend=ATTN_BACKEND,
+    use_custom_vjp_scan=USE_CUSTOM_VJP_SCAN,
+    remat_coda_layers=REMAT_CODA_LAYERS,
+)
+
+train_cfg = TrainConfig(
+    batch_size_per_device=BATCH_SIZE_PER_DEVICE,
+    grad_accum_steps=GRAD_ACCUM_STEPS,
+    total_steps=TOTAL_STEPS,
+    warmup_steps=WARMUP_STEPS,
+    decay_steps=DECAY_STEPS,
+    muon_lr=MUON_LR,
+    adamw_lr=ADAMW_LR,
+    tn_gram_lr=TN_GRAM_LR,
+    min_lr_ratio=MIN_LR_RATIO,
+    muon_weight_decay=MUON_WEIGHT_DECAY,
+    adamw_weight_decay=ADAMW_WEIGHT_DECAY,
+    muon_consistent_rms=MUON_CONSISTENT_RMS,
+    grad_clip_norm=GRAD_CLIP_NORM,
+    seed=SEED,
+    log_every=LOG_EVERY,
+    ckpt_every=CKPT_EVERY,
+    ckpt_dir=CKPT_DIR,
+)
+
+print("Config validated:", model_cfg)
+'''
+
+
+CELL_INSPECT = '''\
+# =============================================================================
+# CELL 9: Zero-RAM Parameter Breakdown & TPU v5e-8 HBM Budget Check
+# =============================================================================
+_dummy_model = YAMModel(model_cfg)
+_dummy_ids = jax.ShapeDtypeStruct((1, model_cfg.seq_len), jnp.int32)
+_param_shapes = jax.eval_shape(_dummy_model.init, jax.random.PRNGKey(0), _dummy_ids)["params"]
+_counts = count_parameters(_param_shapes)
+_hbm = estimate_hbm_bytes(
+    model_cfg,
+    batch_size_per_device=train_cfg.batch_size_per_device,
+    n_devices=max(jax.device_count(), 1),
+)
+
+print("=== Parameter Breakdown ===")
+for _k, _v in _counts.items():
+  print(f"  {_k:20s}: {_v:>13,d} ({_v / 1e6:7.2f} M)")
+
+print(f"\\n=== KV Cache & HBM Estimate ({jax.device_count()} device(s), B/dev={train_cfg.batch_size_per_device}) ===")
+print(f"  Standard GQA KV cache   : {_hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
+print(f"  Compact TPA KV cache    : {_hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
+print(f"  KV compression ratio    : {_hbm['kv_compression_ratio']:.2f}x")
+print(f"  Replicated BF16 weights : {_hbm['replicated_bf16_gib']:.2f} GiB / chip")
+print(f"  Sharded FP32 master     : {_hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
+print(f"  Sharded FP32 opt state  : {_hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")
+print(f"  Static HBM total        : {_hbm['static_total_gib']:.2f} GiB / chip")
+print(f"  Global KV (fwd + bwd)   : {_hbm['global_kv_fwd_bwd_gib']:.2f} GiB / chip")
+print(f"  Chunk boundary states   : {_hbm['boundary_states_gib']:.2f} GiB / chip")
+print(f"  Total before chunk acts : {_hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB")
+'''
+
+
+CELL_EVAL_AND_CKPT = '''\
+# =============================================================================
+# Validation Step & Orbax Sharded Checkpoint Save / Restore Helpers
+# =============================================================================
+def make_eval_step(model_cfg: YAMConfig, mesh: Mesh, param_shardings: Any):
+  """Compiled ZeRO-1 validation loss step (replicates BF16 weights once)."""
+  replicated = NamedSharding(mesh, P())
+  batch_sharding = NamedSharding(mesh, P("data", None))
+  model = YAMModel(model_cfg)
+
+  def _eval(params_fp32, input_ids, targets):
+    params_compute = jax.tree.map(
+        lambda x: jax.lax.with_sharding_constraint(
+            x.astype(model_cfg.dtype) if x.size > 65_536 else x.astype(jnp.float32),
+            replicated,
+        ),
+        params_fp32,
+    )
+    logits = model.apply({"params": params_compute}, input_ids)
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    nll = -jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
+    return jnp.mean(nll)
+
+  return jax.jit(
+      _eval,
+      in_shardings=(param_shardings, batch_sharding, batch_sharding),
+      out_shardings=replicated,
+  )
+
+
+def save_checkpoint(ckpt_dir: str, step: int, params: Any, opt_state: Any) -> Path:
+  """Save ZeRO-1 sharded params & optimizer state with Orbax."""
+  import orbax.checkpoint as ocp
+
+  out_dir = (Path(ckpt_dir) / f"step_{step:06d}").resolve()
+  out_dir.parent.mkdir(parents=True, exist_ok=True)
+  ckptr = ocp.StandardCheckpointer()
+  ckptr.save(out_dir, {"step": jnp.array(step, dtype=jnp.int32), "params": params, "opt_state": opt_state})
+  ckptr.wait_until_finished()
+  return out_dir
+
+
+def restore_checkpoint(ckpt_path: str, step: jax.Array, params: Any, opt_state: Any):
+  """Restore ZeRO-1 sharded checkpoint directly into target shardings via Orbax."""
+  import orbax.checkpoint as ocp
+
+  ckptr = ocp.StandardCheckpointer()
+  target = {"step": step, "params": params, "opt_state": opt_state}
+  restored = ckptr.restore(Path(ckpt_path).resolve(), target=target)
+  return restored["step"], restored["params"], restored["opt_state"]
+'''
+
+
+CELL_DATA = '''\
+# =============================================================================
+# CELL 10: Data Pipeline (synthetic | memmapped .bin | HF streaming + tiktoken)
+# =============================================================================
+class DataPipeline:
+  """Unified token batcher supporting synthetic, memmapped .bin, and HF streaming."""
+
+  def __init__(
+      self,
+      mode: str,
+      vocab_size: int,
+      seq_len: int,
+      bin_path: str | None = None,
+      token_dtype: str = "uint16",
+      hf_name: str = "HuggingFaceFW/fineweb-edu",
+      hf_config: str | None = "sample-10BT",
+      hf_split: str = "train",
+      hf_text_field: str = "text",
+      seed: int = 42,
+  ):
+    self.mode = mode
+    self.vocab_size = vocab_size
+    self.seq_len = seq_len
+    self.rng = np.random.default_rng(seed)
+    self.tokens = None
+    self._hf_iter = None
+    self._tok_buf: list[int] = []
+    self._enc = None
+    self._hf_text_field = hf_text_field
+
+    if mode == "bin":
+      assert bin_path is not None and Path(bin_path).exists(), f"Binary file not found: {bin_path}"
+      dt = np.uint16 if token_dtype == "uint16" else np.uint32
+      self.tokens = np.memmap(bin_path, dtype=dt, mode="r")
+      assert len(self.tokens) > seq_len + 1, f"Token file too small: {len(self.tokens)}"
+      print(f"Loaded memmapped token stream: {bin_path} ({len(self.tokens):,} tokens)")
+    elif mode == "hf_stream":
+      import tiktoken
+      from datasets import load_dataset
+
+      self._enc = tiktoken.get_encoding("gpt2")
+      self._eot = self._enc.eot_token
+      ds = load_dataset(hf_name, hf_config, split=hf_split, streaming=True)
+      self._hf_iter = iter(ds)
+      print(f"Streaming HF dataset: {hf_name} ({hf_config}/{hf_split}) with tiktoken gpt2")
+    elif mode == "synthetic":
+      print("Using synthetic random token stream (throughput / HBM benchmark mode).")
+    else:
+      raise ValueError(f"Unknown DATA_MODE: {mode}")
+
+  def _next_hf_seq(self) -> np.ndarray:
+    need = self.seq_len + 1
+    while len(self._tok_buf) < need:
+      row = next(self._hf_iter)
+      ids = self._enc.encode_ordinary(row[self._hf_text_field])
+      self._tok_buf.extend(ids)
+      self._tok_buf.append(self._eot)
+    seq = np.asarray(self._tok_buf[:need], dtype=np.int32)
+    del self._tok_buf[:self.seq_len]
+    return seq
+
+  def sample_batch(self, grad_accum: int, global_batch: int) -> tuple[np.ndarray, np.ndarray]:
+    total = grad_accum * global_batch
+    if self.mode == "synthetic":
+      arr = self.rng.integers(0, self.vocab_size, size=(total, self.seq_len + 1), dtype=np.int32)
+    elif self.mode == "bin":
+      max_start = len(self.tokens) - self.seq_len - 1
+      starts = self.rng.integers(0, max_start, size=(total,))
+      arr = np.stack([self.tokens[s : s + self.seq_len + 1] for s in starts], axis=0).astype(np.int32)
+    else:
+      arr = np.stack([self._next_hf_seq() for _ in range(total)], axis=0)
+    x = arr[:, :-1].reshape(grad_accum, global_batch, self.seq_len)
+    y = arr[:, 1:].reshape(grad_accum, global_batch, self.seq_len)
+    return x, y
+
+
+train_stream = DataPipeline(
+    mode=DATA_MODE,
+    vocab_size=model_cfg.vocab_size,
+    seq_len=model_cfg.seq_len,
+    bin_path=TRAIN_BIN_PATH if DATA_MODE == "bin" else None,
+    token_dtype=TOKEN_DTYPE,
+    hf_name=HF_DATASET_NAME,
+    hf_config=HF_DATASET_CONFIG,
+    hf_split=HF_DATASET_SPLIT,
+    hf_text_field=HF_TEXT_FIELD,
+    seed=train_cfg.seed,
+)
+
+val_stream = (
+    DataPipeline(
+        mode="bin",
+        vocab_size=model_cfg.vocab_size,
+        seq_len=model_cfg.seq_len,
+        bin_path=VAL_BIN_PATH,
+        token_dtype=TOKEN_DTYPE,
+        seed=train_cfg.seed + 1,
+    )
+    if VAL_BIN_PATH is not None
+    else None
+)
+'''
+
+
+CELL_TRAIN_LOOP = '''\
+# =============================================================================
+# CELL 11: Initialize ZeRO-1 State & Run Training Loop on TPU v5e-8
+# =============================================================================
+mesh = make_data_mesh()
+n_devices = mesh.size
+global_batch = train_cfg.batch_size_per_device * n_devices
+tokens_per_step = train_cfg.grad_accum_steps * global_batch * model_cfg.seq_len
+batch_sharding = NamedSharding(mesh, P(None, "data", None))
+eval_batch_sharding = NamedSharding(mesh, P("data", None))
+
+state, optimizer, state_shardings = init_train_state(model_cfg, train_cfg, mesh)
+step, params, opt_state = state.step, state.params, state.opt_state
+
+if RESUME_CKPT_PATH is not None:
+  step, params, opt_state = restore_checkpoint(RESUME_CKPT_PATH, step, params, opt_state)
+  print(f"Resumed from {RESUME_CKPT_PATH} at step {int(step)}")
+
+print_tpu_hbm("after init")
+train_step = make_train_step(model_cfg, train_cfg, optimizer, mesh, state_shardings)
+eval_step = make_eval_step(model_cfg, mesh, state_shardings[1]) if val_stream is not None else None
+
+history = {"step": [], "loss": [], "grad_norm": [], "kv_grad_ratio": [], "val_step": [], "val_loss": []}
+
+start_step = int(step)
+t0 = time.perf_counter()
+
+for step_i in range(start_step + 1, train_cfg.total_steps + 1):
+  x_np, y_np = train_stream.sample_batch(train_cfg.grad_accum_steps, global_batch)
+  x = jax.device_put(jnp.asarray(x_np), batch_sharding)
+  y = jax.device_put(jnp.asarray(y_np), batch_sharding)
+
+  step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
+
+  is_first = step_i == start_step + 1
+  if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
+    jax.block_until_ready(metrics["loss"])
+    dt = time.perf_counter() - t0
+    n_win = 1 if is_first else (
+        train_cfg.log_every if step_i % train_cfg.log_every == 0 else step_i % train_cfg.log_every
+    )
+    tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
+    loss_val = float(metrics["loss"])
+    gnorm_val = float(metrics["grad_norm"])
+    kv_ratio = float(metrics["kv_grad_ratio"])
+    kv_e = float(metrics["kv_grad_early"])
+    kv_l = float(metrics["kv_grad_late"])
+
+    history["step"].append(step_i)
+    history["loss"].append(loss_val)
+    history["grad_norm"].append(gnorm_val)
+    history["kv_grad_ratio"].append(kv_ratio)
+
+    suffix = " (incl. JIT)" if is_first else ""
+    print(
+        f"step {step_i:6d}/{train_cfg.total_steps} | loss {loss_val:.4f} | "
+        f"gnorm {gnorm_val:.3f} | kv_g0/gL {kv_ratio:.3f} ({kv_e:.2e}/{kv_l:.2e}) | "
+        f"{tok_s:,.0f} tok/s{suffix}",
+        flush=True,
+    )
+    if is_first:
+      print_tpu_hbm("after step 1")
+    t0 = time.perf_counter()
+
+  if eval_step is not None and EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
+    val_losses = []
+    for _ in range(EVAL_STEPS):
+      vx_np, vy_np = val_stream.sample_batch(1, global_batch)
+      vx = jax.device_put(jnp.asarray(vx_np[0]), eval_batch_sharding)
+      vy = jax.device_put(jnp.asarray(vy_np[0]), eval_batch_sharding)
+      val_losses.append(float(eval_step(params, vx, vy)))
+    vloss = float(np.mean(val_losses))
+    history["val_step"].append(step_i)
+    history["val_loss"].append(vloss)
+    print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
+    t0 = time.perf_counter()
+
+  if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
+    saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
+    print(f"  [ckpt] saved -> {saved}", flush=True)
+    t0 = time.perf_counter()
+
+# Optional training curve plot
+try:
+  import matplotlib.pyplot as plt
+
+  fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+  axes[0].plot(history["step"], history["loss"], label="train loss")
+  if history["val_step"]:
+    axes[0].plot(history["val_step"], history["val_loss"], "o-", label="val loss")
+  axes[0].set_title("Cross-Entropy Loss")
+  axes[0].set_xlabel("Step")
+  axes[0].legend()
+  axes[0].grid(True, alpha=0.3)
+
+  axes[1].plot(history["step"], history["kv_grad_ratio"], color="tab:orange")
+  axes[1].set_title("Run-1 Recurrence Stability: ||dKV_chunk0|| / ||dKV_chunk(M-2)||")
+  axes[1].set_xlabel("Step")
+  axes[1].grid(True, alpha=0.3)
+  plt.tight_layout()
+  plt.show()
+except Exception:
+  pass
+'''
+
+
+CELL_DECODE_CHECK = '''\
+# =============================================================================
+# CELL 12: Compact FlashTPA Single-Token Autoregressive Decode Sanity Check
+# =============================================================================
+if RUN_DECODE_SANITY_CHECK:
+  # Replicate params onto device 0 for single-stream decode check
+  _replicated = NamedSharding(mesh, P())
+  _params_decode = jax.tree.map(
+      lambda x: jax.device_put(x.astype(model_cfg.dtype) if x.size > 65_536 else x, _replicated),
+      params,
+  )
+  _prompt_len = min(16, model_cfg.seq_len // 2)
+  _gen_tokens = 16
+  _prompt = jax.random.randint(jax.random.PRNGKey(123), (1, _prompt_len), 0, model_cfg.vocab_size)
+  _cache = init_decode_cache(bsz=1, max_len=_prompt_len + _gen_tokens, cfg=model_cfg)
+  _step_fn = jax.jit(lambda p, tok, c: decode_step(p, tok, c, model_cfg))
+
+  _logits = None
+  for _t in range(_prompt_len):
+    _logits, _cache = _step_fn(_params_decode, _prompt[:, _t : _t + 1], _cache)
+  jax.block_until_ready(_logits)
+
+  _t0 = time.perf_counter()
+  _generated = []
+  for _ in range(_gen_tokens):
+    _next = jnp.argmax(_logits[:, 0, :], axis=-1, keepdims=True).astype(jnp.int32)
+    _generated.append(int(_next[0, 0]))
+    _logits, _cache = _step_fn(_params_decode, _next, _cache)
+  jax.block_until_ready(_logits)
+  _dt = time.perf_counter() - _t0
+  print(f"FlashTPA decode OK: {_gen_tokens} tokens in {_dt:.3f}s ({_gen_tokens / max(_dt, 1e-6):.1f} tok/s)")
+  print("Sampled token IDs:", _generated)
+'''
+
+
+def build_notebook() -> dict:
+  config_body = _strip_yam_imports((YAM_DIR / "config.py").read_text())
+  nn_ops_body = _strip_yam_imports((YAM_DIR / "nn_ops.py").read_text())
+  tn_gram_body = _strip_yam_imports((YAM_DIR / "tn_gram.py").read_text())
+  tpa_kv_body = _strip_yam_imports((YAM_DIR / "tpa_kv.py").read_text())
+  attention_body = _strip_yam_imports((YAM_DIR / "attention.py").read_text())
+  model_body = _strip_yam_imports((YAM_DIR / "model.py").read_text())
+  optim_body = _strip_yam_imports((YAM_DIR / "optim.py").read_text())
+  train_body = _strip_yam_imports((YAM_DIR / "train.py").read_text())
+
+  cells = [
+      # Literal FIRST cell: all hyperparameters!
+      _code_cell(CELL_0_HYPERPARAMS, "cell-01-hyperparams"),
+      _md_cell(
+          "## Yet Another Model (YAM) — Self-Contained Kaggle TPU v5e-8 Notebook\n\n"
+          "All hyperparameters live in **Cell 1** above. Every module below is inlined directly from `yam/`:\n"
+          "1. Environment, TPU check & `YAMConfig` / `TrainConfig`\n"
+          "2. Core ops (`RMSNorm`, Partial RoPE `0.25`, XLA 4-tap causal conv, `block_attn_res`)\n"
+          "3. Tensorized Engram (`TN-gram`, order 5)\n"
+          "4. Unified Global TPA KV Writer (`R_K = R_V = 8` → per-layer GQA)\n"
+          "5. Joint-Softmax GQA Attention (`online_einsum` + TPU Pallas `splash`) & FlashTPA Decode\n"
+          "6. `YAMModel`, memory-safe custom VJP chunk-128 scan, parallel Coda block & `decode_step`\n"
+          "7. Optimizer (`Muon` + `AdamW` + high-LR `TN-gram`) & ZeRO-1 TPU sharding + Orbax checkpointing\n"
+          "8. Zero-RAM parameter & HBM audit, Data pipeline, Training loop, and Decode sanity check",
+          "cell-01b-overview",
+      ),
+      _code_cell(
+          CELL_ENV_AND_CONFIG + "\n" + config_body + "\n\n" + CELL_CONFIG_INSTANTIATION,
+          "cell-02-env-config",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 3: Core Primitives (RMSNorm, Partial RoPE, 4-tap Conv, Block AttnRes)\n"
+          "# =============================================================================\n"
+          + nn_ops_body,
+          "cell-03-nn-ops",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 4: Tensorized Engram (TN-gram, arXiv:2606.08347)\n"
+          "# =============================================================================\n"
+          + tn_gram_body,
+          "cell-04-tn-gram",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 5: Unified Global TPA KV Writer with AttnRes Composition\n"
+          "# =============================================================================\n"
+          + tpa_kv_body,
+          "cell-05-tpa-kv",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 6: Joint-Softmax GQA Attention (online_einsum + Splash) & FlashTPA Decode\n"
+          "# =============================================================================\n"
+          + attention_body,
+          "cell-06-attention",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 7: YAMModel, Memory-Safe Custom VJP Chunk-128 Scan & Decode Step\n"
+          "# =============================================================================\n"
+          + model_body,
+          "cell-07-model",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 8: Muon+AdamW Optimizer, ZeRO-1 TPU Sharding, Eval & Orbax Checkpointing\n"
+          "# =============================================================================\n"
+          + optim_body
+          + "\n\n"
+          + train_body
+          + "\n\n"
+          + CELL_EVAL_AND_CKPT,
+          "cell-08-optim-train",
+      ),
+      _code_cell(CELL_INSPECT, "cell-09-inspect"),
+      _code_cell(CELL_DATA, "cell-10-data"),
+      _code_cell(CELL_TRAIN_LOOP, "cell-11-train-loop"),
+      _code_cell(CELL_DECODE_CHECK, "cell-12-decode-check"),
+  ]
+
+  return {
+      "cells": cells,
+      "metadata": {
+          "kernelspec": {
+              "display_name": "Python 3",
+              "language": "python",
+              "name": "python3",
+          },
+          "language_info": {
+              "name": "python",
+              "version": "3.12",
+          },
+      },
+      "nbformat": 4,
+      "nbformat_minor": 5,
+  }
+
+
+def main() -> None:
+  nb = build_notebook()
+  OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+  OUT_PATH.write_text(json.dumps(nb, indent=2) + "\n", encoding="utf-8")
+  print(f"Wrote self-contained Kaggle notebook ({len(nb['cells'])} cells) -> {OUT_PATH}")
+
+
+if __name__ == "__main__":
+  main()

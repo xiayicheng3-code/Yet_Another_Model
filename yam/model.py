@@ -1,0 +1,1178 @@
+"""Yet Another Model (YAM): Full Flax Linen Model, Memory-Safe Custom VJP Scan, and FlashTPA Decode.
+
+Architecture summary:
+  1. Pre-scan parallel TN-gram (Tensorized Engram) lookup & absorbed K/V projection
+     over `[B, T]`.
+  2. Chunk-W (W=128) recurrent trunk over AttnRes blocks `0 .. N-2`:
+     - Each layer runs Block AttnRes -> (optional TN-gram gate) -> Joint-Softmax GQA
+       (Local SWA-128 + Global `<= t-128`) -> SwiGLU FFN.
+     - At the end of block `N-2`, the Unified Global TPA KV Writer composes each
+       rank factor `(A_K, B_K, A_V, B_V)` via varying AttnRes mixtures over the
+       completed block states and appends the chunk's global KV into a single
+       pre-allocated buffer.
+     - Wrapped in a memory-safe `jax.custom_vjp` reverse scan so backward never
+       duplicates the `[B, L, H_kv, T, d_h]` global KV buffer M times in HBM.
+  3. Parallel Coda block (block `N-1`): dropped from the global KV writer so it sits
+     outside the recurrent cycle and executes in ONE fully parallel `[B, T]` pass.
+  4. Final Block AttnRes + RMSNorm + tied LM head.
+  5. Exact single-token autoregressive decoding (`init_decode_cache` + `decode_step`)
+     using compact FlashTPA factor-space KV caching (6.86x smaller than GQA-4).
+"""
+
+from __future__ import annotations
+
+from functools import partial
+from typing import Any, NamedTuple
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+
+from yam.attention import YAMAttention
+from yam.config import YAMConfig
+from yam.nn_ops import RMSNorm, block_attn_res
+from yam.tn_gram import TNGramGate, TNGramMemory
+from yam.tpa_kv import TPAGlobalKVWriter, expand_tpa_factors_to_gqa
+
+
+class TrunkBoundaryState(NamedTuple):
+  """Fixed-size boundary state carried between consecutive W-token chunks."""
+
+  prev_loc_k: jax.Array  # [B, n_write_layers, H_kv, W, d_h]
+  prev_loc_v: jax.Array  # [B, n_write_layers, H_kv, W, d_h]
+  prev_conv_k: jax.Array  # [B, n_write_layers, K-1, H_kv, d_h]
+  prev_conv_v: jax.Array  # [B, n_write_layers, K-1, H_kv, d_h]
+  prev_glob_conv_bk: jax.Array  # [B, K-1, R_K, d_h]
+  prev_glob_conv_bv: jax.Array  # [B, K-1, R_V, d_h]
+  prev_tn_conv: jax.Array  # [B, n_tn_trunk, K-1, d_model]
+
+
+class DecodeCache(NamedTuple):
+  """Compact autoregressive decode state using factorized TPA global KV + SWA ring."""
+
+  cur_pos: jax.Array  # scalar int32
+  # Compact global TPA KV factors (shared across all layers!)
+  a_k_cache: jax.Array  # [B, max_len, R_K, L, H_kv]
+  b_k_cache: jax.Array  # [B, max_len, R_K, d_h]
+  a_v_cache: jax.Array  # [B, max_len, R_V, L, H_kv]
+  b_v_cache: jax.Array  # [B, max_len, R_V, d_h]
+  # Fixed-size SWA-W local ring buffer for all L layers
+  k_loc_ring: jax.Array  # [B, L, H_kv, W, d_h]
+  v_loc_ring: jax.Array  # [B, L, H_kv, W, d_h]
+  loc_ring_pos: jax.Array  # [W] int32 (-1 = empty)
+  # 3-token Inkling causal conv states
+  conv_k_loc: jax.Array  # [B, L, K-1, H_kv, d_h]
+  conv_v_loc: jax.Array  # [B, L, K-1, H_kv, d_h]
+  conv_bk: jax.Array  # [B, K-1, R_K, d_h]
+  conv_bv: jax.Array  # [B, K-1, R_V, d_h]
+  # TN-gram sliding token history & 3-token conv state
+  tn_token_hist: jax.Array  # [B, N-1] int32
+  tn_conv: jax.Array  # [B, n_tn_total, K-1, d_model]
+
+
+class SwiGLUFFN(nn.Module):
+  """Dense SwiGLU feed-forward sublayer."""
+
+  cfg: YAMConfig
+
+  @nn.compact
+  def __call__(self, x: jax.Array) -> jax.Array:
+    dtype = self.cfg.dtype
+    w_gate = nn.Dense(self.cfg.d_ff, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_gate")
+    w_up = nn.Dense(self.cfg.d_ff, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_up")
+    w_down = nn.Dense(self.cfg.d_model, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_down")
+    return w_down(jax.nn.silu(w_gate(x)) * w_up(x))
+
+
+class YAMLayer(nn.Module):
+  """Single Transformer layer with Block AttnRes, optional TN-gram gate, Joint-GQA, and SwiGLU."""
+
+  cfg: YAMConfig
+  has_tn_gram: bool = False
+
+  def setup(self) -> None:
+    d_model = self.cfg.d_model
+    # Zero-initialized pseudo-queries per Kimi AttnRes paper (uniform average at init)
+    self.attn_res_q = self.param("attn_res_q", nn.initializers.zeros, (d_model,), jnp.float32)
+    self.mlp_res_q = self.param("mlp_res_q", nn.initializers.zeros, (d_model,), jnp.float32)
+    self.attn_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
+    self.attn = YAMAttention(self.cfg)
+    self.mlp_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
+    self.mlp = SwiGLUFFN(self.cfg)
+    if self.has_tn_gram:
+      self.tn_gate = TNGramGate(self.cfg)
+
+  def _pre_attn_mix(
+      self,
+      blocks: list[jax.Array],
+      partial_block: jax.Array | None,
+      k_tn: jax.Array | None,
+      v_tn: jax.Array | None,
+      prev_tn_conv: jax.Array | None,
+  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    sources = blocks if partial_block is None else blocks + [partial_block]
+    h_attn = block_attn_res(sources, self.attn_res_q, eps=self.cfg.rms_norm_eps)
+    next_tn_conv = None
+    if self.has_tn_gram:
+      assert k_tn is not None and v_tn is not None
+      tn_delta, next_tn_conv = self.tn_gate(h_attn, k_tn, v_tn, prev_tn_conv)
+      h_attn = h_attn + tn_delta
+      partial_block = tn_delta if partial_block is None else partial_block + tn_delta
+    return h_attn, partial_block, next_tn_conv
+
+  def _post_attn_mlp(
+      self,
+      blocks: list[jax.Array],
+      partial_block: jax.Array | None,
+      attn_out: jax.Array,
+  ) -> jax.Array:
+    partial_block = attn_out if partial_block is None else partial_block + attn_out
+    h_mlp = block_attn_res(blocks + [partial_block], self.mlp_res_q, eps=self.cfg.rms_norm_eps)
+    mlp_out = self.mlp(self.mlp_norm(h_mlp))
+    return partial_block + mlp_out
+
+  def forward_chunk(
+      self,
+      blocks: list[jax.Array],
+      partial_block: jax.Array | None,
+      positions: jax.Array,
+      chunk_idx: jax.Array,
+      k_loc_prev: jax.Array,
+      v_loc_prev: jax.Array,
+      prev_conv_k: jax.Array,
+      prev_conv_v: jax.Array,
+      k_glob_buf: jax.Array,
+      v_glob_buf: jax.Array,
+      k_tn: jax.Array | None = None,
+      v_tn: jax.Array | None = None,
+      prev_tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None]:
+    h_attn, partial_block, next_tn_conv = self._pre_attn_mix(
+        blocks, partial_block, k_tn, v_tn, prev_tn_conv
+    )
+    attn_out, k_loc_curr, v_loc_curr, next_conv_k, next_conv_v = self.attn.forward_chunk(
+        self.attn_norm(h_attn),
+        positions=positions,
+        chunk_idx=chunk_idx,
+        k_loc_prev=k_loc_prev,
+        v_loc_prev=v_loc_prev,
+        prev_conv_k=prev_conv_k,
+        prev_conv_v=prev_conv_v,
+        k_glob_buf=k_glob_buf,
+        v_glob_buf=v_glob_buf,
+    )
+    partial_block = self._post_attn_mlp(blocks, partial_block, attn_out)
+    return partial_block, k_loc_curr, v_loc_curr, next_conv_k, next_conv_v, next_tn_conv
+
+  def forward_full_seq(
+      self,
+      blocks: list[jax.Array],
+      partial_block: jax.Array | None,
+      positions: jax.Array,
+      k_glob: jax.Array,
+      v_glob: jax.Array,
+      k_tn: jax.Array | None = None,
+      v_tn: jax.Array | None = None,
+  ) -> jax.Array:
+    h_attn, partial_block, _ = self._pre_attn_mix(blocks, partial_block, k_tn, v_tn, None)
+    attn_out = self.attn.forward_full_seq(
+        self.attn_norm(h_attn), positions=positions, k_glob=k_glob, v_glob=v_glob
+    )
+    return self._post_attn_mlp(blocks, partial_block, attn_out)
+
+  def forward_decode_step(
+      self,
+      blocks: list[jax.Array],
+      partial_block: jax.Array | None,
+      cur_pos: jax.Array,
+      k_loc_ring: jax.Array,
+      v_loc_ring: jax.Array,
+      loc_ring_pos: jax.Array,
+      prev_conv_k: jax.Array,
+      prev_conv_v: jax.Array,
+      a_k_cache_l: jax.Array,
+      b_k_cache: jax.Array,
+      a_v_cache_l: jax.Array,
+      b_v_cache: jax.Array,
+      k_tn: jax.Array | None = None,
+      v_tn: jax.Array | None = None,
+      prev_tn_conv: jax.Array | None = None,
+  ) -> tuple[
+      jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None
+  ]:
+    h_attn, partial_block, next_tn_conv = self._pre_attn_mix(
+        blocks, partial_block, k_tn, v_tn, prev_tn_conv
+    )
+    attn_out, k_loc_ring, v_loc_ring, loc_ring_pos, next_conv_k, next_conv_v = (
+        self.attn.forward_decode_step(
+            self.attn_norm(h_attn),
+            cur_pos=cur_pos,
+            k_loc_ring=k_loc_ring,
+            v_loc_ring=v_loc_ring,
+            loc_ring_pos=loc_ring_pos,
+            prev_conv_k=prev_conv_k,
+            prev_conv_v=prev_conv_v,
+            a_k_cache_l=a_k_cache_l,
+            b_k_cache=b_k_cache,
+            a_v_cache_l=a_v_cache_l,
+            b_v_cache=b_v_cache,
+        )
+    )
+    partial_block = self._post_attn_mlp(blocks, partial_block, attn_out)
+    return (
+        partial_block,
+        k_loc_ring,
+        v_loc_ring,
+        loc_ring_pos,
+        next_conv_k,
+        next_conv_v,
+        next_tn_conv,
+    )
+
+  def __call__(self, *args, **kwargs):
+    return self.forward_chunk(*args, **kwargs)
+
+
+def _trunk_tn_indices(cfg: YAMConfig) -> tuple[int, ...]:
+  if not cfg.use_tn_gram:
+    return ()
+  return tuple(l_idx for l_idx in cfg.tn_gram_layers if l_idx < cfg.n_write_layers)
+
+
+def _coda_tn_indices(cfg: YAMConfig) -> tuple[int, ...]:
+  if not cfg.use_tn_gram:
+    return ()
+  return tuple(l_idx for l_idx in cfg.tn_gram_layers if l_idx >= cfg.n_write_layers)
+
+
+class RecurrentTrunkStep(nn.Module):
+  """Executes blocks `0 .. n_write_blocks-1` and writes global TPA KV for one W-token chunk."""
+
+  cfg: YAMConfig
+
+  def setup(self) -> None:
+    tn_set = set(_trunk_tn_indices(self.cfg))
+    self.layers = [
+        YAMLayer(self.cfg, has_tn_gram=(l_idx in tn_set), name=f"layer_{l_idx}")
+        for l_idx in range(self.cfg.n_write_layers)
+    ]
+    self.tpa_kv = TPAGlobalKVWriter(self.cfg, name="tpa_kv")
+
+  def __call__(
+      self,
+      tok_emb_c: jax.Array,
+      tn_k_c: jax.Array,
+      tn_v_c: jax.Array,
+      boundary: TrunkBoundaryState,
+      k_glob_buf: jax.Array,
+      v_glob_buf: jax.Array,
+      chunk_idx: jax.Array,
+  ) -> tuple[jax.Array, jax.Array, jax.Array, TrunkBoundaryState]:
+    """Run one chunk `c` through blocks `0 .. n_write_blocks-1` + Global TPA KV Writer.
+
+    Args:
+      tok_emb_c: `[B, W, d_model]`
+      tn_k_c, tn_v_c: `[n_tn_trunk, B, W, d_model]`
+      boundary: `TrunkBoundaryState` from chunk `c - 1` (zeros for chunk 0)
+      k_glob_buf, v_glob_buf: `[B, L, H_kv, T, d_h]`
+      chunk_idx: Scalar int32 `c`
+
+    Returns:
+      `(write_block_states, new_k_glob, new_v_glob, next_boundary)` where:
+        - `write_block_states`: `[n_kv_sources, B, W, d_model]`
+        - `new_k_glob, new_v_glob`: `[B, L, H_kv, W, d_h]`
+        - `next_boundary`: `TrunkBoundaryState` for chunk `c + 1`
+    """
+    w = self.cfg.chunk_size
+    positions = chunk_idx * w + jnp.arange(w, dtype=jnp.int32)
+    lpb = self.cfg.layers_per_block
+    trunk_tn_map = {l_idx: idx for idx, l_idx in enumerate(_trunk_tn_indices(self.cfg))}
+
+    blocks: list[jax.Array] = [tok_emb_c]
+    partial_block: jax.Array | None = None
+
+    next_loc_k_list = []
+    next_loc_v_list = []
+    next_conv_k_list = []
+    next_conv_v_list = []
+    next_tn_conv_list = []
+
+    for l_idx, layer in enumerate(self.layers):
+      tn_slot = trunk_tn_map.get(l_idx)
+      k_tn_l = tn_k_c[tn_slot] if tn_slot is not None else None
+      v_tn_l = tn_v_c[tn_slot] if tn_slot is not None else None
+      prev_tn_conv_l = boundary.prev_tn_conv[:, tn_slot] if tn_slot is not None else None
+
+      partial_block, k_loc_curr, v_loc_curr, n_ck, n_cv, n_tn_conv = layer.forward_chunk(
+          blocks=blocks,
+          partial_block=partial_block,
+          positions=positions,
+          chunk_idx=chunk_idx,
+          k_loc_prev=boundary.prev_loc_k[:, l_idx],
+          v_loc_prev=boundary.prev_loc_v[:, l_idx],
+          prev_conv_k=boundary.prev_conv_k[:, l_idx],
+          prev_conv_v=boundary.prev_conv_v[:, l_idx],
+          k_glob_buf=k_glob_buf[:, l_idx],
+          v_glob_buf=v_glob_buf[:, l_idx],
+          k_tn=k_tn_l,
+          v_tn=v_tn_l,
+          prev_tn_conv=prev_tn_conv_l,
+      )
+      next_loc_k_list.append(k_loc_curr)
+      next_loc_v_list.append(v_loc_curr)
+      next_conv_k_list.append(n_ck)
+      next_conv_v_list.append(n_cv)
+      if n_tn_conv is not None:
+        next_tn_conv_list.append(n_tn_conv)
+
+      # Archive completed block representation at block boundary
+      if (l_idx + 1) % lpb == 0:
+        assert partial_block is not None
+        blocks.append(partial_block)
+        partial_block = None
+
+    write_block_states = jnp.stack(blocks, axis=0)  # [n_kv_sources, B, W, d_model]
+
+    # Compose unified TPA KV factors from completed block states and expand to per-layer GQA
+    (a_k, b_k, a_v, b_v), (next_glob_conv_bk, next_glob_conv_bv) = self.tpa_kv(
+        write_block_states,
+        positions=positions,
+        prev_conv_bk=boundary.prev_glob_conv_bk,
+        prev_conv_bv=boundary.prev_glob_conv_bv,
+    )
+    new_k_glob, new_v_glob = expand_tpa_factors_to_gqa(a_k, b_k, a_v, b_v)
+
+    # Optional exponential hop damping (1.0 = exact full BPTT for Run 1)
+    if self.cfg.kv_hop_gamma < 1.0:
+      gamma = self.cfg.kv_hop_gamma
+      new_k_glob = gamma * new_k_glob + (1.0 - gamma) * jax.lax.stop_gradient(new_k_glob)
+      new_v_glob = gamma * new_v_glob + (1.0 - gamma) * jax.lax.stop_gradient(new_v_glob)
+
+    bsz = tok_emb_c.shape[0]
+    if next_tn_conv_list:
+      next_tn_conv = jnp.stack(next_tn_conv_list, axis=1)
+    else:
+      next_tn_conv = jnp.zeros(
+          (bsz, 0, self.cfg.tn_gram_conv_kernel - 1, self.cfg.d_model),
+          dtype=self.cfg.dtype,
+      )
+
+    next_boundary = TrunkBoundaryState(
+        prev_loc_k=jnp.stack(next_loc_k_list, axis=1),
+        prev_loc_v=jnp.stack(next_loc_v_list, axis=1),
+        prev_conv_k=jnp.stack(next_conv_k_list, axis=1),
+        prev_conv_v=jnp.stack(next_conv_v_list, axis=1),
+        prev_glob_conv_bk=next_glob_conv_bk,
+        prev_glob_conv_bv=next_glob_conv_bv,
+        prev_tn_conv=next_tn_conv,
+    )
+    return write_block_states, new_k_glob, new_v_glob, next_boundary
+
+
+def make_zero_trunk_boundary(bsz: int, cfg: YAMConfig) -> TrunkBoundaryState:
+  """Allocate zero-initialized boundary state entering chunk 0."""
+  dtype = cfg.dtype
+  n_wl = cfg.n_write_layers
+  n_tn_trunk = len(_trunk_tn_indices(cfg))
+  conv_pad = cfg.kv_conv_kernel - 1
+  tn_conv_pad = cfg.tn_gram_conv_kernel - 1
+  return TrunkBoundaryState(
+      prev_loc_k=jnp.zeros((bsz, n_wl, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
+      prev_loc_v=jnp.zeros((bsz, n_wl, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
+      prev_conv_k=jnp.zeros((bsz, n_wl, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      prev_conv_v=jnp.zeros((bsz, n_wl, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      prev_glob_conv_bk=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_k, cfg.head_dim), dtype=dtype),
+      prev_glob_conv_bv=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_v, cfg.head_dim), dtype=dtype),
+      prev_tn_conv=jnp.zeros((bsz, n_tn_trunk, tn_conv_pad, cfg.d_model), dtype=dtype),
+  )
+
+
+def _run_trunk_reference(
+    trunk_params: Any,
+    tok_emb_chunks: jax.Array,
+    tn_k_chunks: jax.Array,
+    tn_v_chunks: jax.Array,
+    cfg: YAMConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Plain Python-unrolled reference trunk scan (used for autodiff unit tests)."""
+  trunk_step = RecurrentTrunkStep(cfg, parent=None)
+  m_chunks, bsz = tok_emb_chunks.shape[0], tok_emb_chunks.shape[1]
+  w = cfg.chunk_size
+  seq_len = m_chunks * w
+  dtype = cfg.dtype
+
+  k_buf = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  boundary = make_zero_trunk_boundary(bsz, cfg)
+
+  all_block_states = []
+  for c in range(m_chunks):
+    chunk_idx = jnp.array(c, dtype=jnp.int32)
+    bs_c, new_k, new_v, boundary = trunk_step.apply(
+        {"params": trunk_params},
+        tok_emb_chunks[c],
+        tn_k_chunks[c],
+        tn_v_chunks[c],
+        boundary,
+        k_buf,
+        v_buf,
+        chunk_idx,
+    )
+    k_buf = jax.lax.dynamic_update_slice(k_buf, new_k, (0, 0, 0, c * w, 0))
+    v_buf = jax.lax.dynamic_update_slice(v_buf, new_v, (0, 0, 0, c * w, 0))
+    all_block_states.append(bs_c)
+
+  return jnp.stack(all_block_states, axis=0), k_buf, v_buf
+
+
+def _trunk_scan_fwd_impl(
+    trunk_params: Any,
+    tok_emb_chunks: jax.Array,
+    tn_k_chunks: jax.Array,
+    tn_v_chunks: jax.Array,
+    cfg: YAMConfig,
+):
+  """Forward pass of the memory-safe custom VJP chunk-128 scan.
+
+  Stores ONLY ONE `[B, L, H_kv, T, d_h]` global KV buffer (never M copies!) plus
+  per-chunk entry boundary states.
+  """
+  trunk_step = RecurrentTrunkStep(cfg, parent=None)
+  m_chunks, bsz = tok_emb_chunks.shape[0], tok_emb_chunks.shape[1]
+  w = cfg.chunk_size
+  seq_len = m_chunks * w
+  dtype = cfg.dtype
+
+  k_buf0 = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf0 = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  boundary0 = make_zero_trunk_boundary(bsz, cfg)
+
+  def scan_body(carry, xs):
+    k_buf, v_buf, boundary = carry
+    c, tok_c, tnk_c, tnv_c = xs
+    bs_c, new_k, new_v, next_boundary = trunk_step.apply(
+        {"params": trunk_params},
+        tok_c,
+        tnk_c,
+        tnv_c,
+        boundary,
+        k_buf,
+        v_buf,
+        c,
+    )
+    k_buf = jax.lax.dynamic_update_slice(k_buf, new_k, (0, 0, 0, c * w, 0))
+    v_buf = jax.lax.dynamic_update_slice(v_buf, new_v, (0, 0, 0, c * w, 0))
+    return (k_buf, v_buf, next_boundary), (bs_c, boundary)
+
+  xs = (jnp.arange(m_chunks, dtype=jnp.int32), tok_emb_chunks, tn_k_chunks, tn_v_chunks)
+  (k_buf, v_buf, _), (all_block_states, all_boundary_in) = jax.lax.scan(
+      scan_body, (k_buf0, v_buf0, boundary0), xs
+  )
+  outputs = (all_block_states, k_buf, v_buf)
+  residuals = (trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, all_boundary_in, k_buf, v_buf)
+  return outputs, residuals
+
+
+def _trunk_scan_bwd_impl(
+    cfg: YAMConfig,
+    residuals,
+    cotangents,
+    return_kv_grad_norms: bool = False,
+):
+  """Reverse-scan backward pass with O(1) global KV accumulator buffers in HBM.
+
+  Because chunk `c` only reads `K_glob[:, :, :, < c*W, :]`, gradients emitted into
+  `K_glob` from chunk `c` only touch chunks `< c`. Therefore, scanning backward from
+  `c = M-1` down to `0` guarantees `d_k_acc` at slice `c` holds the complete sum of
+  gradients from all later chunks AND the coda block before differentiating chunk `c`.
+  """
+  trunk_step = RecurrentTrunkStep(cfg, parent=None)
+  trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, all_boundary_in, k_buf, v_buf = residuals
+  d_all_block_states, d_k_init, d_v_init = cotangents
+
+  m_chunks, bsz = tok_emb_chunks.shape[0], tok_emb_chunks.shape[1]
+  w = cfg.chunk_size
+
+  d_params0 = jax.tree.map(jnp.zeros_like, trunk_params)
+  d_next_boundary0 = make_zero_trunk_boundary(bsz, cfg)
+
+  def rev_body(carry, xs):
+    d_params, d_k_acc, d_v_acc, d_next_boundary = carry
+    c, tok_c, tnk_c, tnv_c, boundary_c, d_bs_c = xs
+
+    d_new_k_c = jax.lax.dynamic_slice(
+        d_k_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_layers, cfg.n_kv_heads, w, cfg.head_dim)
+    )
+    d_new_v_c = jax.lax.dynamic_slice(
+        d_v_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_layers, cfg.n_kv_heads, w, cfg.head_dim)
+    )
+
+    kv_gnorm_c = jnp.sqrt(
+        jnp.sum(jnp.square(d_new_k_c.astype(jnp.float32)))
+        + jnp.sum(jnp.square(d_new_v_c.astype(jnp.float32)))
+        + 1e-30
+    )
+
+    def single_chunk(p, tok, tnk, tnv, bnd, kb, vb):
+      return trunk_step.apply({"params": p}, tok, tnk, tnv, bnd, kb, vb, c)
+
+    _, vjp_fn = jax.vjp(
+        single_chunk, trunk_params, tok_c, tnk_c, tnv_c, boundary_c, k_buf, v_buf
+    )
+    dp_c, d_tok_c, d_tnk_c, d_tnv_c, d_bnd_c, d_k_from_c, d_v_from_c = vjp_fn(
+        (d_bs_c, d_new_k_c, d_new_v_c, d_next_boundary)
+    )
+
+    d_params = jax.tree.map(jnp.add, d_params, dp_c)
+    d_k_acc = d_k_acc + d_k_from_c
+    d_v_acc = d_v_acc + d_v_from_c
+    return (d_params, d_k_acc, d_v_acc, d_bnd_c), (d_tok_c, d_tnk_c, d_tnv_c, kv_gnorm_c)
+
+  xs = (
+      jnp.arange(m_chunks, dtype=jnp.int32),
+      tok_emb_chunks,
+      tn_k_chunks,
+      tn_v_chunks,
+      all_boundary_in,
+      d_all_block_states,
+  )
+  (d_params, _, _, _), (d_tok_chunks, d_tnk_chunks, d_tnv_chunks, kv_gnorms) = jax.lax.scan(
+      rev_body, (d_params0, d_k_init, d_v_init, d_next_boundary0), xs, reverse=True
+  )
+  grads_out = (d_params, d_tok_chunks, d_tnk_chunks, d_tnv_chunks)
+  if return_kv_grad_norms:
+    return grads_out, kv_gnorms
+  return grads_out
+
+
+@partial(jax.custom_vjp, nondiff_argnames=("cfg",))
+def _run_trunk_custom_vjp(
+    trunk_params: Any,
+    tok_emb_chunks: jax.Array,
+    tn_k_chunks: jax.Array,
+    tn_v_chunks: jax.Array,
+    cfg: YAMConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  outputs, _ = _trunk_scan_fwd_impl(trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, cfg)
+  return outputs
+
+
+def _run_trunk_custom_vjp_fwd(trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, cfg):
+  return _trunk_scan_fwd_impl(trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, cfg)
+
+
+def _run_trunk_custom_vjp_bwd(cfg, residuals, cotangents):
+  return _trunk_scan_bwd_impl(cfg, residuals, cotangents, return_kv_grad_norms=False)
+
+
+_run_trunk_custom_vjp.defvjp(_run_trunk_custom_vjp_fwd, _run_trunk_custom_vjp_bwd)
+
+
+class CodaAndHead(nn.Module):
+  """Parallel coda block (block N-1, outside recurrent cycle) + Final AttnRes + LM head."""
+
+  cfg: YAMConfig
+
+  def setup(self) -> None:
+    coda_tn_set = set(_coda_tn_indices(self.cfg))
+    layer_cls = nn.remat(YAMLayer) if self.cfg.remat_coda_layers else YAMLayer
+    self.coda_layers = [
+        layer_cls(
+            self.cfg,
+            has_tn_gram=((self.cfg.n_write_layers + offset) in coda_tn_set),
+            name=f"layer_{self.cfg.n_write_layers + offset}",
+        )
+        for offset in range(self.cfg.n_coda_layers)
+    ]
+    self.final_attn_res_q = self.param(
+        "final_attn_res_q", nn.initializers.zeros, (self.cfg.d_model,), jnp.float32
+    )
+    self.final_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
+    if not self.cfg.tie_embeddings:
+      self.lm_head = nn.Dense(
+          self.cfg.vocab_size,
+          use_bias=False,
+          dtype=self.cfg.dtype,
+          param_dtype=jnp.float32,
+          name="lm_head",
+      )
+
+  def __call__(
+      self,
+      block_states_full: jax.Array,
+      k_glob_coda: jax.Array,
+      v_glob_coda: jax.Array,
+      tn_k_coda: jax.Array,
+      tn_v_coda: jax.Array,
+      embed_table: jax.Array,
+  ) -> jax.Array:
+    """Run parallel coda block + final AttnRes + LM head over `[B, T]`."""
+    seq_len = block_states_full.shape[2]
+    positions = jnp.arange(seq_len, dtype=jnp.int32)
+    coda_tn_map = {
+        l_idx - self.cfg.n_write_layers: idx for idx, l_idx in enumerate(_coda_tn_indices(self.cfg))
+    }
+
+    blocks = [block_states_full[i] for i in range(block_states_full.shape[0])]
+    partial_block: jax.Array | None = None
+
+    for offset, layer in enumerate(self.coda_layers):
+      tn_slot = coda_tn_map.get(offset)
+      k_tn_l = tn_k_coda[tn_slot] if tn_slot is not None else None
+      v_tn_l = tn_v_coda[tn_slot] if tn_slot is not None else None
+      partial_block = layer.forward_full_seq(
+          blocks=blocks,
+          partial_block=partial_block,
+          positions=positions,
+          k_glob=k_glob_coda[:, offset],
+          v_glob=v_glob_coda[:, offset],
+          k_tn=k_tn_l,
+          v_tn=v_tn_l,
+      )
+
+    if partial_block is not None:
+      blocks.append(partial_block)
+
+    h_final = block_attn_res(blocks, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
+    h_final = self.final_norm(h_final)
+
+    if self.cfg.tie_embeddings:
+      logits = jnp.einsum(
+          "btd,vd->btv",
+          h_final.astype(jnp.float32),
+          embed_table.astype(jnp.float32),
+      )
+    else:
+      logits = self.lm_head(h_final).astype(jnp.float32)
+    return logits
+
+
+class YAMModel(nn.Module):
+  """Top-level Yet Another Model (YAM) Flax Linen module."""
+
+  cfg: YAMConfig
+
+  def setup(self) -> None:
+    self.embed = nn.Embed(
+        num_embeddings=self.cfg.vocab_size,
+        features=self.cfg.d_model,
+        dtype=self.cfg.dtype,
+        param_dtype=jnp.float32,
+        embedding_init=nn.initializers.normal(stddev=0.02),
+        name="embed",
+    )
+    if self.cfg.use_tn_gram and len(self.cfg.tn_gram_layers) > 0:
+      self.tn_gram = TNGramMemory(self.cfg, name="tn_gram")
+    self.trunk = RecurrentTrunkStep(self.cfg, name="trunk")
+    self.coda = CodaAndHead(self.cfg, name="coda")
+
+  def _precompute_inputs(
+      self, input_ids: jax.Array
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Compute token embeddings and pre-scan TN-gram K/V split by trunk vs coda."""
+    bsz, seq_len = input_ids.shape
+    tok_emb = self.embed(input_ids)  # [B, T, d_model]
+    dtype = self.cfg.dtype
+
+    n_tn_trunk = len(_trunk_tn_indices(self.cfg))
+    n_tn_coda = len(_coda_tn_indices(self.cfg))
+
+    if self.cfg.use_tn_gram and len(self.cfg.tn_gram_layers) > 0:
+      k_all, v_all, _ = self.tn_gram(input_ids)  # [n_inject, B, T, d_model]
+      trunk_slots = [i for i, l in enumerate(self.cfg.tn_gram_layers) if l < self.cfg.n_write_layers]
+      coda_slots = [i for i, l in enumerate(self.cfg.tn_gram_layers) if l >= self.cfg.n_write_layers]
+      tn_k_trunk = (
+          jnp.stack([k_all[i] for i in trunk_slots], axis=0)
+          if trunk_slots
+          else jnp.zeros((0, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      )
+      tn_v_trunk = (
+          jnp.stack([v_all[i] for i in trunk_slots], axis=0)
+          if trunk_slots
+          else jnp.zeros((0, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      )
+      tn_k_coda = (
+          jnp.stack([k_all[i] for i in coda_slots], axis=0)
+          if coda_slots
+          else jnp.zeros((0, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      )
+      tn_v_coda = (
+          jnp.stack([v_all[i] for i in coda_slots], axis=0)
+          if coda_slots
+          else jnp.zeros((0, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      )
+    else:
+      tn_k_trunk = jnp.zeros((n_tn_trunk, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      tn_v_trunk = jnp.zeros((n_tn_trunk, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      tn_k_coda = jnp.zeros((n_tn_coda, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+      tn_v_coda = jnp.zeros((n_tn_coda, bsz, seq_len, self.cfg.d_model), dtype=dtype)
+
+    return tok_emb, tn_k_trunk, tn_v_trunk, tn_k_coda, tn_v_coda
+
+  def __call__(self, input_ids: jax.Array) -> jax.Array:
+    """Forward pass mapping `input_ids [B, T]` -> FP32 `logits [B, T, V]`."""
+    bsz, seq_len = input_ids.shape
+    w = self.cfg.chunk_size
+    if seq_len % w != 0:
+      raise ValueError(f"seq_len ({seq_len}) must be divisible by chunk_size ({w})")
+    m_chunks = seq_len // w
+
+    tok_emb, tn_k_trunk, tn_v_trunk, tn_k_coda, tn_v_coda = self._precompute_inputs(input_ids)
+
+    # Reshape trunk inputs into chunks [M, B, W, d] and [M, n_tn_trunk, B, W, d]
+    tok_emb_chunks = tok_emb.reshape(bsz, m_chunks, w, self.cfg.d_model).swapaxes(0, 1)
+    n_tn_trunk = tn_k_trunk.shape[0]
+    tn_k_chunks = tn_k_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, self.cfg.d_model).transpose(
+        2, 0, 1, 3, 4
+    )
+    tn_v_chunks = tn_v_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, self.cfg.d_model).transpose(
+        2, 0, 1, 3, 4
+    )
+
+    if self.is_initializing():
+      # Initialize trunk parameters in a single lightweight chunk pass (0 scan overhead!).
+      k_buf0 = jnp.zeros(
+          (bsz, self.cfg.n_layers, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim),
+          dtype=self.cfg.dtype,
+      )
+      v_buf0 = jnp.zeros_like(k_buf0)
+      bnd0 = make_zero_trunk_boundary(bsz, self.cfg)
+      bs_0, _, _, _ = self.trunk(
+          tok_emb_chunks[0],
+          tn_k_chunks[0],
+          tn_v_chunks[0],
+          bnd0,
+          k_buf0,
+          v_buf0,
+          jnp.array(0, dtype=jnp.int32),
+      )
+      block_states_full = jnp.repeat(bs_0, m_chunks, axis=2)  # [N_src, B, T, d]
+      k_buf, v_buf = k_buf0, v_buf0
+    else:
+      trunk_params = self.variables["params"]["trunk"]
+      if self.cfg.use_custom_vjp_scan:
+        all_bs, k_buf, v_buf = _run_trunk_custom_vjp(
+            trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, self.cfg
+        )
+      else:
+        all_bs, k_buf, v_buf = _run_trunk_reference(
+            trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, self.cfg
+        )
+      # [M, N_src, B, W, d] -> [N_src, B, T, d]
+      block_states_full = all_bs.transpose(1, 2, 0, 3, 4).reshape(
+          self.cfg.n_kv_sources, bsz, seq_len, self.cfg.d_model
+      )
+
+    k_glob_coda = k_buf[:, self.cfg.n_write_layers :]
+    v_glob_coda = v_buf[:, self.cfg.n_write_layers :]
+    embed_table = self.variables["params"]["embed"]["embedding"]
+
+    return self.coda(
+        block_states_full,
+        k_glob_coda,
+        v_glob_coda,
+        tn_k_coda,
+        tn_v_coda,
+        embed_table,
+    )
+
+
+def value_and_grad_with_kv_diag(
+    params: Any,
+    input_ids: jax.Array,
+    targets: jax.Array,
+    cfg: YAMConfig,
+) -> tuple[jax.Array, Any, jax.Array]:
+  """Single-pass loss + exact gradients + per-chunk global KV gradient norms `[M]`.
+
+  Computes the exact same gradients as `jax.value_and_grad(loss_fn)` while also
+  recording `||d_KV_chunk_c||_2` for every chunk `c = 0..M-1` at zero extra compute.
+  """
+  bsz, seq_len = input_ids.shape
+  w = cfg.chunk_size
+  m_chunks = seq_len // w
+
+  embed_mod = nn.Embed(
+      num_embeddings=cfg.vocab_size,
+      features=cfg.d_model,
+      dtype=cfg.dtype,
+      param_dtype=jnp.float32,
+      parent=None,
+  )
+  tn_mod = TNGramMemory(cfg, parent=None) if (cfg.use_tn_gram and len(cfg.tn_gram_layers) > 0) else None
+  coda_mod = CodaAndHead(cfg, parent=None)
+
+  def pre_stage(p_embed, p_tn):
+    tok_emb = embed_mod.apply({"params": p_embed}, input_ids)
+    dtype = cfg.dtype
+    if tn_mod is not None:
+      k_all, v_all, _ = tn_mod.apply({"params": p_tn}, input_ids)
+      trunk_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l < cfg.n_write_layers]
+      coda_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l >= cfg.n_write_layers]
+      tn_k_trunk = (
+          jnp.stack([k_all[i] for i in trunk_slots], axis=0)
+          if trunk_slots
+          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      )
+      tn_v_trunk = (
+          jnp.stack([v_all[i] for i in trunk_slots], axis=0)
+          if trunk_slots
+          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      )
+      tn_k_coda = (
+          jnp.stack([k_all[i] for i in coda_slots], axis=0)
+          if coda_slots
+          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      )
+      tn_v_coda = (
+          jnp.stack([v_all[i] for i in coda_slots], axis=0)
+          if coda_slots
+          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      )
+    else:
+      tn_k_trunk = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      tn_v_trunk = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      tn_k_coda = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+      tn_v_coda = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+
+    tok_emb_chunks = tok_emb.reshape(bsz, m_chunks, w, cfg.d_model).swapaxes(0, 1)
+    n_tn_trunk = tn_k_trunk.shape[0]
+    tn_k_chunks = tn_k_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, cfg.d_model).transpose(
+        2, 0, 1, 3, 4
+    )
+    tn_v_chunks = tn_v_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, cfg.d_model).transpose(
+        2, 0, 1, 3, 4
+    )
+    return tok_emb_chunks, tn_k_chunks, tn_v_chunks, tn_k_coda, tn_v_coda, p_embed["embedding"]
+
+  p_embed = params["embed"]
+  p_tn = params.get("tn_gram", {})
+  p_trunk = params["trunk"]
+  p_coda = params["coda"]
+
+  (tok_emb_chunks, tn_k_chunks, tn_v_chunks, tn_k_coda, tn_v_coda, embed_table), pre_vjp = jax.vjp(
+      pre_stage, p_embed, p_tn
+  )
+
+  (all_bs, k_buf, v_buf), trunk_res = _trunk_scan_fwd_impl(
+      p_trunk, tok_emb_chunks, tn_k_chunks, tn_v_chunks, cfg
+  )
+
+  def post_stage(p_c, all_bs_in, k_in, v_in, tnk_coda_in, tnv_coda_in, emb_tbl):
+    block_states_full = all_bs_in.transpose(1, 2, 0, 3, 4).reshape(
+        cfg.n_kv_sources, bsz, seq_len, cfg.d_model
+    )
+    logits = coda_mod.apply(
+        {"params": p_c},
+        block_states_full,
+        k_in[:, cfg.n_write_layers :],
+        v_in[:, cfg.n_write_layers :],
+        tnk_coda_in,
+        tnv_coda_in,
+        emb_tbl,
+    )
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    nll = -jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
+    return jnp.mean(nll)
+
+  loss, post_vjp = jax.vjp(
+      post_stage, p_coda, all_bs, k_buf, v_buf, tn_k_coda, tn_v_coda, embed_table
+  )
+  d_coda, d_all_bs, d_k_buf, d_v_buf, d_tnk_coda, d_tnv_coda, d_emb_tbl = post_vjp(
+      jnp.ones((), dtype=jnp.float32)
+  )
+
+  (d_trunk, d_tok_chunks, d_tnk_chunks, d_tnv_chunks), kv_grad_norms = _trunk_scan_bwd_impl(
+      cfg, trunk_res, (d_all_bs, d_k_buf, d_v_buf), return_kv_grad_norms=True
+  )
+
+  d_embed, d_tn = pre_vjp(
+      (d_tok_chunks, d_tnk_chunks, d_tnv_chunks, d_tnk_coda, d_tnv_coda, d_emb_tbl)
+  )
+
+  grads = {"embed": d_embed, "trunk": d_trunk, "coda": d_coda}
+  if "tn_gram" in params:
+    grads["tn_gram"] = d_tn
+  return loss, grads, kv_grad_norms
+
+
+def init_decode_cache(bsz: int, max_len: int, cfg: YAMConfig) -> DecodeCache:
+  """Initialize compact FlashTPA autoregressive decode cache."""
+  dtype = cfg.dtype
+  conv_pad = cfg.kv_conv_kernel - 1
+  tn_conv_pad = cfg.tn_gram_conv_kernel - 1
+  n_tn_total = len(cfg.tn_gram_layers) if cfg.use_tn_gram else 0
+  return DecodeCache(
+      cur_pos=jnp.array(0, dtype=jnp.int32),
+      a_k_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_k, cfg.n_layers, cfg.n_kv_heads), dtype=dtype),
+      b_k_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_k, cfg.head_dim), dtype=dtype),
+      a_v_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_v, cfg.n_layers, cfg.n_kv_heads), dtype=dtype),
+      b_v_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_v, cfg.head_dim), dtype=dtype),
+      k_loc_ring=jnp.zeros(
+          (bsz, cfg.n_layers, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype
+      ),
+      v_loc_ring=jnp.zeros(
+          (bsz, cfg.n_layers, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype
+      ),
+      loc_ring_pos=jnp.full((cfg.chunk_size,), -1, dtype=jnp.int32),
+      conv_k_loc=jnp.zeros((bsz, cfg.n_layers, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      conv_v_loc=jnp.zeros((bsz, cfg.n_layers, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      conv_bk=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_k, cfg.head_dim), dtype=dtype),
+      conv_bv=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_v, cfg.head_dim), dtype=dtype),
+      tn_token_hist=jnp.full((bsz, cfg.tn_gram_max_order - 1), cfg.vocab_size, dtype=jnp.int32),
+      tn_conv=jnp.zeros((bsz, n_tn_total, tn_conv_pad, cfg.d_model), dtype=dtype),
+  )
+
+
+def decode_step(
+    params: Any,
+    token_id: jax.Array,
+    cache: DecodeCache,
+    cfg: YAMConfig,
+) -> tuple[jax.Array, DecodeCache]:
+  """Single-token autoregressive forward pass with compact FlashTPA KV cache.
+
+  Mathematically identical to the chunk-128 training forward pass at every token `t`.
+
+  Args:
+    params: YAM parameter pytree (`model.init(...)["params"]`).
+    token_id: Current token IDs `[B, 1]` (int32).
+    cache: `DecodeCache` at position `cur_pos`.
+    cfg: `YAMConfig`.
+
+  Returns:
+    `(logits [B, 1, V] float32, updated_cache)`.
+  """
+  cur_pos = cache.cur_pos
+  embed_table = params["embed"]["embedding"]
+  tok_emb = embed_table[token_id].astype(cfg.dtype)  # [B, 1, d_model]
+
+  # 1. Single-token TN-gram lookup
+  tn_map = {l_idx: i for i, l_idx in enumerate(cfg.tn_gram_layers)} if cfg.use_tn_gram else {}
+  if cfg.use_tn_gram and len(cfg.tn_gram_layers) > 0:
+    k_tn_all, v_tn_all, next_tn_hist = TNGramMemory(cfg, parent=None).apply(
+        {"params": params["tn_gram"]}, token_id, prev_token_ids=cache.tn_token_hist
+    )
+  else:
+    k_tn_all = v_tn_all = None
+    next_tn_hist = cache.tn_token_hist
+
+  blocks: list[jax.Array] = [tok_emb]
+  partial_block: jax.Array | None = None
+  lpb = cfg.layers_per_block
+
+  k_loc_ring = cache.k_loc_ring
+  v_loc_ring = cache.v_loc_ring
+  loc_ring_pos_in = cache.loc_ring_pos
+  loc_ring_pos_out = loc_ring_pos_in
+  conv_k_loc = cache.conv_k_loc
+  conv_v_loc = cache.conv_v_loc
+  tn_conv = cache.tn_conv
+
+  # 2. Recurrent trunk layers (blocks 0 .. n_write_blocks - 1)
+  for l_idx in range(cfg.n_write_layers):
+    layer_mod = YAMLayer(cfg, has_tn_gram=(l_idx in tn_map), parent=None)
+    layer_params = params["trunk"][f"layer_{l_idx}"]
+    tn_slot = tn_map.get(l_idx)
+    k_tn_l = k_tn_all[tn_slot] if tn_slot is not None else None
+    v_tn_l = v_tn_all[tn_slot] if tn_slot is not None else None
+    prev_tn_conv_l = tn_conv[:, tn_slot] if tn_slot is not None else None
+
+    partial_block, k_r, v_r, pos_r, n_ck, n_cv, n_tnc = layer_mod.apply(
+        {"params": layer_params},
+        blocks=blocks,
+        partial_block=partial_block,
+        cur_pos=cur_pos,
+        k_loc_ring=k_loc_ring[:, l_idx],
+        v_loc_ring=v_loc_ring[:, l_idx],
+        loc_ring_pos=loc_ring_pos_in,
+        prev_conv_k=conv_k_loc[:, l_idx],
+        prev_conv_v=conv_v_loc[:, l_idx],
+        a_k_cache_l=cache.a_k_cache[:, :, :, l_idx, :],
+        b_k_cache=cache.b_k_cache,
+        a_v_cache_l=cache.a_v_cache[:, :, :, l_idx, :],
+        b_v_cache=cache.b_v_cache,
+        k_tn=k_tn_l,
+        v_tn=v_tn_l,
+        prev_tn_conv=prev_tn_conv_l,
+        method=YAMLayer.forward_decode_step,
+    )
+    k_loc_ring = k_loc_ring.at[:, l_idx].set(k_r)
+    v_loc_ring = v_loc_ring.at[:, l_idx].set(v_r)
+    loc_ring_pos_out = pos_r
+    conv_k_loc = conv_k_loc.at[:, l_idx].set(n_ck)
+    conv_v_loc = conv_v_loc.at[:, l_idx].set(n_cv)
+    if tn_slot is not None and n_tnc is not None:
+      tn_conv = tn_conv.at[:, tn_slot].set(n_tnc)
+
+    if (l_idx + 1) % lpb == 0:
+      assert partial_block is not None
+      blocks.append(partial_block)
+      partial_block = None
+
+  # 3. Write compact TPA global KV factors for token `cur_pos`
+  write_block_states = jnp.stack(blocks, axis=0)  # [n_kv_sources, B, 1, d]
+  (a_k_t, b_k_t, a_v_t, b_v_t), (next_conv_bk, next_conv_bv) = TPAGlobalKVWriter(
+      cfg, parent=None
+  ).apply(
+      {"params": params["trunk"]["tpa_kv"]},
+      write_block_states,
+      positions=cur_pos[None],
+      prev_conv_bk=cache.conv_bk,
+      prev_conv_bv=cache.conv_bv,
+  )
+  a_k_cache = cache.a_k_cache.at[:, cur_pos].set(a_k_t[:, 0])
+  b_k_cache = cache.b_k_cache.at[:, cur_pos].set(b_k_t[:, 0])
+  a_v_cache = cache.a_v_cache.at[:, cur_pos].set(a_v_t[:, 0])
+  b_v_cache = cache.b_v_cache.at[:, cur_pos].set(b_v_t[:, 0])
+
+  # 4. Coda layers (block N-1; note global attention masks `s <= cur_pos - W`, so
+  #    writing `cur_pos` above cannot leak into token `cur_pos`.)
+  for offset in range(cfg.n_coda_layers):
+    l_idx = cfg.n_write_layers + offset
+    layer_mod = YAMLayer(cfg, has_tn_gram=(l_idx in tn_map), parent=None)
+    layer_params = params["coda"][f"layer_{l_idx}"]
+    tn_slot = tn_map.get(l_idx)
+    k_tn_l = k_tn_all[tn_slot] if tn_slot is not None else None
+    v_tn_l = v_tn_all[tn_slot] if tn_slot is not None else None
+    prev_tn_conv_l = tn_conv[:, tn_slot] if tn_slot is not None else None
+
+    partial_block, k_r, v_r, pos_r, n_ck, n_cv, n_tnc = layer_mod.apply(
+        {"params": layer_params},
+        blocks=blocks,
+        partial_block=partial_block,
+        cur_pos=cur_pos,
+        k_loc_ring=k_loc_ring[:, l_idx],
+        v_loc_ring=v_loc_ring[:, l_idx],
+        loc_ring_pos=loc_ring_pos_in,
+        prev_conv_k=conv_k_loc[:, l_idx],
+        prev_conv_v=conv_v_loc[:, l_idx],
+        a_k_cache_l=a_k_cache[:, :, :, l_idx, :],
+        b_k_cache=b_k_cache,
+        a_v_cache_l=a_v_cache[:, :, :, l_idx, :],
+        b_v_cache=b_v_cache,
+        k_tn=k_tn_l,
+        v_tn=v_tn_l,
+        prev_tn_conv=prev_tn_conv_l,
+        method=YAMLayer.forward_decode_step,
+    )
+    k_loc_ring = k_loc_ring.at[:, l_idx].set(k_r)
+    v_loc_ring = v_loc_ring.at[:, l_idx].set(v_r)
+    loc_ring_pos_out = pos_r
+    conv_k_loc = conv_k_loc.at[:, l_idx].set(n_ck)
+    conv_v_loc = conv_v_loc.at[:, l_idx].set(n_cv)
+    if tn_slot is not None and n_tnc is not None:
+      tn_conv = tn_conv.at[:, tn_slot].set(n_tnc)
+
+  if partial_block is not None:
+    blocks.append(partial_block)
+
+  # 5. Final AttnRes + RMSNorm + LM head
+  h_final = block_attn_res(blocks, params["coda"]["final_attn_res_q"], eps=cfg.rms_norm_eps)
+  h_final = RMSNorm(eps=cfg.rms_norm_eps, parent=None).apply(
+      {"params": params["coda"]["final_norm"]}, h_final
+  )
+  if cfg.tie_embeddings:
+    logits = jnp.einsum(
+        "btd,vd->btv", h_final.astype(jnp.float32), embed_table.astype(jnp.float32)
+    )
+  else:
+    logits = nn.Dense(cfg.vocab_size, use_bias=False, parent=None).apply(
+        {"params": params["coda"]["lm_head"]}, h_final
+    ).astype(jnp.float32)
+
+  next_cache = DecodeCache(
+      cur_pos=cur_pos + 1,
+      a_k_cache=a_k_cache,
+      b_k_cache=b_k_cache,
+      a_v_cache=a_v_cache,
+      b_v_cache=b_v_cache,
+      k_loc_ring=k_loc_ring,
+      v_loc_ring=v_loc_ring,
+      loc_ring_pos=loc_ring_pos_out,
+      conv_k_loc=conv_k_loc,
+      conv_v_loc=conv_v_loc,
+      conv_bk=next_conv_bk,
+      conv_bv=next_conv_bv,
+      tn_token_hist=next_tn_hist,
+      tn_conv=tn_conv,
+  )
+  return logits, next_cache
+
+
+def count_parameters(params: Any) -> dict[str, int]:
+  """Break down parameter counts by architectural component."""
+
+  def _sum(tree) -> int:
+    return int(sum(int(x.size) for x in jax.tree.leaves(tree)))
+
+  counts: dict[str, int] = {}
+  counts["embed"] = _sum(params["embed"])
+  counts["tn_gram"] = _sum(params.get("tn_gram", {}))
+  counts["tpa_kv"] = _sum(params["trunk"]["tpa_kv"])
+
+  trunk_layers = {k: v for k, v in params["trunk"].items() if k != "tpa_kv"}
+  counts["trunk_layers"] = _sum(trunk_layers)
+  counts["coda_and_head"] = _sum(params["coda"])
+  counts["backbone_total"] = (
+      counts["embed"] + counts["tpa_kv"] + counts["trunk_layers"] + counts["coda_and_head"]
+  )
+  counts["total"] = counts["backbone_total"] + counts["tn_gram"]
+  return counts
+
+
+def estimate_hbm_bytes(
+    cfg: YAMConfig,
+    batch_size_per_device: int = 8,
+    n_devices: int = 8,
+) -> dict[str, float]:
+  """Estimate per-chip HBM usage (GiB) on TPU v5e-8 under ZeRO-1 (Muon + AdamW)."""
+  model = YAMModel(cfg)
+  dummy = jax.ShapeDtypeStruct((1, cfg.seq_len), jnp.int32)
+  shapes = jax.eval_shape(model.init, jax.random.PRNGKey(0), dummy)["params"]
+  counts = count_parameters(shapes)
+
+  total_p = counts["total"]
+  tn_p = counts["tn_gram"]
+  emb_p = counts["embed"]
+  matrix_p = total_p - tn_p - emb_p
+
+  # ZeRO-1: BF16 replicated weights + sharded FP32 master + optimizer states across n_devices
+  replicated_bf16 = total_p * 2
+  sharded_master_fp32 = (total_p * 4) / n_devices
+  # AdamW = 2 FP32 moments (8 B/p) on TN-gram + embeddings; Muon = 1 FP32 momentum (4 B/p) on matrices
+  sharded_opt_fp32 = ((tn_p + emb_p) * 8 + matrix_p * 4) / n_devices
+
+  # Single materialized global KV buffer + backward accumulator (2x total in BF16)
+  glob_kv_single = (
+      batch_size_per_device * cfg.n_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2 * 2
+  )
+  glob_kv_fwd_bwd = 2 * glob_kv_single
+
+  # Saved per-chunk entry boundary states (K_loc/V_loc across all chunks, BF16)
+  boundary_buf = (
+      batch_size_per_device * cfg.n_write_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2 * 2
+  )
+
+  # Compact inference TPA KV cache per token (floats) vs standard GQA-4
+  tpa_kv_floats = (cfg.tpa_rank_k + cfg.tpa_rank_v) * (
+      cfg.n_layers * cfg.n_kv_heads + cfg.head_dim
+  )
+  std_gqa_floats = 2 * cfg.n_layers * cfg.n_kv_heads * cfg.head_dim
+
+  gib = 1024**3
+  return {
+      "replicated_bf16_gib": replicated_bf16 / gib,
+      "sharded_master_fp32_gib": sharded_master_fp32 / gib,
+      "sharded_opt_fp32_gib": sharded_opt_fp32 / gib,
+      "static_total_gib": (replicated_bf16 + sharded_master_fp32 + sharded_opt_fp32) / gib,
+      "global_kv_fwd_bwd_gib": glob_kv_fwd_bwd / gib,
+      "boundary_states_gib": boundary_buf / gib,
+      "estimated_total_before_chunk_acts_gib": (
+          replicated_bf16 + sharded_master_fp32 + sharded_opt_fp32 + glob_kv_fwd_bwd + boundary_buf
+      )
+      / gib,
+      "tpa_kv_floats_per_tok": float(tpa_kv_floats),
+      "std_gqa_floats_per_tok": float(std_gqa_floats),
+      "kv_compression_ratio": float(std_gqa_floats / tpa_kv_floats),
+  }
