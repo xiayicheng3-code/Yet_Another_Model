@@ -579,6 +579,18 @@ class YAMAttention(nn.Module):
     out = self._apply_gate_and_out_proj(attn_out, gate_logits)
     return out, k_loc_curr, v_loc_curr, next_conv_k, next_conv_v
 
+  def forward_full_seq_with_kv(
+      self,
+      x: jax.Array,
+      positions: jax.Array,
+      k_glob: jax.Array,
+      v_glob: jax.Array,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Full-sequence parallel `[B, T]` forward also returning post-RoPE `(k_loc, v_loc)`."""
+    q, k_loc, v_loc, gate_logits, _, _ = self._project_qkv_and_gate(x, positions)
+    attn_out = full_seq_joint_attention(q, k_loc, v_loc, k_glob, v_glob, self.cfg)
+    return self._apply_gate_and_out_proj(attn_out, gate_logits), k_loc, v_loc
+
   def forward_full_seq(
       self,
       x: jax.Array,
@@ -587,16 +599,15 @@ class YAMAttention(nn.Module):
       v_glob: jax.Array,
   ) -> jax.Array:
     """Full-sequence parallel `[B, T]` forward for the coda block."""
-    q, k_loc, v_loc, gate_logits, _, _ = self._project_qkv_and_gate(x, positions)
-    attn_out = full_seq_joint_attention(q, k_loc, v_loc, k_glob, v_glob, self.cfg)
-    return self._apply_gate_and_out_proj(attn_out, gate_logits)
+    out, _, _ = self.forward_full_seq_with_kv(x, positions, k_glob, v_glob)
+    return out
 
   def forward_full_seq_swa_only(
       self,
       x: jax.Array,
       positions: jax.Array,
   ) -> jax.Array:
-    """Full-sequence parallel `[B, T]` causal SWA-W forward (used by parallel MTP-1 head)."""
+    """Full-sequence parallel `[B, T]` causal SWA-W forward (optional non-KVShare MTP fallback)."""
     q, k_loc, v_loc, gate_logits, _, _ = self._project_qkv_and_gate(x, positions)
     attn_out = full_seq_swa_attention(q, k_loc, v_loc, self.cfg)
     return self._apply_gate_and_out_proj(attn_out, gate_logits)
@@ -642,3 +653,100 @@ class YAMAttention(nn.Module):
 
   def __call__(self, *args, **kwargs):
     return self.forward_chunk(*args, **kwargs)
+
+
+class KVShareQueryAttention(nn.Module):
+  """Query-only Joint-Softmax GQA reusing Layer L-1's local SWA-W + global TPA KV (GLM-5.2 KVShare).
+
+  Drops `W_K`, `W_V`, `conv_k`, `conv_v`, and `k_loc_norm` completely — projecting only
+  `W_Q` (+ QK-Norm + Partial RoPE), per-head sigmoid `W_gate`, and `W_O`. Grants MTP-1 full
+  `[0, t]` local + global context (compatible with both `online_einsum` and TPU Pallas `splash`)
+  at zero extra KV-cache cost during decoding.
+  """
+
+  cfg: YAMConfig
+
+  def setup(self) -> None:
+    d_model = self.cfg.d_model
+    n_heads = self.cfg.n_heads
+    head_dim = self.cfg.head_dim
+    dtype = self.cfg.dtype
+
+    self.w_q = nn.Dense(n_heads * head_dim, use_bias=False, dtype=dtype, param_dtype=jnp.float32)
+    self.w_o = nn.Dense(d_model, use_bias=False, dtype=dtype, param_dtype=jnp.float32)
+    gate_dim = n_heads if self.cfg.attn_gate_mode == "head" else n_heads * head_dim
+    self.w_gate = nn.Dense(gate_dim, use_bias=False, dtype=dtype, param_dtype=jnp.float32)
+    self.q_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
+
+  def _project_q_and_gate(
+      self, x: jax.Array, q_positions: jax.Array
+  ) -> tuple[jax.Array, jax.Array]:
+    bsz, seq_len, _ = x.shape
+    q = self.w_q(x).reshape(bsz, seq_len, self.cfg.n_heads, self.cfg.head_dim)
+    gate_logits = self.w_gate(x)
+    q = self.q_norm(q)
+    q = apply_partial_rope(
+        q,
+        positions=q_positions,
+        rope_fraction=self.cfg.rope_fraction,
+        theta=self.cfg.rope_theta,
+    )
+    q = jnp.transpose(q, (0, 2, 1, 3))
+    return q, gate_logits
+
+  def _apply_gate_and_out_proj(self, attn_out: jax.Array, gate_logits: jax.Array) -> jax.Array:
+    bsz, n_heads, seq_len, head_dim = attn_out.shape
+    y = jnp.transpose(attn_out, (0, 2, 1, 3))
+    gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(y.dtype)
+    if self.cfg.attn_gate_mode == "head":
+      y = y * gate[:, :, :, None]
+      y = y.reshape(bsz, seq_len, n_heads * head_dim)
+    else:
+      y = y.reshape(bsz, seq_len, n_heads * head_dim) * gate
+    return self.w_o(y)
+
+  def forward_full_seq(
+      self,
+      x: jax.Array,
+      q_positions: jax.Array,
+      k_loc: jax.Array,
+      v_loc: jax.Array,
+      k_glob: jax.Array,
+      v_glob: jax.Array,
+  ) -> jax.Array:
+    """Full-sequence parallel `[B, T]` joint-softmax attention over Layer L-1's shared KV."""
+    q, gate_logits = self._project_q_and_gate(x, q_positions)
+    attn_out = full_seq_joint_attention(q, k_loc, v_loc, k_glob, v_glob, self.cfg)
+    return self._apply_gate_and_out_proj(attn_out, gate_logits)
+
+  def forward_decode_step(
+      self,
+      x: jax.Array,
+      q_pos: jax.Array,
+      cur_pos: jax.Array,
+      k_loc_ring: jax.Array,
+      v_loc_ring: jax.Array,
+      loc_ring_pos: jax.Array,
+      a_k_cache_l: jax.Array,
+      b_k_cache: jax.Array,
+      a_v_cache_l: jax.Array,
+      b_v_cache: jax.Array,
+  ) -> jax.Array:
+    """Single-token KVShare decode reusing Layer L-1's SWA ring + FlashTPA factors (0 extra KV)."""
+    q, gate_logits = self._project_q_and_gate(x, q_pos[None])
+    attn_out = decode_step_tpa_joint_attention(
+        q,
+        k_loc_ring,
+        v_loc_ring,
+        loc_ring_pos,
+        a_k_cache_l,
+        b_k_cache,
+        a_v_cache_l,
+        b_v_cache,
+        cur_pos,
+        self.cfg,
+    )
+    return self._apply_gate_and_out_proj(attn_out, gate_logits)
+
+  def __call__(self, *args, **kwargs):
+    return self.forward_full_seq(*args, **kwargs)

@@ -3,7 +3,9 @@
 Runs BOTH arms back-to-back in ONE single Kaggle TPU v5e-8 session under strictly matched
 initialization, data order, and held-out NTP validation batches:
   - Arm A: Baseline YAM (pure Next-Token Prediction, `use_mtp=False`)
-  - Arm B: YAM + single parallel MTP-1 head after Block N-1 (`use_mtp=True`, outside scan)
+  - Arm B: YAM + single parallel MTP-1 head after Block N-1 (`use_mtp=True`, outside scan),
+           defaulting to GLM-5.2-style `KVShare` (reusing Layer L-1 local+global KV with
+           zero extra KV cache) + `Soft-MTP` (arXiv:2610.38331v2 KL gradient recovery)
 
 Cell 1 (index 0) contains ALL A/B hyperparameters and run settings.
 The final cell prints a matched-step & matched-wall-clock A/B verdict table, renders a
@@ -80,6 +82,7 @@ CELL_0_AB_HYPERPARAMS = '''\
 # Single-run apples-to-apples A/B test on Kaggle TPU v5e-8:
 #   Arm A -> Baseline YAM (pure NTP, use_mtp=False)
 #   Arm B -> YAM + Parallel MTP-1 head after Block N-1 (use_mtp=True, outside scan)
+#            Default: KVShare (reuses Layer L-1 local+global KV) + Soft-MTP (arXiv:2610.38331v2)
 #
 # Both arms share:
 #   - Identical initial weights on embed, tn_gram, trunk, and coda (verified at step 0!)
@@ -98,6 +101,8 @@ QUICK_TINY_TEST = False
 
 # --- 1. A/B Specific Settings ---
 MTP_LOSS_WEIGHT = 0.3           # Arm B auxiliary weight: total = ntp_loss + lambda * mtp_loss
+USE_SOFT_MTP = True             # True = Soft-MTP KL gradient recovery (arXiv:2610.38331v2); False = hard CE
+MTP_KV_SHARE = True             # True = GLM-5.2 KVShare (reuses Layer L-1 local+global KV); False = SWA-only
 MAX_ARM_MINUTES = 240.0         # 4h cap per arm -> BOTH arms + report fit Kaggle's 9h limit
 SAVE_FINAL_CKPTS = True         # Save final Orbax checkpoint for each arm
 OUT_DIR = "/kaggle/working/yam_mtp_ab"
@@ -327,6 +332,8 @@ cfg_arm_a = YAMConfig(
     tn_gram_conv_kernel=TN_GRAM_CONV_KERNEL,
     use_mtp=False,
     mtp_loss_weight=0.0,
+    use_soft_mtp=USE_SOFT_MTP,
+    mtp_kv_share=MTP_KV_SHARE,
     tie_embeddings=TIE_EMBEDDINGS,
     dtype_str=DTYPE,
     attn_backend=ATTN_BACKEND,
@@ -334,7 +341,18 @@ cfg_arm_a = YAMConfig(
     remat_coda_layers=REMAT_CODA_LAYERS,
 )
 
-cfg_arm_b = replace(cfg_arm_a, use_mtp=True, mtp_loss_weight=MTP_LOSS_WEIGHT)
+cfg_arm_b = replace(
+    cfg_arm_a,
+    use_mtp=True,
+    mtp_loss_weight=MTP_LOSS_WEIGHT,
+    use_soft_mtp=USE_SOFT_MTP,
+    mtp_kv_share=MTP_KV_SHARE,
+)
+_mtp_mode_str = (
+    f"{'Soft-MTP' if USE_SOFT_MTP else 'Hard-MTP'} + "
+    f"{'KVShare' if MTP_KV_SHARE else 'SWA-only'}"
+)
+ARM_B_LABEL = f"Arm B — YAM + {_mtp_mode_str} (lambda={MTP_LOSS_WEIGHT})"
 
 train_cfg = TrainConfig(
     batch_size_per_device=BATCH_SIZE_PER_DEVICE,
@@ -357,9 +375,12 @@ train_cfg = TrainConfig(
     max_session_minutes=MAX_ARM_MINUTES,
 )
 
-print(f"A/B Preset: {_active_preset} | Steps/arm: {TOTAL_STEPS:,} | MTP lambda: {MTP_LOSS_WEIGHT}")
+print(
+    f"A/B Preset: {_active_preset} | Steps/arm: {TOTAL_STEPS:,} | "
+    f"Arm B mode: {_mtp_mode_str} (lambda={MTP_LOSS_WEIGHT})"
+)
 print("Arm A (Baseline NTP):", cfg_arm_a)
-print("Arm B (NTP + MTP-1) :", cfg_arm_b)
+print("Arm B (MTP-1)       :", cfg_arm_b)
 '''
 
 
@@ -410,11 +431,11 @@ def _audit_arm(label: str, cfg: YAMConfig):
   return counts, hbm
 
 _counts_a, _hbm_a = _audit_arm("Arm A — Baseline YAM (Pure NTP)", cfg_arm_a)
-_counts_b, _hbm_b = _audit_arm(f"Arm B — YAM + Parallel MTP-1 (lambda={MTP_LOSS_WEIGHT})", cfg_arm_b)
+_counts_b, _hbm_b = _audit_arm(ARM_B_LABEL, cfg_arm_b)
 print(
     f"\\nMTP-1 overhead: +{_counts_b['mtp_head']/1e6:.2f}M train-only params "
     f"(+{100.0 * _counts_b['mtp_head'] / _counts_a['backbone_total']:.2f}% of backbone; "
-    f"0 extra inference params when discarded)."
+    f"0 extra KV cache with KVShare={MTP_KV_SHARE}, 0 extra inference params when discarded)."
 )
 '''
 
@@ -731,6 +752,8 @@ def run_arm(
       "tag": arm_tag,
       "label": arm_label,
       "use_mtp": model_cfg.use_mtp,
+      "use_soft_mtp": model_cfg.use_soft_mtp,
+      "mtp_kv_share": model_cfg.mtp_kv_share,
       "mtp_loss_weight": model_cfg.mtp_loss_weight,
       "steps_done": steps_done,
       "tokens_seen": steps_done * tokens_per_step,
@@ -749,7 +772,7 @@ def run_arm(
 
 
 res_a = run_arm("arm_a_ntp", "Arm A — Baseline YAM (Pure NTP)", cfg_arm_a, train_cfg)
-res_b = run_arm("arm_b_mtp1", f"Arm B — YAM + Parallel MTP-1 (lambda={MTP_LOSS_WEIGHT})", cfg_arm_b, train_cfg)
+res_b = run_arm("arm_b_mtp1", ARM_B_LABEL, cfg_arm_b, train_cfg)
 '''
 
 
@@ -777,18 +800,21 @@ speed_overhead_pct = 100.0 * (res_a["steady_tok_s"] / max(res_b["steady_tok_s"],
 
 # Clear decision verdict
 if delta_val_final < -0.005 and delta_val_wallclock < -0.005:
-  verdict = "WIN: Parallel MTP-1 improves NTP validation loss on BOTH matched-step AND matched-wall-clock."
+  verdict = f"WIN: {_mtp_mode_str} improves NTP validation loss on BOTH matched-step AND matched-wall-clock."
 elif delta_val_final < -0.005 and delta_val_wallclock >= -0.005:
-  verdict = "MIXED: MTP-1 improves per-step NTP loss, but step-time overhead offsets it on matched-wall-clock."
+  verdict = f"MIXED: {_mtp_mode_str} improves per-step NTP loss, but step-time overhead offsets it on matched-wall-clock."
 elif abs(delta_val_final) <= 0.005:
   verdict = "NEUTRAL: Within noise (+/-0.005 nats) — keep pure NTP for faster Kaggle throughput."
 else:
   verdict = "REGRESSION: Baseline pure NTP wins — keep MTP-1 disabled and add a post-hoc drafter later."
 
 print("\\n" + "#" * 80)
-print("  YAM PARALLEL MTP-1 A/B TEST RESULTS (Single-Run Summary)")
+print(f"  YAM PARALLEL MTP-1 A/B TEST RESULTS ({_mtp_mode_str})")
 print("#" * 80)
-print(f"  Preset / Data          : {_active_preset} | DATA_MODE={DATA_MODE} | lambda={MTP_LOSS_WEIGHT}")
+print(
+    f"  Preset / Data          : {_active_preset} | DATA_MODE={DATA_MODE} | "
+    f"lambda={MTP_LOSS_WEIGHT} | soft={USE_SOFT_MTP} | kv_share={MTP_KV_SHARE}"
+)
 print(f"  Step-0 Parity Check    : |ArmB - ArmA| = {step0_diff:.2e} (should be ~0)")
 print("-" * 80)
 print(f"  {'Metric':32s} | {'Arm A (NTP)':>14s} | {'Arm B (MTP-1)':>14s} | {'Delta (B-A)':>12s}")
@@ -812,6 +838,8 @@ ab_summary = {
     "preset": _active_preset,
     "data_mode": DATA_MODE,
     "mtp_loss_weight": MTP_LOSS_WEIGHT,
+    "use_soft_mtp": USE_SOFT_MTP,
+    "mtp_kv_share": MTP_KV_SHARE,
     "step0_val_diff": step0_diff,
     "delta_val_ntp_final": delta_val_final,
     "delta_val_ntp_best": delta_val_best,
@@ -861,7 +889,7 @@ try:
 
   # 3. Recurrence Stability kv_g0/gL
   axes[1, 0].plot(ha["step"], ha["kv_grad_ratio"], color="tab:blue", label="Arm A (NTP)")
-  axes[1, 0].plot(hb["step"], hb["kv_grad_ratio"], color="tab:orange", label="Arm B (MTP-1)")
+  axes[1, 0].plot(hb["step"], hb["kv_grad_ratio"], color="tab:orange", label=f"Arm B ({_mtp_mode_str})")
   axes[1, 0].set_title("Recurrence Stability: ||dKV_chunk0|| / ||dKV_chunk(M-2)||")
   axes[1, 0].set_xlabel("Step")
   axes[1, 0].set_ylabel("Gradient Norm Ratio")
@@ -871,7 +899,7 @@ try:
   # 4. Arm B Aux MTP-1 Loss (t+2) & Throughput
   axes[1, 1].plot(hb["step"], hb["mtp_loss"], color="tab:green", lw=2, label="Arm B aux MTP-1 (t+2)")
   axes[1, 1].plot(hb["step"], hb["ntp_loss"], color="tab:orange", ls="--", alpha=0.7, label="Arm B NTP (t+1)")
-  axes[1, 1].set_title(f"Arm B Auxiliary MTP-1 Loss (Overhead: {speed_overhead_pct:+.1f}% step time)")
+  axes[1, 1].set_title(f"Arm B {_mtp_mode_str} (Overhead: {speed_overhead_pct:+.1f}% step time)")
   axes[1, 1].set_xlabel("Step")
   axes[1, 1].set_ylabel("Cross-Entropy (nats)")
   axes[1, 1].legend()
@@ -898,13 +926,15 @@ def build_mtp_ab_notebook() -> dict:
       # Literal FIRST cell: all A/B hyperparameters!
       _code_cell(CELL_0_AB_HYPERPARAMS, "cell-01-ab-hyperparams"),
       _md_cell(
-          "## Yet Another Model (YAM) — Single-Run Parallel MTP-1 A/B Test (Kaggle TPU v5e-8)\n\n"
+          "## Yet Another Model (YAM) — Single-Run Parallel Soft-MTP + KVShare A/B Test (Kaggle TPU v5e-8)\n\n"
           "Hit **Run All** after editing **Cell 1** above. This self-contained notebook executes both arms "
           "back-to-back with identical shared-backbone initialization, identical token batches, and identical "
           "held-out NTP validation batches:\n"
           "- **Arm A:** Baseline YAM (pure Next-Token Prediction)\n"
-          "- **Arm B:** YAM + single parallel **MTP-1** head attached after Block `N-1` (outside the recurrent scan, "
-          "sharing `embed_table` and `chunked_linear_cross_entropy`, detachable at inference)\n\n"
+          "- **Arm B:** YAM + single parallel **MTP-1** head attached after Block `N-1` (outside the recurrent scan), "
+          "combining **GLM-5.2 KVShare** (reuses Layer `L-1`'s local SWA-128 + unified global TPA KV for full `[0, t]` "
+          "context with zero extra KV cache) and **Soft-MTP** (`arXiv:2610.38331v2` straight-through KL gradient-recovery "
+          "routing, both toggleable in Cell 1)\n\n"
           "At completion, **Cell 12** reports matched-step & matched-wall-clock NTP validation loss/PPL, "
           "throughput overhead, `kv_g0/gL` recurrence stability, a 2×2 plot dashboard, and `ab_results.json`.",
           "cell-01b-overview",
@@ -936,7 +966,7 @@ def build_mtp_ab_notebook() -> dict:
       ),
       _code_cell(
           "# =============================================================================\n"
-          "# CELL 6: Joint-Softmax GQA Attention, SWA-W Attention (MTP) & FlashTPA Decode\n"
+          "# CELL 6: Joint-Softmax GQA, KVShare Query Attention & FlashTPA Decode\n"
           "# =============================================================================\n"
           + attention_body,
           "cell-06-attention",

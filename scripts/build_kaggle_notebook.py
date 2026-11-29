@@ -125,6 +125,11 @@ TN_GRAM_RANK = 1536             # 5 * 50,305 * 1,536 = 386.3M + 12.6M M_K/M_V = 
 TN_GRAM_LAYERS = (1,)           # Layer indices (0-based) receiving TN-gram memory
 TN_GRAM_CONV_KERNEL = 4
 
+USE_MTP = False                 # Optional parallel MTP-1 head after Block N-1 (see A/B notebook!)
+MTP_LOSS_WEIGHT = 0.3           # Auxiliary MTP-1 loss weight when USE_MTP=True
+USE_SOFT_MTP = True             # Soft-MTP KL gradient-recovery routing (arXiv:2610.38331v2)
+MTP_KV_SHARE = True             # GLM-5.2 KVShare (reuses Layer L-1 local+global KV; 0 extra cache)
+
 TIE_EMBEDDINGS = True
 DTYPE = "bfloat16"              # "bfloat16" on TPU v5e-8 ("float32" for CPU debugging)
 ATTN_BACKEND = "online_einsum"  # "online_einsum" (zero KV copy) or "splash" (TPU Pallas Splash)
@@ -317,6 +322,10 @@ model_cfg = YAMConfig(
     tn_gram_rank=TN_GRAM_RANK,
     tn_gram_layers=tuple(TN_GRAM_LAYERS),
     tn_gram_conv_kernel=TN_GRAM_CONV_KERNEL,
+    use_mtp=USE_MTP,
+    mtp_loss_weight=MTP_LOSS_WEIGHT,
+    use_soft_mtp=USE_SOFT_MTP,
+    mtp_kv_share=MTP_KV_SHARE,
     tie_embeddings=TIE_EMBEDDINGS,
     dtype_str=DTYPE,
     attn_backend=ATTN_BACKEND,

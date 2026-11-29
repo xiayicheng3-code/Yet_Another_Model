@@ -28,7 +28,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-from yam.attention import YAMAttention
+from yam.attention import KVShareQueryAttention, YAMAttention
 from yam.config import YAMConfig
 from yam.nn_ops import RMSNorm, block_attn_res
 from yam.tn_gram import TNGramGate, TNGramMemory
@@ -179,6 +179,23 @@ class YAMLayer(nn.Module):
         self.attn_norm(h_attn), positions=positions, k_glob=k_glob, v_glob=v_glob
     )
     return self._post_attn_mlp(blocks, partial_block, attn_out)
+
+  def forward_full_seq_with_kv(
+      self,
+      blocks: list[jax.Array],
+      partial_block: jax.Array | None,
+      positions: jax.Array,
+      k_glob: jax.Array,
+      v_glob: jax.Array,
+      k_tn: jax.Array | None = None,
+      v_tn: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Full-sequence forward also returning post-RoPE local `(k_loc, v_loc)` for KVShare MTP."""
+    h_attn, partial_block, _ = self._pre_attn_mix(blocks, partial_block, k_tn, v_tn, None)
+    attn_out, k_loc, v_loc = self.attn.forward_full_seq_with_kv(
+        self.attn_norm(h_attn), positions=positions, k_glob=k_glob, v_glob=v_glob
+    )
+    return self._post_attn_mlp(blocks, partial_block, attn_out), k_loc, v_loc
 
   def forward_decode_step(
       self,
@@ -703,7 +720,11 @@ class CodaAndHead(nn.Module):
 
   def setup(self) -> None:
     coda_tn_set = set(_coda_tn_indices(self.cfg))
-    layer_cls = nn.remat(YAMLayer) if self.cfg.remat_coda_layers else YAMLayer
+    layer_cls = (
+        nn.remat(YAMLayer, methods=["forward_full_seq", "forward_full_seq_with_kv"])
+        if self.cfg.remat_coda_layers
+        else YAMLayer
+    )
     self.coda_layers = [
         layer_cls(
             self.cfg,
@@ -725,6 +746,58 @@ class CodaAndHead(nn.Module):
           name="lm_head",
       )
 
+  def _run_coda_hidden(
+      self,
+      block_states_full: jax.Array,
+      k_glob_coda: jax.Array,
+      v_glob_coda: jax.Array,
+      tn_k_coda: jax.Array,
+      tn_v_coda: jax.Array,
+      capture_last_kv: bool = False,
+  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    seq_len = block_states_full.shape[2]
+    positions = jnp.arange(seq_len, dtype=jnp.int32)
+    coda_tn_map = {
+        l_idx - self.cfg.n_write_layers: idx for idx, l_idx in enumerate(_coda_tn_indices(self.cfg))
+    }
+
+    blocks = [block_states_full[i] for i in range(block_states_full.shape[0])]
+    partial_block: jax.Array | None = None
+    k_loc_last: jax.Array | None = None
+    v_loc_last: jax.Array | None = None
+    last_offset = self.cfg.n_coda_layers - 1
+
+    for offset, layer in enumerate(self.coda_layers):
+      tn_slot = coda_tn_map.get(offset)
+      k_tn_l = tn_k_coda[tn_slot] if tn_slot is not None else None
+      v_tn_l = tn_v_coda[tn_slot] if tn_slot is not None else None
+      if capture_last_kv and offset == last_offset:
+        partial_block, k_loc_last, v_loc_last = layer.forward_full_seq_with_kv(
+            blocks=blocks,
+            partial_block=partial_block,
+            positions=positions,
+            k_glob=k_glob_coda[:, offset],
+            v_glob=v_glob_coda[:, offset],
+            k_tn=k_tn_l,
+            v_tn=v_tn_l,
+        )
+      else:
+        partial_block = layer.forward_full_seq(
+            blocks=blocks,
+            partial_block=partial_block,
+            positions=positions,
+            k_glob=k_glob_coda[:, offset],
+            v_glob=v_glob_coda[:, offset],
+            k_tn=k_tn_l,
+            v_tn=v_tn_l,
+        )
+
+    if partial_block is not None:
+      blocks.append(partial_block)
+
+    h_final = block_attn_res(blocks, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
+    return self.final_norm(h_final), k_loc_last, v_loc_last
+
   def forward_hidden(
       self,
       block_states_full: jax.Array,
@@ -734,34 +807,35 @@ class CodaAndHead(nn.Module):
       tn_v_coda: jax.Array,
   ) -> jax.Array:
     """Run parallel coda block + final AttnRes + final RMSNorm -> `h_final [B, T, d_model]`."""
-    seq_len = block_states_full.shape[2]
-    positions = jnp.arange(seq_len, dtype=jnp.int32)
-    coda_tn_map = {
-        l_idx - self.cfg.n_write_layers: idx for idx, l_idx in enumerate(_coda_tn_indices(self.cfg))
-    }
+    h_final, _, _ = self._run_coda_hidden(
+        block_states_full,
+        k_glob_coda,
+        v_glob_coda,
+        tn_k_coda,
+        tn_v_coda,
+        capture_last_kv=False,
+    )
+    return h_final
 
-    blocks = [block_states_full[i] for i in range(block_states_full.shape[0])]
-    partial_block: jax.Array | None = None
-
-    for offset, layer in enumerate(self.coda_layers):
-      tn_slot = coda_tn_map.get(offset)
-      k_tn_l = tn_k_coda[tn_slot] if tn_slot is not None else None
-      v_tn_l = tn_v_coda[tn_slot] if tn_slot is not None else None
-      partial_block = layer.forward_full_seq(
-          blocks=blocks,
-          partial_block=partial_block,
-          positions=positions,
-          k_glob=k_glob_coda[:, offset],
-          v_glob=v_glob_coda[:, offset],
-          k_tn=k_tn_l,
-          v_tn=v_tn_l,
-      )
-
-    if partial_block is not None:
-      blocks.append(partial_block)
-
-    h_final = block_attn_res(blocks, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
-    return self.final_norm(h_final)
+  def forward_hidden_with_last_kv(
+      self,
+      block_states_full: jax.Array,
+      k_glob_coda: jax.Array,
+      v_glob_coda: jax.Array,
+      tn_k_coda: jax.Array,
+      tn_v_coda: jax.Array,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Run parallel coda block + final AttnRes -> `(h_final, k_loc_last, v_loc_last)` for KVShare."""
+    h_final, k_loc_last, v_loc_last = self._run_coda_hidden(
+        block_states_full,
+        k_glob_coda,
+        v_glob_coda,
+        tn_k_coda,
+        tn_v_coda,
+        capture_last_kv=True,
+    )
+    assert k_loc_last is not None and v_loc_last is not None
+    return h_final, k_loc_last, v_loc_last
 
   def __call__(
       self,
@@ -791,12 +865,16 @@ class CodaAndHead(nn.Module):
 class MTPHead(nn.Module):
   """Single parallel MTP-1 head attached after Block N-1 (outside the recurrent scan).
 
-  Follows DeepSeek-V3's causal MTP fusion:
+  Follows DeepSeek-V3's causal MTP fusion + GLM-5.2-style KVShare (`mtp_kv_share=True`):
     1. RMSNorm(`h_final[t]`) concatenated with RMSNorm(`embed(x_{t+1})`) -> linear `2d -> d`.
-    2. One parallel causal SWA-W GQA block (reusing YAM's QK-Norm, 4-tap causal KV conv,
-       Partial RoPE 0.25, and per-head sigmoid output gate) + SwiGLU FFN + `out_norm`.
-    3. Shared output LM head (`chunked_linear_cross_entropy`) predicting `x_{t+2}` for
-       `t = 0 .. T - 2` (strictly causal, zero leakage, detachable at inference).
+    2. When `mtp_kv_share=True` (default): `KVShareQueryAttention` projects ONLY queries
+       (at `positions = t + 1` matching `x_{t+1}`'s frame) + per-head sigmoid gate + `W_O`,
+       reusing Layer `L-1`'s already-computed local SWA-W KV `[t-W+1, t]` and unified
+       global TPA KV `[0, t-W]` via exact joint softmax (full `[0, t]` context, supports
+       both `online_einsum` and TPU Pallas `splash`, zero extra KV cache at decode).
+       When `mtp_kv_share=False`: falls back to an independent causal SWA-W GQA block.
+    3. SwiGLU FFN + `out_norm`, feeding the shared output LM head (`chunked_linear_cross_entropy`)
+       predicting `x_{t+2}` for `t = 0 .. T - 2` (strictly causal, detachable at inference).
   """
 
   cfg: YAMConfig
@@ -810,18 +888,85 @@ class MTPHead(nn.Module):
         self.cfg.d_model, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="proj_fuse"
     )
     self.attn_norm = RMSNorm(eps=eps, name="attn_norm")
-    self.attn = YAMAttention(self.cfg, name="attn")
+    if self.cfg.mtp_kv_share:
+      self.attn = KVShareQueryAttention(self.cfg, name="attn")
+    else:
+      self.attn = YAMAttention(self.cfg, name="attn")
     self.mlp_norm = RMSNorm(eps=eps, name="mlp_norm")
     self.mlp = SwiGLUFFN(self.cfg, name="mlp")
     self.out_norm = RMSNorm(eps=eps, name="out_norm")
 
-  def __call__(self, h_final: jax.Array, next_tok_emb: jax.Array) -> jax.Array:
-    """Map `(h_final [B, T, d], next_tok_emb [B, T, d])` -> normalized `h_mtp [B, T, d]`."""
+  def __call__(
+      self,
+      h_final: jax.Array,
+      next_tok_emb: jax.Array,
+      k_loc_last: jax.Array | None = None,
+      v_loc_last: jax.Array | None = None,
+      k_glob_last: jax.Array | None = None,
+      v_glob_last: jax.Array | None = None,
+  ) -> jax.Array:
+    """Map `(h_final [B, T, d], next_tok_emb [B, T, d], optional shared KV)` -> `h_mtp [B, T, d]`."""
     seq_len = h_final.shape[1]
-    positions = jnp.arange(seq_len, dtype=jnp.int32)
     fused = jnp.concatenate([self.h_norm(h_final), self.emb_norm(next_tok_emb)], axis=-1)
     x = self.proj_fuse(fused)
-    x = x + self.attn.forward_full_seq_swa_only(self.attn_norm(x), positions)
+    if self.cfg.mtp_kv_share:
+      assert (
+          k_loc_last is not None
+          and v_loc_last is not None
+          and k_glob_last is not None
+          and v_glob_last is not None
+      ), "KVShare MTPHead requires (k_loc_last, v_loc_last, k_glob_last, v_glob_last)"
+      # Query at index t represents position t+1 (fusing h_final[t] and embed(x_{t+1})),
+      # attending over Layer L-1 keys at s <= t with exact 1-step relative RoPE geometry.
+      q_positions = jnp.arange(seq_len, dtype=jnp.int32) + 1
+      attn_out = self.attn.forward_full_seq(
+          self.attn_norm(x),
+          q_positions=q_positions,
+          k_loc=k_loc_last,
+          v_loc=v_loc_last,
+          k_glob=k_glob_last,
+          v_glob=v_glob_last,
+      )
+    else:
+      positions = jnp.arange(seq_len, dtype=jnp.int32)
+      attn_out = self.attn.forward_full_seq_swa_only(self.attn_norm(x), positions)
+    x = x + attn_out
+    x = x + self.mlp(self.mlp_norm(x))
+    return self.out_norm(x)
+
+  def forward_decode_step(
+      self,
+      h_final_t: jax.Array,
+      next_tok_emb_t: jax.Array,
+      cur_pos: jax.Array,
+      cache: DecodeCache,
+  ) -> jax.Array:
+    """Single-token KVShare MTP-1 draft step reusing Layer L-1's existing `DecodeCache`.
+
+    Args:
+      h_final_t: Final normalized backbone state `[B, 1, d_model]` at token position `cur_pos`.
+      next_tok_emb_t: Embedding `[B, 1, d_model]` of sampled token `x_{cur_pos + 1}`.
+      cur_pos: Scalar int32 position `t` whose KV was just written into `cache`
+        (i.e. `next_cache.cur_pos - 1`).
+      cache: Backbone `DecodeCache` containing Layer `L-1`'s SWA ring and TPA factors.
+    """
+    assert self.cfg.mtp_kv_share, "forward_decode_step requires mtp_kv_share=True"
+    fused = jnp.concatenate([self.h_norm(h_final_t), self.emb_norm(next_tok_emb_t)], axis=-1)
+    x = self.proj_fuse(fused)
+    last_l = self.cfg.n_layers - 1
+    attn_out = self.attn.forward_decode_step(
+        self.attn_norm(x),
+        q_pos=cur_pos + 1,
+        cur_pos=cur_pos,
+        k_loc_ring=cache.k_loc_ring[:, last_l],
+        v_loc_ring=cache.v_loc_ring[:, last_l],
+        loc_ring_pos=cache.loc_ring_pos,
+        a_k_cache_l=cache.a_k_cache[:, :, :, last_l, :],
+        b_k_cache=cache.b_k_cache,
+        a_v_cache_l=cache.a_v_cache[:, :, :, last_l, :],
+        b_v_cache=cache.b_v_cache,
+    )
+    x = x + attn_out
     x = x + self.mlp(self.mlp_norm(x))
     return self.out_norm(x)
 
@@ -963,7 +1108,13 @@ class YAMModel(nn.Module):
     )
     if self.is_initializing() and self.cfg.use_mtp:
       # Initialize MTPHead parameters cleanly without affecting embed/trunk/coda PRNG keys.
-      _ = self.mtp(tok_emb, tok_emb)
+      if self.cfg.mtp_kv_share:
+        dummy_kv = jnp.zeros(
+            (bsz, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim), dtype=self.cfg.dtype
+        )
+        _ = self.mtp(tok_emb, tok_emb, dummy_kv, dummy_kv, dummy_kv, dummy_kv)
+      else:
+        _ = self.mtp(tok_emb, tok_emb)
     return logits
 
 
@@ -1088,8 +1239,10 @@ def value_and_grad_with_kv_diag(
   Uses:
     - Chunked linear cross-entropy (`chunked_linear_cross_entropy`) so `[B, T, V]` logits
       are never materialized in HBM (~0.4 GiB peak vs ~9.9 GiB naive).
-    - Optional parallel MTP-1 head (`cfg.use_mtp=True`) attached after Block N-1, adding
-      `cfg.mtp_loss_weight * mtp_loss` while keeping NTP & MTP losses separately logged.
+    - Optional parallel MTP-1 head (`cfg.use_mtp=True`) attached after Block N-1, supporting
+      GLM-5.2-style `KVShare` (`cfg.mtp_kv_share=True`, reusing Layer `L-1` local+global KV)
+      and `Soft-MTP` (`cfg.use_soft_mtp=True`, arXiv:2610.38331v2 straight-through KL gradient
+      recovery) while keeping NTP & MTP losses separately logged.
     - FP32 gradient accumulation across all `M` chunks in `_trunk_scan_bwd_impl`.
     - FP32 scatter-add for both `embed` and (when rank-sharded) `tn_gram.factors`.
   """
@@ -1119,28 +1272,76 @@ def value_and_grad_with_kv_diag(
     block_states_full = all_bs_in.transpose(1, 2, 0, 3, 4).reshape(
         cfg.n_kv_sources, bsz, seq_len, cfg.d_model
     )
-    h_final = coda_mod.apply(
-        {"params": p_c},
-        block_states_full,
-        k_in[:, cfg.n_write_layers :],
-        v_in[:, cfg.n_write_layers :],
-        tnk_coda_in,
-        tnv_coda_in,
-        method=CodaAndHead.forward_hidden,
-    )
+    k_glob_coda = k_in[:, cfg.n_write_layers :]
+    v_glob_coda = v_in[:, cfg.n_write_layers :]
+    if mtp_mod is not None and cfg.mtp_kv_share:
+      h_final, k_loc_last, v_loc_last = coda_mod.apply(
+          {"params": p_c},
+          block_states_full,
+          k_glob_coda,
+          v_glob_coda,
+          tnk_coda_in,
+          tnv_coda_in,
+          method=CodaAndHead.forward_hidden_with_last_kv,
+      )
+    else:
+      h_final = coda_mod.apply(
+          {"params": p_c},
+          block_states_full,
+          k_glob_coda,
+          v_glob_coda,
+          tnk_coda_in,
+          tnv_coda_in,
+          method=CodaAndHead.forward_hidden,
+      )
+      k_loc_last = v_loc_last = None
+
     lm_weight = emb_tbl if cfg.tie_embeddings else p_c["lm_head"]["kernel"].T
-    ntp_loss = chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size=cfg.chunk_size)
 
     if mtp_mod is not None:
       next_tok_emb = emb_tbl[targets].astype(cfg.dtype)
-      h_mtp = mtp_mod.apply({"params": p_m}, h_final, next_tok_emb)
+      if cfg.mtp_kv_share:
+        h_mtp = mtp_mod.apply(
+            {"params": p_m},
+            h_final,
+            next_tok_emb,
+            k_loc_last,
+            v_loc_last,
+            k_glob_coda[:, -1],
+            v_glob_coda[:, -1],
+        )
+      else:
+        h_mtp = mtp_mod.apply({"params": p_m}, h_final, next_tok_emb)
+
       mtp_targets = jnp.concatenate([targets[:, 1:], jnp.zeros_like(targets[:, :1])], axis=1)
       mtp_mask = (jnp.arange(seq_len) < (seq_len - 1)).astype(jnp.float32)[None, :]
       mtp_loss = chunked_linear_cross_entropy(
           h_mtp, lm_weight, mtp_targets, chunk_size=cfg.chunk_size, token_mask=mtp_mask
       )
+
+      if cfg.use_soft_mtp and cfg.mtp_loss_weight > 0.0 and seq_len > 1:
+        # Soft-MTP KL gradient-recovery trick (arXiv:2610.38331v2):
+        # Numerically 0 in forward (NTP loss & NTP path gradients are untouched).
+        # In backward, cancels the noisy one-hot target residual in dL/dh_mtp,
+        # backpropagating pure forward-KL self-distillation (p_mtp[t] - sg(p_ntp[t+1]))
+        # into the MTP head and shared trunk while keeping cross-entropy on lm_weight.
+        alpha = jnp.asarray(
+            cfg.mtp_loss_weight * float(seq_len) / float(seq_len - 1), dtype=jnp.float32
+        )
+        h_mtp_f32 = h_mtp[:, :-1, :].astype(jnp.float32)
+        st_zero = (-alpha * (h_mtp_f32 - jax.lax.stop_gradient(h_mtp_f32))).astype(h_final.dtype)
+        h_ntp_for_ce = h_final.at[:, 1:, :].add(st_zero)
+      else:
+        h_ntp_for_ce = h_final
+
+      ntp_loss = chunked_linear_cross_entropy(
+          h_ntp_for_ce, lm_weight, targets, chunk_size=cfg.chunk_size
+      )
       total_loss = ntp_loss + jnp.asarray(cfg.mtp_loss_weight, dtype=jnp.float32) * mtp_loss
     else:
+      ntp_loss = chunked_linear_cross_entropy(
+          h_final, lm_weight, targets, chunk_size=cfg.chunk_size
+      )
       mtp_loss = jnp.array(0.0, dtype=jnp.float32)
       total_loss = ntp_loss
 
@@ -1228,7 +1429,8 @@ def decode_step(
     token_id: jax.Array,
     cache: DecodeCache,
     cfg: YAMConfig,
-) -> tuple[jax.Array, DecodeCache]:
+    return_hidden: bool = False,
+):
   """Single-token autoregressive forward pass with compact FlashTPA KV cache.
 
   Mathematically identical to the chunk-128 training forward pass at every token `t`.
@@ -1238,9 +1440,12 @@ def decode_step(
     token_id: Current token IDs `[B, 1]` (int32).
     cache: `DecodeCache` at position `cur_pos`.
     cfg: `YAMConfig`.
+    return_hidden: If True, also returns final normalized `h_final [B, 1, d_model]`
+      for optional zero-extra-cache `draft_mtp_step`.
 
   Returns:
-    `(logits [B, 1, V] float32, updated_cache)`.
+    `(logits [B, 1, V] float32, updated_cache)` (or `(logits, updated_cache, h_final)`
+    when `return_hidden=True`).
   """
   cur_pos = cache.cur_pos
   embed_table = params["embed"]["embedding"]
@@ -1399,7 +1604,55 @@ def decode_step(
       tn_token_hist=next_tn_hist,
       tn_conv=tn_conv,
   )
+  if return_hidden:
+    return logits, next_cache, h_final
   return logits, next_cache
+
+
+def draft_mtp_step(
+    params: Any,
+    h_final_t: jax.Array,
+    next_token_id: jax.Array,
+    cache_after_t: DecodeCache,
+    cfg: YAMConfig,
+) -> jax.Array:
+  """Draft token `x_{t+2}` logits using KVShare MTP-1 with ZERO extra KV cache.
+
+  Mathematically identical to training `MTPHead` at position `t`, reusing Layer `L-1`'s
+  already-written SWA-W ring and compact FlashTPA global KV factors in `cache_after_t`.
+
+  Args:
+    params: YAM parameter pytree containing `"mtp"`.
+    h_final_t: Normalized backbone hidden state `[B, 1, d_model]` from `decode_step(..., return_hidden=True)`.
+    next_token_id: Sampled token ID `x_{t+1}` of shape `[B, 1]` (int32).
+    cache_after_t: `DecodeCache` returned by `decode_step` for token `t` (`cur_pos == t + 1`).
+    cfg: `YAMConfig` with `use_mtp=True` and `mtp_kv_share=True`.
+
+  Returns:
+    FP32 draft logits `[B, 1, V]` predicting `x_{t+2}`.
+  """
+  assert cfg.use_mtp and cfg.mtp_kv_share, "draft_mtp_step requires use_mtp=True and mtp_kv_share=True"
+  embed_table = params["embed"]["embedding"]
+  next_tok_emb = embed_table[next_token_id].astype(cfg.dtype)
+  pos_t = cache_after_t.cur_pos - 1
+  h_mtp_t = MTPHead(cfg, parent=None).apply(
+      {"params": params["mtp"]},
+      h_final_t,
+      next_tok_emb,
+      pos_t,
+      cache_after_t,
+      method=MTPHead.forward_decode_step,
+  )
+  if cfg.tie_embeddings:
+    return jnp.einsum(
+        "btd,vd->btv",
+        h_mtp_t,
+        embed_table.astype(h_mtp_t.dtype),
+        preferred_element_type=jnp.float32,
+    )
+  return nn.Dense(cfg.vocab_size, use_bias=False, parent=None).apply(
+      {"params": params["coda"]["lm_head"]}, h_mtp_t
+  ).astype(jnp.float32)
 
 
 def count_parameters(params: Any) -> dict[str, int]:

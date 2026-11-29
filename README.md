@@ -47,26 +47,26 @@ Full preset (`YAMConfig.default_800m()`): **~408M dense SwiGLU backbone + ~399M 
 - `yam/nn_ops.py` — `RMSNorm`, Partial RoPE (`0.25`), XLA-unrolled 4-tap causal conv, `block_attn_res`
 - `yam/tn_gram.py` — `TNGramMemory` (pre-scan CP lookup + rank-sharded FP32 mode + absorbed K/V) and `TNGramGate`
 - `yam/tpa_kv.py` — `TPAGlobalKVWriter` and `expand_tpa_factors_to_gqa`
-- `yam/attention.py` — Joint-Softmax GQA (`online_einsum` and TPU Pallas static-mask + `SegmentIds` `splash` backends) + factor-space FlashTPA `decode_step_tpa_joint_attention`
-- `yam/model.py` — `YAMModel`, `chunked_linear_cross_entropy`, FP32-accumulating `jax.custom_vjp` chunk-128 reverse scan, parallel Coda block, `value_and_grad_with_kv_diag`, `eval_loss_chunked`, and exact `init_decode_cache` / `decode_step`
+- `yam/attention.py` — Joint-Softmax GQA (`online_einsum` and TPU Pallas static-mask + `SegmentIds` `splash` backends), `KVShareQueryAttention` (MTP-1 KV reuse), and factor-space FlashTPA `decode_step_tpa_joint_attention`
+- `yam/model.py` — `YAMModel`, `chunked_linear_cross_entropy`, FP32-accumulating `jax.custom_vjp` chunk-128 reverse scan, parallel Coda block, parallel `MTPHead` (`KVShare` + `Soft-MTP`), `value_and_grad_with_kv_diag`, `eval_loss_chunked`, and exact `init_decode_cache` / `decode_step` / `draft_mtp_step`
 - `yam/optim.py` — `optax.multi_transform`: Muon (2D & batched-3D matrices) + AdamW + high-LR zero-WD AdamW for TN-gram tables with WSD schedule
 - `yam/train.py` — Explicit `jax.shard_map` ZeRO-1 training & evaluation harness for TPU v5e-8 (rank-sharded FP32 TN-gram, sharded FP32 grad accumulator, Run-1 `kv_grad_ratio` stability metric)
 - `notebooks/yam_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 training notebook** (Cell 1 configures all hyperparameters; zero external repo imports required)
-- `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 Parallel MTP-1 A/B Test notebook** (runs Arm A Baseline NTP vs. Arm B NTP + MTP-1 back-to-back in one session with identical init/data/eval)
+- `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 Soft-MTP + KVShare A/B Test notebook** (runs Arm A Baseline NTP vs. Arm B NTP + parallel Soft-MTP / KVShare MTP-1 back-to-back in one session with identical init/data/eval)
 - `scripts/build_kaggle_notebook.py` — Rebuilds `notebooks/yam_kaggle_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/build_mtp_ab_notebook.py` — Rebuilds `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/inspect_model.py` — Zero-RAM parameter breakdown & TPU v5e-8 HBM estimator across the full scaling ladder
 - `scripts/train_kaggle_tpu.py` — Ready-to-run Kaggle TPU v5e-8 CLI training script with resume & session-limit checkpointing
 - `scripts/generate_demo.py` — JIT-compiled FlashTPA single-token autoregressive decoding demo
-- `tests/` — Causality, FlashTPA single-token decode equivalence, custom VJP vs. exact autodiff, chunked cross-entropy, parallel MTP-1 head & A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, and standalone notebook execution tests
+- `tests/` — Causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, and standalone notebook execution tests
 
 ---
 
 ## Quick Start
 
 ### 1. Run directly on Kaggle TPU v5e-8 (Single-Notebook Workflows)
-- **Main pretraining notebook:** Upload `notebooks/yam_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, and edit only **Cell 1** to choose `MODEL_PRESET` (`"tiny"`, `"small_150m"`, `"medium_400m"`, or `"full_800m"`), optimizer, data (`"synthetic"`, memmapped `"bin"`, or `"hf_stream"`), and Orbax checkpointing settings.
-- **Single-run Parallel MTP-1 A/B test notebook:** Upload `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, edit **Cell 1** (`MODEL_PRESET = "small_150m"`, `MTP_LOSS_WEIGHT = 0.3`, `DATA_MODE = "hf_stream"` or `"bin"`), and hit **Run All**. Both Arm A (Baseline NTP) and Arm B (NTP + MTP-1 after Block `N-1`) run sequentially on identical initial shared weights, identical token batches, and identical held-out NTP validation batches, ending with a matched-step & matched-wall-clock verdict table, 2×2 plot dashboard, and `ab_results.json`.
+- **Main pretraining notebook:** Upload `notebooks/yam_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, and edit only **Cell 1** to choose `MODEL_PRESET` (`"tiny"`, `"small_150m"`, `"medium_400m"`, or `"full_800m"`), optional `USE_MTP` (`USE_SOFT_MTP`, `MTP_KV_SHARE`), optimizer, data (`"synthetic"`, memmapped `"bin"`, or `"hf_stream"`), and Orbax checkpointing settings.
+- **Single-run Soft-MTP + KVShare A/B test notebook:** Upload `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, edit **Cell 1** (`MODEL_PRESET = "small_150m"`, `MTP_LOSS_WEIGHT = 0.3`, `USE_SOFT_MTP = True`, `MTP_KV_SHARE = True`, `DATA_MODE = "hf_stream"` or `"bin"`), and hit **Run All**. Both Arm A (Baseline NTP) and Arm B (NTP + parallel MTP-1 reusing Layer `L-1`'s local+global KV with Soft-MTP KL gradient-recovery routing) run sequentially on identical initial shared weights, identical token batches, and identical held-out NTP validation batches, ending with a matched-step & matched-wall-clock verdict table, 2×2 plot dashboard, and `ab_results.json`.
 - Set `QUICK_TINY_TEST = True` in Cell 1 for a fast (~15–25s) sanity check before scaling up.
 - `MAX_SESSION_MINUTES = 480` (or `MAX_ARM_MINUTES = 240` in the A/B notebook) automatically saves Orbax checkpoints and exits cleanly before Kaggle's 9-hour TPU session cutoff.
 - If you modify anything inside `yam/`, regenerate both standalone notebooks with:
@@ -118,3 +118,5 @@ Monitor `kv_g0/gL` (`||d_KV_chunk_0|| / ||d_KV_chunk_{M-2}||`) in the logs durin
 - **HySparse2:** Xiaomi MiMo Team, *"HySparse2: Hybrid Sparse Attention with Two-Level KV Sharing"*, [arXiv:2609.26368](https://arxiv.org/abs/2609.26368)
 - **Inkling (Causal Short KV Convolution):** Thinking Machines Lab, *"Inkling: Our Open-Weights Model"* ([blog](https://thinkingmachines.ai/news/introducing-inkling/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling))
 - **Inkling 2 Small (Fine-Grained Block AttnRes, Gated Attention & KV Convs):** Thinking Machines Lab, *"Introducing Inkling 2 Small"* ([blog](https://thinkingmachines.ai/news/inkling-2-small/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Small))
+- **Soft-MTP (KL Gradient-Recovery Routing for MTP):** Jayden Teoh, *"Multi-Token Prediction Done Right"*, [arXiv:2610.38331](https://arxiv.org/abs/2610.38331)
+- **GLM-5.2 (MTP KVShare):** Z.ai, *"GLM-5.2: Built for Long-Horizon Tasks"* ([blog](https://z.ai/blog/glm-5.2))

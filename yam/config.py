@@ -57,6 +57,8 @@ class YAMConfig:
   # Optional parallel MTP-1 head attached after Block N-1 (outside the recurrent scan)
   use_mtp: bool = False
   mtp_loss_weight: float = 0.3
+  use_soft_mtp: bool = True  # Soft-MTP KL gradient-recovery routing (arXiv:2610.38331v2)
+  mtp_kv_share: bool = True  # Reuse Layer L-1 local+global KV (GLM-5.2 KVShare; 0 extra KV cache)
 
   # Embeddings & numerics
   tie_embeddings: bool = True
@@ -93,6 +95,10 @@ class YAMConfig:
       raise ValueError("tn_gram_max_order must be >= 2")
     if self.mtp_loss_weight < 0.0:
       raise ValueError(f"mtp_loss_weight must be >= 0, got {self.mtp_loss_weight}")
+    if self.use_mtp and self.mtp_kv_share and not self.drop_last_block_from_kv:
+      raise ValueError(
+          "mtp_kv_share=True requires drop_last_block_from_kv=True so Layer L-1 runs in the coda"
+      )
     for l_idx in self.tn_gram_layers:
       if not (0 <= l_idx < self.n_layers):
         raise ValueError(f"tn_gram layer index {l_idx} out of range [0, {self.n_layers})")
