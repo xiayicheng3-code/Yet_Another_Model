@@ -1,13 +1,18 @@
-"""ZeRO-1 sharded JAX training harness for Kaggle TPU v5e-8 (8 x 16 GB HBM).
+"""Explicit shard_map ZeRO-1 training & evaluation harness for Kaggle TPU v5e-8 (8 x 16 GB HBM).
 
-Why ZeRO-1 instead of ZeRO-3 (FSDP)?
-  In a chunk-128 recurrent trunk with M=16 chunks (T=2048), ZeRO-3 would all-gather
-  every layer's weights 16x per forward+backward step. With ZeRO-1:
-    - FP32 master weights + FP32 optimizer states are sharded across the 8 chips (~1.05 GB/chip).
-    - At the start of each step, weights are cast to BF16 and all-gathered ONCE (~1.61 GB/chip).
-    - Inside the entire 16-chunk forward & backward pass, weights are 100% replicated ->
-      ZERO cross-chip communication inside the chunk scan!
-    - Gradients are reduce-scattered ONCE at the end of the step for sharded optimizer update.
+Why explicit `jax.shard_map` ZeRO-1 instead of implicit GSPMD or ZeRO-3 (FSDP)?
+  1. Guarantees by construction that each chip ONLY processes its local microbatch
+     `[B_per_device, T]` (impossible for XLA GSPMD to all-gather the input batch or
+     emit gradient all-reduces inside the 16-chunk reverse scan!).
+  2. Single BF16 all-gather ONCE before the microbatch loop -> ZERO cross-chip
+     weight communication inside the 16-chunk forward & backward scan.
+  3. Rank-sharded FP32 TN-gram (`factors [5, V+1, R/8]`): keeps the 386M-param CP
+     table sharded in FP32 (~0.19 GiB/chip), never replicating it and guaranteeing
+     exact FP32 scatter-add backward on frequent tokens.
+  4. FP32 embedding table (`embed [V, d]`, ~0.20 GiB) + chunked linear cross-entropy
+     (~0.41 GiB peak vs ~9.9 GiB naive) + FP32 16-chunk reverse-scan gradient
+     accumulation + per-microbatch `psum_scatter` into ZeRO-1 sharded FP32 grad
+     accumulators (~0.38 GiB/chip instead of 3.23 GiB/chip replicated).
 
 Also logs the Run-1 recurrence stability diagnostic:
   `kv_grad_ratio = ||d_KV_chunk_0||_2 / ||d_KV_chunk_{M-2}||_2`
@@ -17,6 +22,7 @@ at zero extra compute cost.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from typing import Any
 
 import jax
@@ -26,8 +32,22 @@ import numpy as np
 import optax
 
 from yam.config import TrainConfig, YAMConfig
-from yam.model import YAMModel, value_and_grad_with_kv_diag
+from yam.model import YAMModel, eval_loss_chunked, value_and_grad_with_kv_diag
 from yam.optim import build_optimizer
+
+
+def _run_shard_map(fn, mesh: Mesh, in_specs: Any, out_specs: Any):
+  """Version-safe wrapper around `jax.shard_map` (JAX >= 0.8) and legacy experimental API."""
+  smap = getattr(jax, "shard_map", None)
+  if smap is None:
+    from jax.experimental.shard_map import shard_map as smap  # type: ignore[no-redef]
+  sig = inspect.signature(smap).parameters
+  kwargs: dict[str, Any] = {"mesh": mesh, "in_specs": in_specs, "out_specs": out_specs}
+  if "check_vma" in sig:
+    kwargs["check_vma"] = False
+  elif "check_rep" in sig:
+    kwargs["check_rep"] = False
+  return smap(fn, **kwargs)
 
 
 def make_data_mesh() -> Mesh:
@@ -36,13 +56,27 @@ def make_data_mesh() -> Mesh:
   return Mesh(devices, ("data",))
 
 
+def _path_keys(path: tuple[Any, ...]) -> list[str]:
+  return [str(getattr(k, "key", k)) for k in path]
+
+
 def make_zero1_sharding_for_tree(tree: Any, mesh: Mesh) -> Any:
-  """Shard each tensor along its largest axis divisible by `n_devices` (else replicated)."""
+  """Shard each tensor along its largest axis divisible by `n_devices` (else replicated).
+
+  Explicitly keeps `tn_gram.factors` sharded along axis 2 (`rank`) whenever divisible
+  by `n_devices`, enabling rank-sharded FP32 TN-gram lookup & scatter-add.
+  """
   n_devices = mesh.size
 
-  def _spec(x):
+  def _spec(path, x):
     if not hasattr(x, "shape") or len(x.shape) == 0 or n_devices == 1:
       return NamedSharding(mesh, P())
+    keys = _path_keys(path)
+    # Pin `tn_gram.factors` [n_order, V+1, rank] to axis 2 (rank) for rank-sharded FP32 mode.
+    if len(keys) >= 2 and keys[-2] == "tn_gram" and keys[-1] == "factors" and len(x.shape) == 3:
+      if x.shape[2] % n_devices == 0:
+        return NamedSharding(mesh, P(None, None, "data"))
+
     # Pick the largest dimension divisible by n_devices for balanced ZeRO-1 sharding.
     best_axis = -1
     best_size = 0
@@ -56,7 +90,54 @@ def make_zero1_sharding_for_tree(tree: Any, mesh: Mesh) -> Any:
     spec[best_axis] = "data"
     return NamedSharding(mesh, P(*spec))
 
-  return jax.tree.map(_spec, tree)
+  return jax.tree_util.tree_map_with_path(_spec, tree)
+
+
+def _use_rank_sharded_tngram(model_cfg: YAMConfig, n_devices: int) -> bool:
+  return (
+      model_cfg.use_tn_gram
+      and len(model_cfg.tn_gram_layers) > 0
+      and n_devices > 1
+      and (model_cfg.tn_gram_rank % n_devices == 0)
+  )
+
+
+def _prepare_compute_params(
+    params_fp32: Any,
+    model_cfg: YAMConfig,
+    mesh: Mesh,
+    tn_rank_sharded: bool,
+) -> tuple[Any, Any]:
+  """Prepare per-step compute params and matching `shard_map` input PartitionSpecs.
+
+  - `tn_gram.factors` (when `tn_rank_sharded`): stays FP32 sharded `P(None, None, "data")`.
+  - `embed.embedding`, `tn_gram.factors` (unsharded), and small params (`<= 65,536`):
+    stay FP32 replicated so embedding/TN-gram scatter-add backward never runs in BF16.
+  - All other large projection matrices: cast to `model_cfg.dtype` (BF16) and all-gathered ONCE.
+  """
+  replicated = NamedSharding(mesh, P())
+  tn_factor_sharding = NamedSharding(mesh, P(None, None, "data"))
+
+  def _cast_and_constrain(path, x):
+    keys = _path_keys(path)
+    is_tn_factors = len(keys) >= 2 and keys[-2] == "tn_gram" and keys[-1] == "factors"
+    is_embed = len(keys) >= 2 and keys[-2] == "embed" and keys[-1] == "embedding"
+    if tn_rank_sharded and is_tn_factors:
+      return jax.lax.with_sharding_constraint(x.astype(jnp.float32), tn_factor_sharding)
+    if is_embed or is_tn_factors or x.size <= 65_536:
+      return jax.lax.with_sharding_constraint(x.astype(jnp.float32), replicated)
+    return jax.lax.with_sharding_constraint(x.astype(model_cfg.dtype), replicated)
+
+  def _in_spec(path, _x):
+    keys = _path_keys(path)
+    is_tn_factors = len(keys) >= 2 and keys[-2] == "tn_gram" and keys[-1] == "factors"
+    if tn_rank_sharded and is_tn_factors:
+      return P(None, None, "data")
+    return P()
+
+  params_compute = jax.tree_util.tree_map_with_path(_cast_and_constrain, params_fp32)
+  params_in_specs = jax.tree_util.tree_map_with_path(_in_spec, params_fp32)
+  return params_compute, params_in_specs
 
 
 @dataclass
@@ -105,7 +186,7 @@ def make_train_step(
     mesh: Mesh,
     state_shardings: tuple[Any, Any, Any],
 ):
-  """Compile a ZeRO-1 sharded training step supporting gradient accumulation & KV diagnostics.
+  """Compile an explicit `shard_map` ZeRO-1 training step with sharded FP32 grad accum.
 
   Input batch shape:
     `input_ids`: `[grad_accum_steps, global_batch, seq_len]` (sharded on axis 1 across 'data')
@@ -114,6 +195,35 @@ def make_train_step(
   step_sharding, param_shardings, opt_shardings = state_shardings
   replicated = NamedSharding(mesh, P())
   batch_sharding = NamedSharding(mesh, P(None, "data", None))
+  n_devices = mesh.size
+  tn_rank_sharded = _use_rank_sharded_tngram(model_cfg, n_devices)
+
+  grad_out_specs = jax.tree.map(lambda s: s.spec, param_shardings)
+
+  def _grad_mode(path, _s):
+    keys = _path_keys(path)
+    if tn_rank_sharded and len(keys) >= 1 and keys[0] == "tn_gram":
+      if len(keys) >= 2 and keys[-1] == "factors":
+        return "sharded_tn_factor"
+      return "sum_only_tn"
+    return "mean"
+
+  grad_modes = jax.tree_util.tree_map_with_path(_grad_mode, param_shardings)
+
+  def _reduce_scatter_leaf(g: jax.Array, pspec: P, mode: str) -> jax.Array:
+    g_f32 = g.astype(jnp.float32)
+    if n_devices == 1 or mode == "sharded_tn_factor":
+      return g_f32
+
+    spec_tuple = tuple(pspec)
+    if "data" in spec_tuple:
+      scatter_axis = spec_tuple.index("data")
+      out = jax.lax.psum_scatter(g_f32, "data", scatter_dimension=scatter_axis, tiled=True)
+      return out if mode == "sum_only_tn" else out / float(n_devices)
+
+    # Small unsharded leaves (norms, AttnRes pseudo-queries, conv taps, log_scales)
+    out = jax.lax.psum(g_f32, "data")
+    return out if mode == "sum_only_tn" else out / float(n_devices)
 
   def _step(
       step: jax.Array,
@@ -122,55 +232,79 @@ def make_train_step(
       input_ids: jax.Array,
       targets: jax.Array,
   ):
-    # 1. ZeRO-1 single all-gather into replicated compute dtype ONCE before chunk scan!
-    #    Keep small parameters (norms, AttnRes pseudo-queries, 4-tap conv taps, log_scales)
-    #    in FP32 for precision while casting large matrices/tables to BF16.
-    params_compute = jax.tree.map(
-        lambda x: jax.lax.with_sharding_constraint(
-            x.astype(model_cfg.dtype) if x.size > 65_536 else x.astype(jnp.float32),
-            replicated,
-        ),
-        params_fp32,
+    # 1. Single BF16/FP32 weight all-gather ONCE before shard_map (tn_gram.factors stays sharded!).
+    params_compute, params_in_specs = _prepare_compute_params(
+        params_fp32, model_cfg, mesh, tn_rank_sharded
     )
 
     n_micro = input_ids.shape[0]
 
-    def micro_body(carry, xs):
-      loss_acc, grad_acc, kv_gnorm_acc = carry
-      mb_in, mb_tgt = xs
-      loss_i, grad_i, kv_gnorms_i = value_and_grad_with_kv_diag(
-          params_compute, mb_in, mb_tgt, model_cfg
+    # 2. Explicit shard_map: each chip sees ONLY [grad_accum, B_per_device, seq_len].
+    def _local_step(p_local, x_local, y_local):
+      def _one_micro(mb_in, mb_tgt):
+        loss_i, grad_i, kv_gsq_i = value_and_grad_with_kv_diag(
+            p_local,
+            mb_in,
+            mb_tgt,
+            model_cfg,
+            tn_rank_axis_name="data" if tn_rank_sharded else None,
+            tn_rank_axis_size=n_devices if tn_rank_sharded else 1,
+            return_kv_grad_sq_sums=True,
+        )
+        if n_devices > 1:
+          loss_i = jax.lax.pmean(loss_i, "data")
+          # Global ||dL/dKV||^2 = sum_chips ||d(L_chip)/dKV / n_devices||^2
+          kv_gsq_i = jax.lax.psum(kv_gsq_i, "data") / float(n_devices * n_devices)
+        kv_gnorm_i = jnp.sqrt(kv_gsq_i + 1e-30)
+        # Immediately reduce-scatter into ZeRO-1 sharded FP32 slice (~0.38 GiB/chip)!
+        grad_sharded_i = jax.tree.map(_reduce_scatter_leaf, grad_i, grad_out_specs, grad_modes)
+        return loss_i, grad_sharded_i, kv_gnorm_i
+
+      if n_micro == 1:
+        return _one_micro(x_local[0], y_local[0])
+
+      def micro_body(carry, xs):
+        loss_acc, grad_acc, kv_acc = carry
+        mb_in, mb_tgt = xs
+        loss_i, grad_sharded_i, kv_gnorm_i = _one_micro(mb_in, mb_tgt)
+        return (
+            loss_acc + loss_i,
+            jax.tree.map(jnp.add, grad_acc, grad_sharded_i),
+            kv_acc + kv_gnorm_i,
+        ), None
+
+      # Allocate ONLY the 1/8th ZeRO-1 sharded FP32 accumulator (~0.38 GiB/chip, not 3.23 GiB!).
+      def _zero_sharded_leaf(leaf, pspec, mode):
+        shape = list(leaf.shape)
+        spec_tuple = tuple(pspec)
+        if n_devices > 1 and mode != "sharded_tn_factor" and "data" in spec_tuple:
+          ax = spec_tuple.index("data")
+          shape[ax] //= n_devices
+        return jnp.zeros(tuple(shape), dtype=jnp.float32)
+
+      zero_sharded_grads = jax.tree.map(_zero_sharded_leaf, p_local, grad_out_specs, grad_modes)
+      init_carry = (
+          jnp.array(0.0, dtype=jnp.float32),
+          zero_sharded_grads,
+          jnp.zeros((model_cfg.n_chunks,), dtype=jnp.float32),
       )
-      grad_i_f32 = jax.tree.map(lambda g: g.astype(jnp.float32), grad_i)
+      (loss_sum, grad_sum, kv_sum), _ = jax.lax.scan(micro_body, init_carry, (x_local, y_local))
+      inv_micro = 1.0 / float(n_micro)
       return (
-          loss_acc + loss_i,
-          jax.tree.map(jnp.add, grad_acc, grad_i_f32),
-          kv_gnorm_acc + kv_gnorms_i,
-      ), None
-
-    zero_grads = jax.tree.map(lambda x: jnp.zeros_like(x, dtype=jnp.float32), params_compute)
-    init_carry = (
-        jnp.array(0.0, dtype=jnp.float32),
-        zero_grads,
-        jnp.zeros((model_cfg.n_chunks,), dtype=jnp.float32),
-    )
-
-    if n_micro == 1:
-      loss_sum, grad_sum, kv_gnorm_sum = micro_body(init_carry, (input_ids[0], targets[0]))[0]
-    else:
-      (loss_sum, grad_sum, kv_gnorm_sum), _ = jax.lax.scan(
-          micro_body, init_carry, (input_ids, targets)
+          loss_sum * inv_micro,
+          jax.tree.map(lambda g: g * inv_micro, grad_sum),
+          kv_sum * inv_micro,
       )
 
-    inv_micro = 1.0 / float(n_micro)
-    loss = loss_sum * inv_micro
-    grads_f32 = jax.tree.map(lambda g: g * inv_micro, grad_sum)
-    kv_gnorms = kv_gnorm_sum * inv_micro
-
-    # Re-shard gradients to ZeRO-1 layout (XLA lowers this to a single reduce-scatter!).
-    grads_sharded = jax.tree.map(
-        lambda g, s: jax.lax.with_sharding_constraint(g, s), grads_f32, param_shardings
+    smap_fn = _run_shard_map(
+        _local_step,
+        mesh=mesh,
+        in_specs=(params_in_specs, P(None, "data", None), P(None, "data", None)),
+        out_specs=(P(), grad_out_specs, P()),
     )
+    loss, grads_sharded, kv_gnorms = smap_fn(params_compute, input_ids, targets)
+
+    # 3. Sharded ZeRO-1 optimizer step (Muon + AdamW + high-LR TN-gram AdamW).
     norm_fn = getattr(getattr(optax, "tree", None), "norm", optax.global_norm)
     grad_norm = norm_fn(grads_sharded)
 
@@ -197,4 +331,45 @@ def make_train_step(
       in_shardings=(step_sharding, param_shardings, opt_shardings, batch_sharding, batch_sharding),
       out_shardings=(step_sharding, param_shardings, opt_shardings, replicated),
       donate_argnums=(1, 2),
+  )
+
+
+def make_eval_step(
+    model_cfg: YAMConfig,
+    mesh: Mesh,
+    param_shardings: Any,
+):
+  """Compiled `shard_map` validation step using chunked cross-entropy (no `[B, T, V]` OOM)."""
+  replicated = NamedSharding(mesh, P())
+  batch_sharding = NamedSharding(mesh, P("data", None))
+  n_devices = mesh.size
+  tn_rank_sharded = _use_rank_sharded_tngram(model_cfg, n_devices)
+
+  def _eval(params_fp32, input_ids, targets):
+    params_compute, params_in_specs = _prepare_compute_params(
+        params_fp32, model_cfg, mesh, tn_rank_sharded
+    )
+
+    def _local_eval(p_local, x_local, y_local):
+      loss_local = eval_loss_chunked(
+          p_local,
+          x_local,
+          y_local,
+          model_cfg,
+          tn_rank_axis_name="data" if tn_rank_sharded else None,
+      )
+      return jax.lax.pmean(loss_local, "data") if n_devices > 1 else loss_local
+
+    smap_eval = _run_shard_map(
+        _local_eval,
+        mesh=mesh,
+        in_specs=(params_in_specs, P("data", None), P("data", None)),
+        out_specs=P(),
+    )
+    return smap_eval(params_compute, input_ids, targets)
+
+  return jax.jit(
+      _eval,
+      in_shardings=(param_shardings, batch_sharding, batch_sharding),
+      out_shardings=replicated,
   )

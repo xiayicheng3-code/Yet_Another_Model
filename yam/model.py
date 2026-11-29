@@ -478,13 +478,18 @@ def _trunk_scan_bwd_impl(
     residuals,
     cotangents,
     return_kv_grad_norms: bool = False,
+    return_kv_grad_sq_sums: bool = False,
+    keep_fp32_param_grads: bool = False,
 ):
-  """Reverse-scan backward pass with O(1) global KV accumulator buffers in HBM.
+  """Reverse-scan backward pass with O(1) global KV buffers and FP32 gradient accumulation.
 
   Because chunk `c` only reads `K_glob[:, :, :, < c*W, :]`, gradients emitted into
   `K_glob` from chunk `c` only touch chunks `< c`. Therefore, scanning backward from
   `c = M-1` down to `0` guarantees `d_k_acc` at slice `c` holds the complete sum of
   gradients from all later chunks AND the coda block before differentiating chunk `c`.
+
+  Both `d_params` and `d_k_acc`/`d_v_acc` are accumulated in FP32 across all `M` chunks
+  to prevent BF16 swamping over 16 chunk additions.
   """
   trunk_step = RecurrentTrunkStep(cfg, parent=None)
   trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_chunks, all_boundary_in, k_buf, v_buf = residuals
@@ -493,25 +498,27 @@ def _trunk_scan_bwd_impl(
   m_chunks, bsz = tok_emb_chunks.shape[0], tok_emb_chunks.shape[1]
   w = cfg.chunk_size
 
-  d_params0 = jax.tree.map(jnp.zeros_like, trunk_params)
+  # Always accumulate 16-chunk gradients in FP32 (even when trunk_params are BF16).
+  d_params0 = jax.tree.map(lambda x: jnp.zeros(x.shape, dtype=jnp.float32), trunk_params)
+  d_k_acc0 = d_k_init.astype(jnp.float32)
+  d_v_acc0 = d_v_init.astype(jnp.float32)
   d_next_boundary0 = make_zero_trunk_boundary(bsz, cfg)
 
   def rev_body(carry, xs):
     d_params, d_k_acc, d_v_acc, d_next_boundary = carry
     c, tok_c, tnk_c, tnv_c, boundary_c, d_bs_c = xs
 
-    d_new_k_c = jax.lax.dynamic_slice(
+    d_new_k_c_f32 = jax.lax.dynamic_slice(
         d_k_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_layers, cfg.n_kv_heads, w, cfg.head_dim)
     )
-    d_new_v_c = jax.lax.dynamic_slice(
+    d_new_v_c_f32 = jax.lax.dynamic_slice(
         d_v_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_layers, cfg.n_kv_heads, w, cfg.head_dim)
     )
 
-    kv_gnorm_c = jnp.sqrt(
-        jnp.sum(jnp.square(d_new_k_c.astype(jnp.float32)))
-        + jnp.sum(jnp.square(d_new_v_c.astype(jnp.float32)))
-        + 1e-30
-    )
+    kv_gsq_c = jnp.sum(jnp.square(d_new_k_c_f32)) + jnp.sum(jnp.square(d_new_v_c_f32))
+
+    d_new_k_c = d_new_k_c_f32.astype(k_buf.dtype)
+    d_new_v_c = d_new_v_c_f32.astype(v_buf.dtype)
 
     def single_chunk(p, tok, tnk, tnv, bnd, kb, vb):
       return trunk_step.apply({"params": p}, tok, tnk, tnv, bnd, kb, vb, c)
@@ -523,10 +530,10 @@ def _trunk_scan_bwd_impl(
         (d_bs_c, d_new_k_c, d_new_v_c, d_next_boundary)
     )
 
-    d_params = jax.tree.map(jnp.add, d_params, dp_c)
-    d_k_acc = d_k_acc + d_k_from_c
-    d_v_acc = d_v_acc + d_v_from_c
-    return (d_params, d_k_acc, d_v_acc, d_bnd_c), (d_tok_c, d_tnk_c, d_tnv_c, kv_gnorm_c)
+    d_params = jax.tree.map(lambda acc, g: acc + g.astype(jnp.float32), d_params, dp_c)
+    d_k_acc = d_k_acc + d_k_from_c.astype(jnp.float32)
+    d_v_acc = d_v_acc + d_v_from_c.astype(jnp.float32)
+    return (d_params, d_k_acc, d_v_acc, d_bnd_c), (d_tok_c, d_tnk_c, d_tnv_c, kv_gsq_c)
 
   xs = (
       jnp.arange(m_chunks, dtype=jnp.int32),
@@ -536,12 +543,17 @@ def _trunk_scan_bwd_impl(
       all_boundary_in,
       d_all_block_states,
   )
-  (d_params, _, _, _), (d_tok_chunks, d_tnk_chunks, d_tnv_chunks, kv_gnorms) = jax.lax.scan(
-      rev_body, (d_params0, d_k_init, d_v_init, d_next_boundary0), xs, reverse=True
+  (d_params, _, _, _), (d_tok_chunks, d_tnk_chunks, d_tnv_chunks, kv_gsqs) = jax.lax.scan(
+      rev_body, (d_params0, d_k_acc0, d_v_acc0, d_next_boundary0), xs, reverse=True
   )
+  if not keep_fp32_param_grads:
+    d_params = jax.tree.map(lambda g, p: g.astype(p.dtype), d_params, trunk_params)
+
   grads_out = (d_params, d_tok_chunks, d_tnk_chunks, d_tnv_chunks)
+  if return_kv_grad_sq_sums:
+    return grads_out, kv_gsqs
   if return_kv_grad_norms:
-    return grads_out, kv_gnorms
+    return grads_out, jnp.sqrt(kv_gsqs + 1e-30)
   return grads_out
 
 
@@ -562,10 +574,102 @@ def _run_trunk_custom_vjp_fwd(trunk_params, tok_emb_chunks, tn_k_chunks, tn_v_ch
 
 
 def _run_trunk_custom_vjp_bwd(cfg, residuals, cotangents):
-  return _trunk_scan_bwd_impl(cfg, residuals, cotangents, return_kv_grad_norms=False)
+  return _trunk_scan_bwd_impl(
+      cfg, residuals, cotangents, return_kv_grad_norms=False, keep_fp32_param_grads=False
+  )
 
 
 _run_trunk_custom_vjp.defvjp(_run_trunk_custom_vjp_fwd, _run_trunk_custom_vjp_bwd)
+
+
+@partial(jax.custom_vjp, nondiff_argnames=("chunk_size",))
+def chunked_linear_cross_entropy(
+    h_final: jax.Array,
+    lm_weight: jax.Array,
+    targets: jax.Array,
+    chunk_size: int = 128,
+) -> jax.Array:
+  """Memory-efficient exact fused linear + cross-entropy loss over token chunks.
+
+  Never materializes the full FP32 `[B, T, V]` logits tensor (which would consume
+  3.3 GB for logits + 3.3–6.6 GB for log_softmax/grad at B=8, T=2048, V=50304).
+  Instead scans over chunks of `chunk_size` tokens (~206 MB transient) and accumulates
+  `d_lm_weight` in FP32.
+
+  Args:
+    h_final: Final normalized hidden states `[B, T, d_model]`.
+    lm_weight: Output projection weight `[V, d_model]` (e.g. tied `embed_table`).
+    targets: Integer target token IDs `[B, T]`.
+    chunk_size: Token chunk size `W` (falls back to `T` if `T % W != 0`).
+
+  Returns:
+    Scalar FP32 mean cross-entropy loss.
+  """
+  bsz, seq_len, d_model = h_final.shape
+  w = chunk_size if (chunk_size > 0 and seq_len % chunk_size == 0) else seq_len
+  m_chunks = seq_len // w
+
+  h_chunks = h_final.reshape(bsz, m_chunks, w, d_model).swapaxes(0, 1)  # [M, B, W, d]
+  t_chunks = targets.reshape(bsz, m_chunks, w).swapaxes(0, 1)  # [M, B, W]
+  lm_w_compute = lm_weight.astype(h_final.dtype)
+
+  def fwd_body(loss_acc, xs):
+    h_c, t_c = xs
+    logits_c = jnp.einsum(
+        "bwd,vd->bwv", h_c, lm_w_compute, preferred_element_type=jnp.float32
+    )
+    lse = jax.scipy.special.logsumexp(logits_c, axis=-1)
+    tgt_logit = jnp.take_along_axis(logits_c, t_c[..., None], axis=-1)[..., 0]
+    return loss_acc + jnp.sum(lse - tgt_logit), None
+
+  loss_sum, _ = jax.lax.scan(fwd_body, jnp.array(0.0, dtype=jnp.float32), (h_chunks, t_chunks))
+  return loss_sum / float(bsz * seq_len)
+
+
+def _chunked_lce_fwd(h_final, lm_weight, targets, chunk_size):
+  loss = chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size)
+  return loss, (h_final, lm_weight, targets)
+
+
+def _chunked_lce_bwd(chunk_size, residuals, g_loss):
+  h_final, lm_weight, targets = residuals
+  bsz, seq_len, d_model = h_final.shape
+  w = chunk_size if (chunk_size > 0 and seq_len % chunk_size == 0) else seq_len
+  m_chunks = seq_len // w
+
+  h_chunks = h_final.reshape(bsz, m_chunks, w, d_model).swapaxes(0, 1)
+  t_chunks = targets.reshape(bsz, m_chunks, w).swapaxes(0, 1)
+  lm_w_compute = lm_weight.astype(h_final.dtype)
+  scale = g_loss.astype(jnp.float32) / float(bsz * seq_len)
+
+  b_idx = jnp.arange(bsz)[:, None]
+  w_idx = jnp.arange(w)[None, :]
+
+  def bwd_body(d_lm_acc, xs):
+    h_c, t_c = xs
+    logits_c = jnp.einsum(
+        "bwd,vd->bwv", h_c, lm_w_compute, preferred_element_type=jnp.float32
+    )
+    probs_c = jax.nn.softmax(logits_c, axis=-1)
+    # Subtract 1 at target positions in-place without allocating a full one-hot buffer.
+    d_unscaled = probs_c.at[b_idx, w_idx, t_c].add(-1.0)
+    d_mat = d_unscaled.astype(h_c.dtype)
+
+    d_h_c = (
+        jnp.einsum("bwv,vd->bwd", d_mat, lm_w_compute, preferred_element_type=jnp.float32) * scale
+    ).astype(h_c.dtype)
+    d_lm_c = (
+        jnp.einsum("bwv,bwd->vd", d_mat, h_c, preferred_element_type=jnp.float32) * scale
+    )
+    return d_lm_acc + d_lm_c, d_h_c
+
+  d_lm0 = jnp.zeros(lm_weight.shape, dtype=jnp.float32)
+  d_lm_f32, d_h_chunks = jax.lax.scan(bwd_body, d_lm0, (h_chunks, t_chunks))
+  d_h = d_h_chunks.swapaxes(0, 1).reshape(bsz, seq_len, d_model)
+  return d_h, d_lm_f32.astype(lm_weight.dtype), None
+
+
+chunked_linear_cross_entropy.defvjp(_chunked_lce_fwd, _chunked_lce_bwd)
 
 
 class CodaAndHead(nn.Module):
@@ -597,16 +701,15 @@ class CodaAndHead(nn.Module):
           name="lm_head",
       )
 
-  def __call__(
+  def forward_hidden(
       self,
       block_states_full: jax.Array,
       k_glob_coda: jax.Array,
       v_glob_coda: jax.Array,
       tn_k_coda: jax.Array,
       tn_v_coda: jax.Array,
-      embed_table: jax.Array,
   ) -> jax.Array:
-    """Run parallel coda block + final AttnRes + LM head over `[B, T]`."""
+    """Run parallel coda block + final AttnRes + final RMSNorm -> `h_final [B, T, d_model]`."""
     seq_len = block_states_full.shape[2]
     positions = jnp.arange(seq_len, dtype=jnp.int32)
     coda_tn_map = {
@@ -634,13 +737,27 @@ class CodaAndHead(nn.Module):
       blocks.append(partial_block)
 
     h_final = block_attn_res(blocks, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
-    h_final = self.final_norm(h_final)
+    return self.final_norm(h_final)
 
+  def __call__(
+      self,
+      block_states_full: jax.Array,
+      k_glob_coda: jax.Array,
+      v_glob_coda: jax.Array,
+      tn_k_coda: jax.Array,
+      tn_v_coda: jax.Array,
+      embed_table: jax.Array,
+  ) -> jax.Array:
+    """Run parallel coda block + final AttnRes + LM head over `[B, T]` -> FP32 `logits`."""
+    h_final = self.forward_hidden(
+        block_states_full, k_glob_coda, v_glob_coda, tn_k_coda, tn_v_coda
+    )
     if self.cfg.tie_embeddings:
       logits = jnp.einsum(
           "btd,vd->btv",
-          h_final.astype(jnp.float32),
-          embed_table.astype(jnp.float32),
+          h_final,
+          embed_table.astype(h_final.dtype),
+          preferred_element_type=jnp.float32,
       )
     else:
       logits = self.lm_head(h_final).astype(jnp.float32)
@@ -671,7 +788,11 @@ class YAMModel(nn.Module):
   ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compute token embeddings and pre-scan TN-gram K/V split by trunk vs coda."""
     bsz, seq_len = input_ids.shape
-    tok_emb = self.embed(input_ids)  # [B, T, d_model]
+    if self.is_initializing():
+      tok_emb = self.embed(input_ids)  # Creates embed/embedding param
+    else:
+      # Gather from FP32 table before casting to BF16 so backward scatter-add stays FP32!
+      tok_emb = self.variables["params"]["embed"]["embedding"][input_ids].astype(self.cfg.dtype)
     dtype = self.cfg.dtype
 
     n_tn_trunk = len(_trunk_tn_indices(self.cfg))
@@ -777,73 +898,134 @@ class YAMModel(nn.Module):
     )
 
 
+def _split_tn_and_chunk_inputs(
+    p_embed: Any,
+    p_tn: Any,
+    input_ids: jax.Array,
+    cfg: YAMConfig,
+    tn_rank_axis_name: str | None = None,
+):
+  """Run FP32-scatter-safe embedding lookup and (optionally rank-sharded) TN-gram precompute."""
+  bsz, seq_len = input_ids.shape
+  w = cfg.chunk_size
+  m_chunks = seq_len // w
+  dtype = cfg.dtype
+
+  # Gather from FP32 embedding table first, then cast activation to compute dtype ->
+  # guarantees FP32 scatter-add in backward!
+  embed_table = p_embed["embedding"]
+  tok_emb = embed_table[input_ids].astype(dtype)
+
+  if cfg.use_tn_gram and len(cfg.tn_gram_layers) > 0:
+    tn_mod = TNGramMemory(cfg, parent=None)
+
+    def _run_tn(ptn):
+      k_a, v_a, _ = tn_mod.apply({"params": ptn}, input_ids, rank_axis_name=tn_rank_axis_name)
+      return k_a, v_a
+
+    # Checkpoint rank-sharded TN-gram so transient [B_global, T, R_local] buffers are
+    # freed before the trunk scan and recomputed cleanly during pre_vjp.
+    if tn_rank_axis_name is not None:
+      k_all, v_all = jax.checkpoint(_run_tn)(p_tn)
+    else:
+      k_all, v_all = _run_tn(p_tn)
+
+    trunk_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l < cfg.n_write_layers]
+    coda_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l >= cfg.n_write_layers]
+    tn_k_trunk = (
+        jnp.stack([k_all[i] for i in trunk_slots], axis=0)
+        if trunk_slots
+        else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    )
+    tn_v_trunk = (
+        jnp.stack([v_all[i] for i in trunk_slots], axis=0)
+        if trunk_slots
+        else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    )
+    tn_k_coda = (
+        jnp.stack([k_all[i] for i in coda_slots], axis=0)
+        if coda_slots
+        else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    )
+    tn_v_coda = (
+        jnp.stack([v_all[i] for i in coda_slots], axis=0)
+        if coda_slots
+        else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    )
+  else:
+    tn_k_trunk = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    tn_v_trunk = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    tn_k_coda = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+    tn_v_coda = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
+
+  tok_emb_chunks = tok_emb.reshape(bsz, m_chunks, w, cfg.d_model).swapaxes(0, 1)
+  n_tn_trunk = tn_k_trunk.shape[0]
+  tn_k_chunks = tn_k_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, cfg.d_model).transpose(
+      2, 0, 1, 3, 4
+  )
+  tn_v_chunks = tn_v_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, cfg.d_model).transpose(
+      2, 0, 1, 3, 4
+  )
+  return tok_emb_chunks, tn_k_chunks, tn_v_chunks, tn_k_coda, tn_v_coda, embed_table
+
+
+def eval_loss_chunked(
+    params: Any,
+    input_ids: jax.Array,
+    targets: jax.Array,
+    cfg: YAMConfig,
+    tn_rank_axis_name: str | None = None,
+) -> jax.Array:
+  """Memory-safe forward-only cross-entropy loss using chunked LM head (no `[B, T, V]` OOM)."""
+  bsz, seq_len = input_ids.shape
+  coda_mod = CodaAndHead(cfg, parent=None)
+
+  tok_emb_chunks, tn_k_chunks, tn_v_chunks, tn_k_coda, tn_v_coda, embed_table = (
+      _split_tn_and_chunk_inputs(
+          params["embed"], params.get("tn_gram", {}), input_ids, cfg, tn_rank_axis_name
+      )
+  )
+  (all_bs, k_buf, v_buf), _ = _trunk_scan_fwd_impl(
+      params["trunk"], tok_emb_chunks, tn_k_chunks, tn_v_chunks, cfg
+  )
+  block_states_full = all_bs.transpose(1, 2, 0, 3, 4).reshape(
+      cfg.n_kv_sources, bsz, seq_len, cfg.d_model
+  )
+  h_final = coda_mod.apply(
+      {"params": params["coda"]},
+      block_states_full,
+      k_buf[:, cfg.n_write_layers :],
+      v_buf[:, cfg.n_write_layers :],
+      tn_k_coda,
+      tn_v_coda,
+      method=CodaAndHead.forward_hidden,
+  )
+  lm_weight = embed_table if cfg.tie_embeddings else params["coda"]["lm_head"]["kernel"].T
+  return chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size=cfg.chunk_size)
+
+
 def value_and_grad_with_kv_diag(
     params: Any,
     input_ids: jax.Array,
     targets: jax.Array,
     cfg: YAMConfig,
+    tn_rank_axis_name: str | None = None,
+    tn_rank_axis_size: int = 1,
+    return_kv_grad_sq_sums: bool = False,
 ) -> tuple[jax.Array, Any, jax.Array]:
-  """Single-pass loss + exact gradients + per-chunk global KV gradient norms `[M]`.
+  """Single-pass loss + exact FP32-accumulated gradients + per-chunk KV grad diagnostics `[M]`.
 
-  Computes the exact same gradients as `jax.value_and_grad(loss_fn)` while also
-  recording `||d_KV_chunk_c||_2` for every chunk `c = 0..M-1` at zero extra compute.
+  Uses:
+    - Chunked linear cross-entropy (`chunked_linear_cross_entropy`) so `[B, T, V]` logits
+      are never materialized in HBM (~0.4 GiB peak vs ~9.9 GiB naive).
+    - FP32 gradient accumulation across all `M` chunks in `_trunk_scan_bwd_impl`.
+    - FP32 scatter-add for both `embed` and (when rank-sharded) `tn_gram.factors`.
   """
   bsz, seq_len = input_ids.shape
-  w = cfg.chunk_size
-  m_chunks = seq_len // w
-
-  embed_mod = nn.Embed(
-      num_embeddings=cfg.vocab_size,
-      features=cfg.d_model,
-      dtype=cfg.dtype,
-      param_dtype=jnp.float32,
-      parent=None,
-  )
-  tn_mod = TNGramMemory(cfg, parent=None) if (cfg.use_tn_gram and len(cfg.tn_gram_layers) > 0) else None
   coda_mod = CodaAndHead(cfg, parent=None)
 
   def pre_stage(p_embed, p_tn):
-    tok_emb = embed_mod.apply({"params": p_embed}, input_ids)
-    dtype = cfg.dtype
-    if tn_mod is not None:
-      k_all, v_all, _ = tn_mod.apply({"params": p_tn}, input_ids)
-      trunk_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l < cfg.n_write_layers]
-      coda_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l >= cfg.n_write_layers]
-      tn_k_trunk = (
-          jnp.stack([k_all[i] for i in trunk_slots], axis=0)
-          if trunk_slots
-          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      )
-      tn_v_trunk = (
-          jnp.stack([v_all[i] for i in trunk_slots], axis=0)
-          if trunk_slots
-          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      )
-      tn_k_coda = (
-          jnp.stack([k_all[i] for i in coda_slots], axis=0)
-          if coda_slots
-          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      )
-      tn_v_coda = (
-          jnp.stack([v_all[i] for i in coda_slots], axis=0)
-          if coda_slots
-          else jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      )
-    else:
-      tn_k_trunk = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      tn_v_trunk = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      tn_k_coda = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-      tn_v_coda = jnp.zeros((0, bsz, seq_len, cfg.d_model), dtype=dtype)
-
-    tok_emb_chunks = tok_emb.reshape(bsz, m_chunks, w, cfg.d_model).swapaxes(0, 1)
-    n_tn_trunk = tn_k_trunk.shape[0]
-    tn_k_chunks = tn_k_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, cfg.d_model).transpose(
-        2, 0, 1, 3, 4
-    )
-    tn_v_chunks = tn_v_trunk.reshape(n_tn_trunk, bsz, m_chunks, w, cfg.d_model).transpose(
-        2, 0, 1, 3, 4
-    )
-    return tok_emb_chunks, tn_k_chunks, tn_v_chunks, tn_k_coda, tn_v_coda, p_embed["embedding"]
+    return _split_tn_and_chunk_inputs(p_embed, p_tn, input_ids, cfg, tn_rank_axis_name)
 
   p_embed = params["embed"]
   p_tn = params.get("tn_gram", {})
@@ -862,18 +1044,17 @@ def value_and_grad_with_kv_diag(
     block_states_full = all_bs_in.transpose(1, 2, 0, 3, 4).reshape(
         cfg.n_kv_sources, bsz, seq_len, cfg.d_model
     )
-    logits = coda_mod.apply(
+    h_final = coda_mod.apply(
         {"params": p_c},
         block_states_full,
         k_in[:, cfg.n_write_layers :],
         v_in[:, cfg.n_write_layers :],
         tnk_coda_in,
         tnv_coda_in,
-        emb_tbl,
+        method=CodaAndHead.forward_hidden,
     )
-    log_probs = jax.nn.log_softmax(logits, axis=-1)
-    nll = -jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
-    return jnp.mean(nll)
+    lm_weight = emb_tbl if cfg.tie_embeddings else p_c["lm_head"]["kernel"].T
+    return chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size=cfg.chunk_size)
 
   loss, post_vjp = jax.vjp(
       post_stage, p_coda, all_bs, k_buf, v_buf, tn_k_coda, tn_v_coda, embed_table
@@ -882,9 +1063,24 @@ def value_and_grad_with_kv_diag(
       jnp.ones((), dtype=jnp.float32)
   )
 
-  (d_trunk, d_tok_chunks, d_tnk_chunks, d_tnv_chunks), kv_grad_norms = _trunk_scan_bwd_impl(
-      cfg, trunk_res, (d_all_bs, d_k_buf, d_v_buf), return_kv_grad_norms=True
+  (d_trunk, d_tok_chunks, d_tnk_chunks, d_tnv_chunks), kv_diag = _trunk_scan_bwd_impl(
+      cfg,
+      trunk_res,
+      (d_all_bs, d_k_buf, d_v_buf),
+      return_kv_grad_norms=not return_kv_grad_sq_sums,
+      return_kv_grad_sq_sums=return_kv_grad_sq_sums,
+      keep_fp32_param_grads=True,
   )
+
+  if tn_rank_axis_name is not None and tn_rank_axis_size > 1:
+    # Rank-sharded TN-gram all-gathers the full batch in backward, so dividing the
+    # incoming TN-gram cotangents by `tn_rank_axis_size` produces the EXACT global
+    # mean gradient directly on each chip's local FP32 `factors` shard.
+    inv_n = jnp.asarray(1.0 / float(tn_rank_axis_size), dtype=d_tnk_chunks.dtype)
+    d_tnk_chunks = d_tnk_chunks * inv_n
+    d_tnv_chunks = d_tnv_chunks * inv_n
+    d_tnk_coda = d_tnk_coda * inv_n
+    d_tnv_coda = d_tnv_coda * inv_n
 
   d_embed, d_tn = pre_vjp(
       (d_tok_chunks, d_tnk_chunks, d_tnv_chunks, d_tnk_coda, d_tnv_coda, d_emb_tbl)
@@ -893,7 +1089,7 @@ def value_and_grad_with_kv_diag(
   grads = {"embed": d_embed, "trunk": d_trunk, "coda": d_coda}
   if "tn_gram" in params:
     grads["tn_gram"] = d_tn
-  return loss, grads, kv_grad_norms
+  return loss, grads, kv_diag
 
 
 def init_decode_cache(bsz: int, max_len: int, cfg: YAMConfig) -> DecodeCache:
@@ -1074,7 +1270,10 @@ def decode_step(
   )
   if cfg.tie_embeddings:
     logits = jnp.einsum(
-        "btd,vd->btv", h_final.astype(jnp.float32), embed_table.astype(jnp.float32)
+        "btd,vd->btv",
+        h_final,
+        embed_table.astype(h_final.dtype),
+        preferred_element_type=jnp.float32,
     )
   else:
     logits = nn.Dense(cfg.vocab_size, use_bias=False, parent=None).apply(
@@ -1126,7 +1325,7 @@ def estimate_hbm_bytes(
     batch_size_per_device: int = 8,
     n_devices: int = 8,
 ) -> dict[str, float]:
-  """Estimate per-chip HBM usage (GiB) on TPU v5e-8 under ZeRO-1 (Muon + AdamW)."""
+  """Estimate per-chip HBM usage (GiB) on TPU v5e-8 under shard_map ZeRO-1 (Muon + AdamW)."""
   model = YAMModel(cfg)
   dummy = jax.ShapeDtypeStruct((1, cfg.seq_len), jnp.int32)
   shapes = jax.eval_shape(model.init, jax.random.PRNGKey(0), dummy)["params"]
@@ -1135,24 +1334,43 @@ def estimate_hbm_bytes(
   total_p = counts["total"]
   tn_p = counts["tn_gram"]
   emb_p = counts["embed"]
+  trunk_p = counts["trunk_layers"] + counts["tpa_kv"]
   matrix_p = total_p - tn_p - emb_p
 
-  # ZeRO-1: BF16 replicated weights + sharded FP32 master + optimizer states across n_devices
-  replicated_bf16 = total_p * 2
+  # When n_devices > 1 and tn_gram_rank % n_devices == 0, `tn_gram.factors` stays sharded
+  # in FP32 (never replicated!), while `embed` stays FP32 replicated for FP32 scatter-add.
+  tn_factors_p = (
+      int(shapes["tn_gram"]["factors"].size)
+      if ("tn_gram" in shapes and "factors" in shapes["tn_gram"])
+      else 0
+  )
+  tn_rank_sharded = (
+      cfg.use_tn_gram and n_devices > 1 and tn_factors_p > 0 and (cfg.tn_gram_rank % n_devices == 0)
+  )
+  replicated_bf16_p = total_p - emb_p - (tn_factors_p if tn_rank_sharded else 0)
+  replicated_compute = replicated_bf16_p * 2 + emb_p * 4
+
   sharded_master_fp32 = (total_p * 4) / n_devices
   # AdamW = 2 FP32 moments (8 B/p) on TN-gram + embeddings; Muon = 1 FP32 momentum (4 B/p) on matrices
   sharded_opt_fp32 = ((tn_p + emb_p) * 8 + matrix_p * 4) / n_devices
+  # ZeRO-1 sharded FP32 gradient accumulator (reduced-scattered per microbatch, not replicated!)
+  sharded_grad_accum_fp32 = (total_p * 4) / n_devices
+  # FP32 trunk reverse-scan gradient accumulator (only trunk params, ~312M at 800M scale)
+  trunk_scan_grad_fp32 = trunk_p * 4
 
-  # Single materialized global KV buffer + backward accumulator (2x total in BF16)
-  glob_kv_single = (
-      batch_size_per_device * cfg.n_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2 * 2
+  # Single materialized global KV buffer: fwd BF16 (2 B) + bwd FP32 accumulator (4 B)
+  glob_kv_elems = (
+      batch_size_per_device * cfg.n_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2
   )
-  glob_kv_fwd_bwd = 2 * glob_kv_single
+  glob_kv_fwd_bwd = glob_kv_elems * (2 + 4)
 
   # Saved per-chunk entry boundary states (K_loc/V_loc across all chunks, BF16)
   boundary_buf = (
       batch_size_per_device * cfg.n_write_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2 * 2
   )
+
+  # Chunked linear cross-entropy peak (~2x chunk logits FP32: logits + softmax probs)
+  chunked_ce_peak = 2 * batch_size_per_device * cfg.chunk_size * cfg.vocab_size * 4
 
   # Compact inference TPA KV cache per token (floats) vs standard GQA-4
   tpa_kv_floats = (cfg.tpa_rank_k + cfg.tpa_rank_v) * (
@@ -1160,18 +1378,28 @@ def estimate_hbm_bytes(
   )
   std_gqa_floats = 2 * cfg.n_layers * cfg.n_kv_heads * cfg.head_dim
 
+  static_total = replicated_compute + sharded_master_fp32 + sharded_opt_fp32
+  total_before_chunk_acts = (
+      static_total
+      + sharded_grad_accum_fp32
+      + trunk_scan_grad_fp32
+      + glob_kv_fwd_bwd
+      + boundary_buf
+      + chunked_ce_peak
+  )
+
   gib = 1024**3
   return {
-      "replicated_bf16_gib": replicated_bf16 / gib,
+      "replicated_bf16_gib": replicated_compute / gib,
       "sharded_master_fp32_gib": sharded_master_fp32 / gib,
       "sharded_opt_fp32_gib": sharded_opt_fp32 / gib,
-      "static_total_gib": (replicated_bf16 + sharded_master_fp32 + sharded_opt_fp32) / gib,
+      "sharded_grad_accum_fp32_gib": sharded_grad_accum_fp32 / gib,
+      "trunk_scan_grad_fp32_gib": trunk_scan_grad_fp32 / gib,
+      "static_total_gib": static_total / gib,
       "global_kv_fwd_bwd_gib": glob_kv_fwd_bwd / gib,
       "boundary_states_gib": boundary_buf / gib,
-      "estimated_total_before_chunk_acts_gib": (
-          replicated_bf16 + sharded_master_fp32 + sharded_opt_fp32 + glob_kv_fwd_bwd + boundary_buf
-      )
-      / gib,
+      "chunked_ce_peak_gib": chunked_ce_peak / gib,
+      "estimated_total_before_chunk_acts_gib": total_before_chunk_acts / gib,
       "tpa_kv_floats_per_tok": float(tpa_kv_floats),
       "std_gqa_floats_per_tok": float(std_gqa_floats),
       "kv_compression_ratio": float(std_gqa_floats / tpa_kv_floats),

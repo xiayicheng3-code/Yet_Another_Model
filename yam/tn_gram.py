@@ -41,13 +41,21 @@ class TNGramMemory(nn.Module):
       self,
       input_ids: jax.Array,
       prev_token_ids: jax.Array | None = None,
+      rank_axis_name: str | None = None,
   ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Precompute context-independent TN-gram Keys and Values for all injection layers.
 
     Args:
-      input_ids: Integer token IDs `[B, T]`.
+      input_ids: Integer token IDs `[B, T]` (or `[B_local, T]` when `rank_axis_name` is set).
       prev_token_ids: Optional `[B, N-1]` history of immediately preceding token IDs
         (for single-token autoregressive decoding). If None, padded with `pad_id = V`.
+      rank_axis_name: Optional `shard_map` axis name (e.g. `"data"`). When set,
+        `factors` is expected to stay FP32 and sharded along its rank axis
+        `[N, V+1, R_local]` across `rank_axis_name`: each chip all-gathers only the
+        tiny int32 token IDs, performs exact FP32 gather & backward scatter-add on its
+        local rank shard (zero BF16 scatter-add precision loss and zero 386M-param
+        replication), computes exact cross-shard RMSNorm, and `psum_scatter`s `K/V`
+        back along the batch axis.
 
     Returns:
       Tuple `(k_all, v_all, next_token_ids)`:
@@ -65,12 +73,15 @@ class TNGramMemory(nn.Module):
 
     # Shared CP token-position factors A_1..A_N (oldest -> newest).
     # Unit-std init prevents 5-way Hadamard product underflow!
-    factors = self.param(
-        "factors",
-        nn.initializers.normal(stddev=1.0),
-        (n_order, vocab_size + 1, rank),
-        jnp.float32,
-    )
+    if rank_axis_name is not None and not self.is_initializing():
+      factors = self.variables["params"]["factors"]
+    else:
+      factors = self.param(
+          "factors",
+          nn.initializers.normal(stddev=1.0),
+          (n_order, vocab_size + 1, rank),
+          jnp.float32,
+      )
     # Order-absorption vectors w_1..w_{N-2} for orders n = 2..N-1
     order_absorb = self.param(
         "order_absorb",
@@ -105,15 +116,75 @@ class TNGramMemory(nn.Module):
     pad_len = n_order - 1
     if prev_token_ids is None:
       prev_token_ids = jnp.full((bsz, pad_len), pad_id, dtype=input_ids.dtype)
+    padded_local = jnp.concatenate([prev_token_ids, input_ids], axis=1)
+    next_token_ids = padded_local[:, -pad_len:]
 
-    padded = jnp.concatenate([prev_token_ids, input_ids], axis=1)  # [B, T + N - 1]
-    next_token_ids = padded[:, -pad_len:]
+    eps = self.cfg.rms_norm_eps
 
+    if rank_axis_name is not None:
+      # Rank-sharded FP32 mode inside shard_map:
+      # `factors` stays FP32 sharded on axis 2 -> [N, V+1, R_local] (zero replication!).
+      rank_local = factors.shape[-1]
+      shard_idx = jax.lax.axis_index(rank_axis_name)
+      rank_start = shard_idx * rank_local
+
+      # All-gather ONLY the tiny int32 token IDs (~0.5 MB at B=64, T=2048).
+      ids_all = jax.lax.all_gather(input_ids, rank_axis_name, axis=0, tiled=True)
+      pad_all = jnp.full((ids_all.shape[0], pad_len), pad_id, dtype=input_ids.dtype)
+      padded = jnp.concatenate([pad_all, ids_all], axis=1)  # [B_global, T + N - 1]
+
+      f_list = [
+          factors[k, padded[:, k : k + seq_len]].astype(jnp.float32)
+          for k in range(n_order)
+      ]
+
+      order_absorb_local = (
+          jax.lax.dynamic_slice_in_dim(order_absorb, rank_start, rank_local, axis=1)
+          if n_order > 2
+          else order_absorb
+      )
+      pref = [jnp.ones((1, 1, rank_local), dtype=jnp.float32)]
+      for m in range(n_order - 2):
+        pref.append(pref[-1] * order_absorb_local[m][None, None, :].astype(jnp.float32))
+
+      suf = f_list[n_order - 1]
+      e_orders = []
+      for n in range(2, n_order + 1):
+        suf = f_list[n_order - n] * suf  # [B_global, T, R_local] in FP32
+        b_n = pref[n_order - n] * suf
+        local_sq_sum = jnp.sum(jnp.square(b_n), axis=-1, keepdims=True)
+        mean_sq = jax.lax.psum(local_sq_sum, rank_axis_name) / float(rank)
+        inv_rms = jax.lax.rsqrt(mean_sq + eps)
+        scale_n = jnp.exp(log_scales[n - 2].astype(jnp.float32))
+        e_orders.append((scale_n * b_n * inv_rms).astype(dtype))
+
+      e_stack = jnp.stack(e_orders, axis=2)  # [B_global, T, N-1, R_local]
+      m_k_4d = m_k.reshape(n_inject, n_order - 1, rank, d_model)
+      m_v_4d = m_v.reshape(n_inject, n_order - 1, rank, d_model)
+      m_k_local = jax.lax.dynamic_slice_in_dim(m_k_4d, rank_start, rank_local, axis=2)
+      m_v_local = jax.lax.dynamic_slice_in_dim(m_v_4d, rank_start, rank_local, axis=2)
+
+      k_partial = jnp.einsum(
+          "btor,nord->nbtd", e_stack, m_k_local.astype(dtype), preferred_element_type=jnp.float32
+      )
+      k_all = jax.lax.psum_scatter(
+          k_partial, rank_axis_name, scatter_dimension=1, tiled=True
+      ).astype(dtype)
+
+      v_partial = jnp.einsum(
+          "btor,nord->nbtd", e_stack, m_v_local.astype(dtype), preferred_element_type=jnp.float32
+      )
+      v_all = jax.lax.psum_scatter(
+          v_partial, rank_axis_name, scatter_dimension=1, tiled=True
+      ).astype(dtype)
+      return k_all, v_all, next_token_ids
+
+    # Standard single-device / replicated path.
     # Gather token-position factors in FP32 to prevent multi-way product underflow.
     # f_list[k] corresponds to A_{k+1}[x_{t - (N-1-k)}], from oldest (k=0) to newest (k=N-1).
     f_list = []
     for k in range(n_order):
-      tok_k = padded[:, k : k + seq_len]  # [B, T]
+      tok_k = padded_local[:, k : k + seq_len]  # [B, T]
       f_list.append(factors[k, tok_k].astype(jnp.float32))  # [B, T, R]
 
     # Prefix products of order-absorption vectors:
@@ -126,7 +197,6 @@ class TNGramMemory(nn.Module):
     # suf_n = f_{N-n} * ... * f_{N-1} for n = 2..N.
     suf = f_list[n_order - 1]  # newest token f_{N-1}
     e_orders = []
-    eps = self.cfg.rms_norm_eps
     for n in range(2, n_order + 1):
       suf = f_list[n_order - n] * suf  # [B, T, R] in FP32
       b_n = pref[n_order - n] * suf  # Eq. (9) in arXiv:2606.08347
@@ -138,8 +208,12 @@ class TNGramMemory(nn.Module):
     e_concat = jnp.concatenate(e_orders, axis=-1)  # [B, T, (N-1)*R]
 
     # Absorbed Key/Value projections across all injection layers (Eq. 12).
-    k_all = jnp.einsum("btc,ncd->nbtd", e_concat, m_k.astype(dtype))
-    v_all = jnp.einsum("btc,ncd->nbtd", e_concat, m_v.astype(dtype))
+    k_all = jnp.einsum(
+        "btc,ncd->nbtd", e_concat, m_k.astype(dtype), preferred_element_type=jnp.float32
+    ).astype(dtype)
+    v_all = jnp.einsum(
+        "btc,ncd->nbtd", e_concat, m_v.astype(dtype), preferred_element_type=jnp.float32
+    ).astype(dtype)
     return k_all, v_all, next_token_ids
 
 

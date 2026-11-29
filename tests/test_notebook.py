@@ -25,6 +25,7 @@ def test_kaggle_notebook_structure_and_end_to_end_execution():
   assert first_cell["cell_type"] == "code"
   first_src = "".join(first_cell["source"])
   for key in (
+      "MODEL_PRESET",
       "QUICK_TINY_TEST",
       "VOCAB_SIZE = 50_304",
       "SEQ_LEN = 2048",
@@ -34,6 +35,7 @@ def test_kaggle_notebook_structure_and_end_to_end_execution():
       "TN_GRAM_RANK = 1536",
       "MUON_LR",
       "DATA_MODE",
+      "MAX_SESSION_MINUTES",
   ):
     assert key in first_src, f"Expected {key!r} in Cell 1 hyperparameter block"
 
