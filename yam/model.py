@@ -583,11 +583,93 @@ _run_trunk_custom_vjp.defvjp(_run_trunk_custom_vjp_fwd, _run_trunk_custom_vjp_bw
 
 
 @partial(jax.custom_vjp, nondiff_argnames=("chunk_size",))
+def _chunked_lce_core(
+    h_final: jax.Array,
+    lm_weight: jax.Array,
+    targets: jax.Array,
+    token_mask: jax.Array,
+    chunk_size: int = 128,
+) -> jax.Array:
+  """Core custom-VJP chunked linear + cross-entropy with FP32 `token_mask [B, T]`."""
+  bsz, seq_len, d_model = h_final.shape
+  w = chunk_size if (chunk_size > 0 and seq_len % chunk_size == 0) else seq_len
+  m_chunks = seq_len // w
+
+  h_chunks = h_final.reshape(bsz, m_chunks, w, d_model).swapaxes(0, 1)  # [M, B, W, d]
+  t_chunks = targets.reshape(bsz, m_chunks, w).swapaxes(0, 1)  # [M, B, W]
+  m_chunks_arr = token_mask.astype(jnp.float32).reshape(bsz, m_chunks, w).swapaxes(0, 1)
+  lm_w_compute = lm_weight.astype(h_final.dtype)
+
+  def fwd_body(loss_acc, xs):
+    h_c, t_c, m_c = xs
+    logits_c = jnp.einsum(
+        "bwd,vd->bwv", h_c, lm_w_compute, preferred_element_type=jnp.float32
+    )
+    lse = jax.scipy.special.logsumexp(logits_c, axis=-1)
+    tgt_logit = jnp.take_along_axis(logits_c, t_c[..., None], axis=-1)[..., 0]
+    return loss_acc + jnp.sum((lse - tgt_logit) * m_c), None
+
+  loss_sum, _ = jax.lax.scan(
+      fwd_body, jnp.array(0.0, dtype=jnp.float32), (h_chunks, t_chunks, m_chunks_arr)
+  )
+  denom = jnp.maximum(jnp.sum(m_chunks_arr), 1.0)
+  return loss_sum / denom
+
+
+def _chunked_lce_fwd(h_final, lm_weight, targets, token_mask, chunk_size):
+  loss = _chunked_lce_core(h_final, lm_weight, targets, token_mask, chunk_size)
+  return loss, (h_final, lm_weight, targets, token_mask)
+
+
+def _chunked_lce_bwd(chunk_size, residuals, g_loss):
+  h_final, lm_weight, targets, token_mask = residuals
+  bsz, seq_len, d_model = h_final.shape
+  w = chunk_size if (chunk_size > 0 and seq_len % chunk_size == 0) else seq_len
+  m_chunks = seq_len // w
+
+  h_chunks = h_final.reshape(bsz, m_chunks, w, d_model).swapaxes(0, 1)
+  t_chunks = targets.reshape(bsz, m_chunks, w).swapaxes(0, 1)
+  m_chunks_arr = token_mask.astype(jnp.float32).reshape(bsz, m_chunks, w).swapaxes(0, 1)
+  lm_w_compute = lm_weight.astype(h_final.dtype)
+  denom = jnp.maximum(jnp.sum(m_chunks_arr), 1.0)
+  scale = g_loss.astype(jnp.float32) / denom
+
+  b_idx = jnp.arange(bsz)[:, None]
+  w_idx = jnp.arange(w)[None, :]
+
+  def bwd_body(d_lm_acc, xs):
+    h_c, t_c, m_c = xs
+    logits_c = jnp.einsum(
+        "bwd,vd->bwv", h_c, lm_w_compute, preferred_element_type=jnp.float32
+    )
+    probs_c = jax.nn.softmax(logits_c, axis=-1)
+    # Subtract 1 at target positions in-place without allocating a full one-hot buffer.
+    d_unscaled = probs_c.at[b_idx, w_idx, t_c].add(-1.0) * m_c[..., None]
+    d_mat = d_unscaled.astype(h_c.dtype)
+
+    d_h_c = (
+        jnp.einsum("bwv,vd->bwd", d_mat, lm_w_compute, preferred_element_type=jnp.float32) * scale
+    ).astype(h_c.dtype)
+    d_lm_c = (
+        jnp.einsum("bwv,bwd->vd", d_mat, h_c, preferred_element_type=jnp.float32) * scale
+    )
+    return d_lm_acc + d_lm_c, d_h_c
+
+  d_lm0 = jnp.zeros(lm_weight.shape, dtype=jnp.float32)
+  d_lm_f32, d_h_chunks = jax.lax.scan(bwd_body, d_lm0, (h_chunks, t_chunks, m_chunks_arr))
+  d_h = d_h_chunks.swapaxes(0, 1).reshape(bsz, seq_len, d_model)
+  return d_h, d_lm_f32.astype(lm_weight.dtype), None, jnp.zeros_like(token_mask)
+
+
+_chunked_lce_core.defvjp(_chunked_lce_fwd, _chunked_lce_bwd)
+
+
 def chunked_linear_cross_entropy(
     h_final: jax.Array,
     lm_weight: jax.Array,
     targets: jax.Array,
     chunk_size: int = 128,
+    token_mask: jax.Array | None = None,
 ) -> jax.Array:
   """Memory-efficient exact fused linear + cross-entropy loss over token chunks.
 
@@ -601,75 +683,17 @@ def chunked_linear_cross_entropy(
     lm_weight: Output projection weight `[V, d_model]` (e.g. tied `embed_table`).
     targets: Integer target token IDs `[B, T]`.
     chunk_size: Token chunk size `W` (falls back to `T` if `T % W != 0`).
+    token_mask: Optional `[B, T]` float32 mask (`1.0` = active, `0.0` = ignored,
+      e.g. to mask the trailing `t = T-1` slot in MTP-1).
 
   Returns:
-    Scalar FP32 mean cross-entropy loss.
+    Scalar FP32 mean cross-entropy loss over unmasked tokens.
   """
-  bsz, seq_len, d_model = h_final.shape
-  w = chunk_size if (chunk_size > 0 and seq_len % chunk_size == 0) else seq_len
-  m_chunks = seq_len // w
-
-  h_chunks = h_final.reshape(bsz, m_chunks, w, d_model).swapaxes(0, 1)  # [M, B, W, d]
-  t_chunks = targets.reshape(bsz, m_chunks, w).swapaxes(0, 1)  # [M, B, W]
-  lm_w_compute = lm_weight.astype(h_final.dtype)
-
-  def fwd_body(loss_acc, xs):
-    h_c, t_c = xs
-    logits_c = jnp.einsum(
-        "bwd,vd->bwv", h_c, lm_w_compute, preferred_element_type=jnp.float32
-    )
-    lse = jax.scipy.special.logsumexp(logits_c, axis=-1)
-    tgt_logit = jnp.take_along_axis(logits_c, t_c[..., None], axis=-1)[..., 0]
-    return loss_acc + jnp.sum(lse - tgt_logit), None
-
-  loss_sum, _ = jax.lax.scan(fwd_body, jnp.array(0.0, dtype=jnp.float32), (h_chunks, t_chunks))
-  return loss_sum / float(bsz * seq_len)
-
-
-def _chunked_lce_fwd(h_final, lm_weight, targets, chunk_size):
-  loss = chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size)
-  return loss, (h_final, lm_weight, targets)
-
-
-def _chunked_lce_bwd(chunk_size, residuals, g_loss):
-  h_final, lm_weight, targets = residuals
-  bsz, seq_len, d_model = h_final.shape
-  w = chunk_size if (chunk_size > 0 and seq_len % chunk_size == 0) else seq_len
-  m_chunks = seq_len // w
-
-  h_chunks = h_final.reshape(bsz, m_chunks, w, d_model).swapaxes(0, 1)
-  t_chunks = targets.reshape(bsz, m_chunks, w).swapaxes(0, 1)
-  lm_w_compute = lm_weight.astype(h_final.dtype)
-  scale = g_loss.astype(jnp.float32) / float(bsz * seq_len)
-
-  b_idx = jnp.arange(bsz)[:, None]
-  w_idx = jnp.arange(w)[None, :]
-
-  def bwd_body(d_lm_acc, xs):
-    h_c, t_c = xs
-    logits_c = jnp.einsum(
-        "bwd,vd->bwv", h_c, lm_w_compute, preferred_element_type=jnp.float32
-    )
-    probs_c = jax.nn.softmax(logits_c, axis=-1)
-    # Subtract 1 at target positions in-place without allocating a full one-hot buffer.
-    d_unscaled = probs_c.at[b_idx, w_idx, t_c].add(-1.0)
-    d_mat = d_unscaled.astype(h_c.dtype)
-
-    d_h_c = (
-        jnp.einsum("bwv,vd->bwd", d_mat, lm_w_compute, preferred_element_type=jnp.float32) * scale
-    ).astype(h_c.dtype)
-    d_lm_c = (
-        jnp.einsum("bwv,bwd->vd", d_mat, h_c, preferred_element_type=jnp.float32) * scale
-    )
-    return d_lm_acc + d_lm_c, d_h_c
-
-  d_lm0 = jnp.zeros(lm_weight.shape, dtype=jnp.float32)
-  d_lm_f32, d_h_chunks = jax.lax.scan(bwd_body, d_lm0, (h_chunks, t_chunks))
-  d_h = d_h_chunks.swapaxes(0, 1).reshape(bsz, seq_len, d_model)
-  return d_h, d_lm_f32.astype(lm_weight.dtype), None
-
-
-chunked_linear_cross_entropy.defvjp(_chunked_lce_fwd, _chunked_lce_bwd)
+  if token_mask is None:
+    mask_arr = jnp.ones(targets.shape, dtype=jnp.float32)
+  else:
+    mask_arr = jnp.broadcast_to(token_mask.astype(jnp.float32), targets.shape)
+  return _chunked_lce_core(h_final, lm_weight, targets, mask_arr, chunk_size)
 
 
 class CodaAndHead(nn.Module):
@@ -764,6 +788,44 @@ class CodaAndHead(nn.Module):
     return logits
 
 
+class MTPHead(nn.Module):
+  """Single parallel MTP-1 head attached after Block N-1 (outside the recurrent scan).
+
+  Follows DeepSeek-V3's causal MTP fusion:
+    1. RMSNorm(`h_final[t]`) concatenated with RMSNorm(`embed(x_{t+1})`) -> linear `2d -> d`.
+    2. One parallel causal SWA-W GQA block (reusing YAM's QK-Norm, 4-tap causal KV conv,
+       Partial RoPE 0.25, and per-head sigmoid output gate) + SwiGLU FFN + `out_norm`.
+    3. Shared output LM head (`chunked_linear_cross_entropy`) predicting `x_{t+2}` for
+       `t = 0 .. T - 2` (strictly causal, zero leakage, detachable at inference).
+  """
+
+  cfg: YAMConfig
+
+  def setup(self) -> None:
+    dtype = self.cfg.dtype
+    eps = self.cfg.rms_norm_eps
+    self.h_norm = RMSNorm(eps=eps, name="h_norm")
+    self.emb_norm = RMSNorm(eps=eps, name="emb_norm")
+    self.proj_fuse = nn.Dense(
+        self.cfg.d_model, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="proj_fuse"
+    )
+    self.attn_norm = RMSNorm(eps=eps, name="attn_norm")
+    self.attn = YAMAttention(self.cfg, name="attn")
+    self.mlp_norm = RMSNorm(eps=eps, name="mlp_norm")
+    self.mlp = SwiGLUFFN(self.cfg, name="mlp")
+    self.out_norm = RMSNorm(eps=eps, name="out_norm")
+
+  def __call__(self, h_final: jax.Array, next_tok_emb: jax.Array) -> jax.Array:
+    """Map `(h_final [B, T, d], next_tok_emb [B, T, d])` -> normalized `h_mtp [B, T, d]`."""
+    seq_len = h_final.shape[1]
+    positions = jnp.arange(seq_len, dtype=jnp.int32)
+    fused = jnp.concatenate([self.h_norm(h_final), self.emb_norm(next_tok_emb)], axis=-1)
+    x = self.proj_fuse(fused)
+    x = x + self.attn.forward_full_seq_swa_only(self.attn_norm(x), positions)
+    x = x + self.mlp(self.mlp_norm(x))
+    return self.out_norm(x)
+
+
 class YAMModel(nn.Module):
   """Top-level Yet Another Model (YAM) Flax Linen module."""
 
@@ -782,6 +844,9 @@ class YAMModel(nn.Module):
       self.tn_gram = TNGramMemory(self.cfg, name="tn_gram")
     self.trunk = RecurrentTrunkStep(self.cfg, name="trunk")
     self.coda = CodaAndHead(self.cfg, name="coda")
+    if self.cfg.use_mtp:
+      mtp_cls = nn.remat(MTPHead) if self.cfg.remat_coda_layers else MTPHead
+      self.mtp = mtp_cls(self.cfg, name="mtp")
 
   def _precompute_inputs(
       self, input_ids: jax.Array
@@ -888,7 +953,7 @@ class YAMModel(nn.Module):
     v_glob_coda = v_buf[:, self.cfg.n_write_layers :]
     embed_table = self.variables["params"]["embed"]["embedding"]
 
-    return self.coda(
+    logits = self.coda(
         block_states_full,
         k_glob_coda,
         v_glob_coda,
@@ -896,6 +961,10 @@ class YAMModel(nn.Module):
         tn_v_coda,
         embed_table,
     )
+    if self.is_initializing() and self.cfg.use_mtp:
+      # Initialize MTPHead parameters cleanly without affecting embed/trunk/coda PRNG keys.
+      _ = self.mtp(tok_emb, tok_emb)
+    return logits
 
 
 def _split_tn_and_chunk_inputs(
@@ -976,7 +1045,7 @@ def eval_loss_chunked(
     cfg: YAMConfig,
     tn_rank_axis_name: str | None = None,
 ) -> jax.Array:
-  """Memory-safe forward-only cross-entropy loss using chunked LM head (no `[B, T, V]` OOM)."""
+  """Memory-safe forward-only NTP cross-entropy loss using chunked LM head (no `[B, T, V]` OOM)."""
   bsz, seq_len = input_ids.shape
   coda_mod = CodaAndHead(cfg, parent=None)
 
@@ -1012,17 +1081,22 @@ def value_and_grad_with_kv_diag(
     tn_rank_axis_name: str | None = None,
     tn_rank_axis_size: int = 1,
     return_kv_grad_sq_sums: bool = False,
-) -> tuple[jax.Array, Any, jax.Array]:
+    return_aux_losses: bool = False,
+):
   """Single-pass loss + exact FP32-accumulated gradients + per-chunk KV grad diagnostics `[M]`.
 
   Uses:
     - Chunked linear cross-entropy (`chunked_linear_cross_entropy`) so `[B, T, V]` logits
       are never materialized in HBM (~0.4 GiB peak vs ~9.9 GiB naive).
+    - Optional parallel MTP-1 head (`cfg.use_mtp=True`) attached after Block N-1, adding
+      `cfg.mtp_loss_weight * mtp_loss` while keeping NTP & MTP losses separately logged.
     - FP32 gradient accumulation across all `M` chunks in `_trunk_scan_bwd_impl`.
     - FP32 scatter-add for both `embed` and (when rank-sharded) `tn_gram.factors`.
   """
   bsz, seq_len = input_ids.shape
   coda_mod = CodaAndHead(cfg, parent=None)
+  mtp_cls = nn.remat(MTPHead) if cfg.remat_coda_layers else MTPHead
+  mtp_mod = mtp_cls(cfg, parent=None) if cfg.use_mtp else None
 
   def pre_stage(p_embed, p_tn):
     return _split_tn_and_chunk_inputs(p_embed, p_tn, input_ids, cfg, tn_rank_axis_name)
@@ -1031,6 +1105,7 @@ def value_and_grad_with_kv_diag(
   p_tn = params.get("tn_gram", {})
   p_trunk = params["trunk"]
   p_coda = params["coda"]
+  p_mtp = params.get("mtp", {})
 
   (tok_emb_chunks, tn_k_chunks, tn_v_chunks, tn_k_coda, tn_v_coda, embed_table), pre_vjp = jax.vjp(
       pre_stage, p_embed, p_tn
@@ -1040,7 +1115,7 @@ def value_and_grad_with_kv_diag(
       p_trunk, tok_emb_chunks, tn_k_chunks, tn_v_chunks, cfg
   )
 
-  def post_stage(p_c, all_bs_in, k_in, v_in, tnk_coda_in, tnv_coda_in, emb_tbl):
+  def post_stage(p_c, p_m, all_bs_in, k_in, v_in, tnk_coda_in, tnv_coda_in, emb_tbl):
     block_states_full = all_bs_in.transpose(1, 2, 0, 3, 4).reshape(
         cfg.n_kv_sources, bsz, seq_len, cfg.d_model
     )
@@ -1054,12 +1129,36 @@ def value_and_grad_with_kv_diag(
         method=CodaAndHead.forward_hidden,
     )
     lm_weight = emb_tbl if cfg.tie_embeddings else p_c["lm_head"]["kernel"].T
-    return chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size=cfg.chunk_size)
+    ntp_loss = chunked_linear_cross_entropy(h_final, lm_weight, targets, chunk_size=cfg.chunk_size)
 
-  loss, post_vjp = jax.vjp(
-      post_stage, p_coda, all_bs, k_buf, v_buf, tn_k_coda, tn_v_coda, embed_table
+    if mtp_mod is not None:
+      next_tok_emb = emb_tbl[targets].astype(cfg.dtype)
+      h_mtp = mtp_mod.apply({"params": p_m}, h_final, next_tok_emb)
+      mtp_targets = jnp.concatenate([targets[:, 1:], jnp.zeros_like(targets[:, :1])], axis=1)
+      mtp_mask = (jnp.arange(seq_len) < (seq_len - 1)).astype(jnp.float32)[None, :]
+      mtp_loss = chunked_linear_cross_entropy(
+          h_mtp, lm_weight, mtp_targets, chunk_size=cfg.chunk_size, token_mask=mtp_mask
+      )
+      total_loss = ntp_loss + jnp.asarray(cfg.mtp_loss_weight, dtype=jnp.float32) * mtp_loss
+    else:
+      mtp_loss = jnp.array(0.0, dtype=jnp.float32)
+      total_loss = ntp_loss
+
+    return total_loss, (ntp_loss, mtp_loss)
+
+  loss, post_vjp, (ntp_loss, mtp_loss) = jax.vjp(
+      post_stage,
+      p_coda,
+      p_mtp,
+      all_bs,
+      k_buf,
+      v_buf,
+      tn_k_coda,
+      tn_v_coda,
+      embed_table,
+      has_aux=True,
   )
-  d_coda, d_all_bs, d_k_buf, d_v_buf, d_tnk_coda, d_tnv_coda, d_emb_tbl = post_vjp(
+  d_coda, d_mtp, d_all_bs, d_k_buf, d_v_buf, d_tnk_coda, d_tnv_coda, d_emb_tbl = post_vjp(
       jnp.ones((), dtype=jnp.float32)
   )
 
@@ -1089,6 +1188,10 @@ def value_and_grad_with_kv_diag(
   grads = {"embed": d_embed, "trunk": d_trunk, "coda": d_coda}
   if "tn_gram" in params:
     grads["tn_gram"] = d_tn
+  if "mtp" in params:
+    grads["mtp"] = d_mtp
+  if return_aux_losses:
+    return loss, grads, kv_diag, (ntp_loss, mtp_loss)
   return loss, grads, kv_diag
 
 
@@ -1313,8 +1416,13 @@ def count_parameters(params: Any) -> dict[str, int]:
   trunk_layers = {k: v for k, v in params["trunk"].items() if k != "tpa_kv"}
   counts["trunk_layers"] = _sum(trunk_layers)
   counts["coda_and_head"] = _sum(params["coda"])
+  counts["mtp_head"] = _sum(params.get("mtp", {}))
   counts["backbone_total"] = (
-      counts["embed"] + counts["tpa_kv"] + counts["trunk_layers"] + counts["coda_and_head"]
+      counts["embed"]
+      + counts["tpa_kv"]
+      + counts["trunk_layers"]
+      + counts["coda_and_head"]
+      + counts["mtp_head"]
   )
   counts["total"] = counts["backbone_total"] + counts["tn_gram"]
   return counts

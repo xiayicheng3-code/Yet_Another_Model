@@ -54,6 +54,10 @@ class YAMConfig:
   tn_gram_layers: tuple[int, ...] = (1,)  # Injection layer indices (0-based)
   tn_gram_conv_kernel: int = 4
 
+  # Optional parallel MTP-1 head attached after Block N-1 (outside the recurrent scan)
+  use_mtp: bool = False
+  mtp_loss_weight: float = 0.3
+
   # Embeddings & numerics
   tie_embeddings: bool = True
   rms_norm_eps: float = 1e-6
@@ -87,6 +91,8 @@ class YAMConfig:
       raise ValueError("drop_last_block_from_kv=True requires n_blocks >= 2")
     if self.use_tn_gram and self.tn_gram_max_order < 2:
       raise ValueError("tn_gram_max_order must be >= 2")
+    if self.mtp_loss_weight < 0.0:
+      raise ValueError(f"mtp_loss_weight must be >= 0, got {self.mtp_loss_weight}")
     for l_idx in self.tn_gram_layers:
       if not (0 <= l_idx < self.n_layers):
         raise ValueError(f"tn_gram layer index {l_idx} out of range [0, {self.n_layers})")

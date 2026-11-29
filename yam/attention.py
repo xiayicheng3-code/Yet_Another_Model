@@ -336,6 +336,54 @@ def full_seq_joint_attention(
   return out.reshape(bsz, n_heads, seq_len, head_dim).astype(q.dtype)
 
 
+def full_seq_swa_attention(
+    q: jax.Array,
+    k_loc: jax.Array,
+    v_loc: jax.Array,
+    cfg: YAMConfig,
+) -> jax.Array:
+  """Memory-efficient O(T*W) exact causal SWA-W attention over `[B, T]` (used by parallel MTP-1).
+
+  Scans over `M = T // W` chunks of size `W` so peak attention matrix memory is
+  `[B, H_q, W, 2W]` rather than `[B, H_q, T, T]`.
+  """
+  bsz, n_heads, seq_len, head_dim = q.shape
+  n_kv = cfg.n_kv_heads
+  g = cfg.kv_groups
+  w = cfg.chunk_size
+  m_chunks = seq_len // w
+  scale = head_dim ** -0.5
+
+  q_chunks = q.reshape(bsz, n_kv, g, m_chunks, w, head_dim).transpose(3, 0, 1, 2, 4, 5)
+  k_chunks = k_loc.reshape(bsz, n_kv, m_chunks, w, head_dim).transpose(2, 0, 1, 3, 4)
+  v_chunks = v_loc.reshape(bsz, n_kv, m_chunks, w, head_dim).transpose(2, 0, 1, 3, 4)
+
+  z_k = jnp.zeros((1, bsz, n_kv, w, head_dim), dtype=k_loc.dtype)
+  z_v = jnp.zeros((1, bsz, n_kv, w, head_dim), dtype=v_loc.dtype)
+  k_prev = jnp.concatenate([z_k, k_chunks[:-1]], axis=0)
+  v_prev = jnp.concatenate([z_v, v_chunks[:-1]], axis=0)
+
+  def _chunk_body(_carry, xs):
+    c, q_c, kp_c, kc_c, vp_c, vc_c = xs
+    k_pair = jnp.concatenate([kp_c, kc_c], axis=2)  # [B, H_kv, 2W, d_h]
+    v_pair = jnp.concatenate([vp_c, vc_c], axis=2)
+    q_pos = c * w + jnp.arange(w, dtype=jnp.int32)[:, None]
+    loc_pos = (c - 1) * w + jnp.arange(2 * w, dtype=jnp.int32)[None, :]
+    loc_mask = (loc_pos >= 0) & (loc_pos <= q_pos) & (loc_pos >= (q_pos - w + 1))
+    out_c, _ = _masked_sdpa_with_lse(
+        q_c, k_pair, v_pair, loc_mask[None, None, None, :, :], scale
+    )
+    return None, out_c.astype(q.dtype)
+
+  _, out_chunks = jax.lax.scan(
+      _chunk_body,
+      None,
+      (jnp.arange(m_chunks, dtype=jnp.int32), q_chunks, k_prev, k_chunks, v_prev, v_chunks),
+  )
+  # [M, B, H_kv, g, W, d_h] -> [B, H_q, T, d_h]
+  return out_chunks.transpose(1, 2, 3, 0, 4, 5).reshape(bsz, n_heads, seq_len, head_dim)
+
+
 def decode_step_tpa_joint_attention(
     q: jax.Array,
     k_loc_ring: jax.Array,
@@ -541,6 +589,16 @@ class YAMAttention(nn.Module):
     """Full-sequence parallel `[B, T]` forward for the coda block."""
     q, k_loc, v_loc, gate_logits, _, _ = self._project_qkv_and_gate(x, positions)
     attn_out = full_seq_joint_attention(q, k_loc, v_loc, k_glob, v_glob, self.cfg)
+    return self._apply_gate_and_out_proj(attn_out, gate_logits)
+
+  def forward_full_seq_swa_only(
+      self,
+      x: jax.Array,
+      positions: jax.Array,
+  ) -> jax.Array:
+    """Full-sequence parallel `[B, T]` causal SWA-W forward (used by parallel MTP-1 head)."""
+    q, k_loc, v_loc, gate_logits, _, _ = self._project_qkv_and_gate(x, positions)
+    attn_out = full_seq_swa_attention(q, k_loc, v_loc, self.cfg)
     return self._apply_gate_and_out_proj(attn_out, gate_logits)
 
   def forward_decode_step(
