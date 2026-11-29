@@ -13,10 +13,10 @@ Full preset (`YAMConfig.default_800m()`): **~408M dense SwiGLU backbone + ~399M 
      - **Local SWA-128** (`[t - 127, t]`): standard layer-local GQA (`16Q / 4KV`, `head_dim = 128`) with [Inkling](https://thinkingmachines.ai/news/introducing-inkling/)-style 4-tap causal KV conv.
      - **Global Recurrent TPA KV** (`[0, t - 128]`): unified per-token KV written *after* Block 6 completes.
    - Because global attention stops at `t - 128`, every 128-token chunk `[cW, (c+1)W - 1]` reads global KVs **only from strictly earlier chunks `0..c-1`**, enabling exact chunk-128 parallel training and prefill with zero approximation and zero train/decode mismatch.
-2. **Block Attention Residuals ([Kimi AttnRes](https://arxiv.org/abs/2603.15031)) + Unified [TPA](https://arxiv.org/abs/2501.06425) KV Writer**
+2. **Block Attention Residuals ([Kimi AttnRes](https://arxiv.org/abs/2603.15031), [Inkling 2 Small](https://thinkingmachines.ai/news/inkling-2-small/)) + Unified [TPA](https://arxiv.org/abs/2501.06425) KV Writer**
    - `24` layers grouped into `8` AttnRes blocks (`3` layers/block).
    - Blocks `0..6` (`21` layers) form the recurrent trunk; their `8` completed states `[b_0 (emb), b_1, ..., b_7]` feed the **Unified Global TPA KV Writer** (`R_K = R_V = 8`).
-   - Each TPA rank factor (`A_K, B_K, A_V, B_V`) uses a distinct AttnRes depth mixture (gentle symmetry-breaking noise scaled by `1 / sqrt(d_model)`), pre-projection `RMSNorm`, 4-tap causal conv on `B_K/B_V` before `RMSNorm` + Partial RoPE `0.25`, and factor-level key normalization.
+   - Inspired by Inkling 2 Small's fine-grained AttnRes design, each TPA rank factor (`A_K, B_K, A_V, B_V`) uses its own AttnRes depth mixture (gentle symmetry-breaking noise scaled by `1 / sqrt(d_model)`), pre-projection `RMSNorm`, 4-tap causal conv on `B_K/B_V` before `RMSNorm` + Partial RoPE `0.25`, and factor-level key normalization.
    - Expands to per-layer GQA (`24 × 4 = 96` virtual heads) for compute-bound TPU training (`512 FLOPs/byte > 240` v5e ridge point), while autoregressive inference caches only the compact TPA factors (**6.86× smaller than GQA-4**).
 3. **Parallel Coda Block (Block 7)** (inspired by [HySparse2](https://arxiv.org/abs/2609.26368))
    - Dropped from the global KV writer, so layers `21..23` sit outside the recurrent cycle and execute in a **single parallel `[B, T]` pass** during training.
@@ -113,4 +113,5 @@ Monitor `kv_g0/gL` (`||d_KV_chunk_0|| / ||d_KV_chunk_{M-2}||`) in the logs durin
 - **Recurrent Transformer:** Costin-Andrei Oncescu et al., *"The Recurrent Transformer: Greater Effective Depth and Efficient Decoding"*, [arXiv:2604.21215](https://arxiv.org/abs/2604.21215)
 - **Tensorized Engram (TN-gram):** Zhou et al., *"Tensorizing Engram: Sharing Latents Across N-Gram Embeddings is Beneficial in LLMs"*, [arXiv:2606.08347](https://arxiv.org/abs/2606.08347)
 - **HySparse2:** Xiaomi MiMo Team, *"HySparse2: Hybrid Sparse Attention with Two-Level KV Sharing"*, [arXiv:2609.26368](https://arxiv.org/abs/2609.26368)
-- **Inkling (Causal Short KV Convolution):** Thinking Machines Lab, *"Inkling: Our Open-Weights Model"* ([blog](https://thinkingmachines.ai/news/introducing-inkling/)) & *"Inkling 2"* ([blog](https://thinkingmachines.ai/news/inkling-2-small/))
+- **Inkling (Causal Short KV Convolution):** Thinking Machines Lab, *"Inkling: Our Open-Weights Model"* ([blog](https://thinkingmachines.ai/news/introducing-inkling/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling))
+- **Inkling 2 Small (Fine-Grained Block AttnRes, Gated Attention & KV Convs):** Thinking Machines Lab, *"Introducing Inkling 2 Small"* ([blog](https://thinkingmachines.ai/news/inkling-2-small/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Small))
