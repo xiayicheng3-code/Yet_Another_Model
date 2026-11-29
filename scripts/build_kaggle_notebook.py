@@ -153,18 +153,78 @@ MUON_CONSISTENT_RMS = 0.2
 GRAD_CLIP_NORM = 1.0
 SEED = 42
 
-# --- 3. Data, Evaluation, Checkpointing & Kaggle 9-Hour Session Guard ---
+# --- 3. Data Mixture (HF Hub + Kaggle Hub), Eval, Checkpointing & 9h Session Guard ---
 # DATA_MODE options:
-#   "synthetic" -> random tokens (zero-setup throughput & HBM benchmark)
-#   "bin"       -> memmapped uint16/uint32 token file (e.g. FineWeb GPT-2 .bin on Kaggle)
-#   "hf_stream" -> streaming HuggingFace dataset tokenized on CPU via tiktoken (gpt2)
-DATA_MODE = "synthetic"
+#   "mix"       -> Weighted multi-source stream mixing HF Hub + Kaggle Hub + local files/.bin
+#                  with automatic WSD Stage-2 cooldown annealing & background prefetching!
+#   "hf_stream" -> Single HuggingFace streaming dataset (tokenized via tiktoken gpt2)
+#   "bin"       -> Single memmapped uint16/uint32 token file (e.g. pre-packed .bin on Kaggle)
+#   "synthetic" -> Random tokens (zero-setup throughput & HBM benchmark)
+DATA_MODE = "mix"
+PREFETCH_BATCHES = 4            # Background prefetch queue (overlaps HTTP + tiktoken with TPU!)
+ENABLE_WSD_STAGE2_MIX = True    # Switch to `stage2_weight` during the final DECAY_STEPS cooldown
+
+# Edit sources/weights below for DATA_MODE = "mix" (weights auto-normalize):
+# Supported `kind`: "hf" | "kaggle_files" | "kaggle_bin" | "local_files" | "local_bin" | "synthetic"
+DATA_MIX = [
+    {
+        "name": "climbmix",
+        "weight": 0.55,
+        "stage2_weight": 0.15,
+        "kind": "hf",
+        "target": "karpathy/climbmix-400b-shuffle",
+        "text_field": "text",
+    },
+    {
+        "name": "dclm",
+        "weight": 0.15,
+        "stage2_weight": 0.05,
+        "kind": "hf",
+        "target": "HuggingFaceFW/dclm_100BT-shuffled",
+        "text_field": "text",
+    },
+    {
+        "name": "code",
+        "weight": 0.10,
+        "stage2_weight": 0.20,
+        "kind": "hf",
+        "target": "codeparrot/codeparrot-clean",
+        "text_field": "content",
+    },
+    {
+        "name": "finemath",
+        "weight": 0.10,
+        "stage2_weight": 0.35,
+        "kind": "hf",
+        "target": "HuggingFaceTB/finemath",
+        "config": "finemath-3plus",
+        "text_field": "text",
+    },
+    {
+        "name": "cosmopedia",
+        "weight": 0.10,
+        "stage2_weight": 0.25,
+        "kind": "hf",
+        "target": "HuggingFaceTB/smollm-corpus",
+        "config": "cosmopedia-v2",
+        "text_field": "text",
+    },
+    # --- Example Kaggle Hub sources (uncomment to stream alongside HF Hub!) ---
+    # {"name": "kaggle_bin_ds", "weight": 0.20, "stage2_weight": 0.20,
+    #  "kind": "kaggle_bin", "target": "owner/your-gpt2-bin-dataset",
+    #  "rel_path": "train.bin", "token_dtype": "uint16"},
+    # {"name": "kaggle_pq_ds",  "weight": 0.20, "stage2_weight": 0.20,
+    #  "kind": "kaggle_files", "target": "owner/your-parquet-dataset",
+    #  "pattern": "**/*.parquet", "text_field": "text"},
+]
+
+# Single-source fallbacks (used when DATA_MODE is "bin" or "hf_stream")
 TRAIN_BIN_PATH = "/kaggle/input/fineweb-edu-gpt2/train.bin"
 VAL_BIN_PATH = None             # Optional path to validation .bin file
 TOKEN_DTYPE = "uint16"          # "uint16" (GPT-2) or "uint32"
 
-HF_DATASET_NAME = "HuggingFaceFW/fineweb-edu"
-HF_DATASET_CONFIG = "sample-10BT"
+HF_DATASET_NAME = "karpathy/climbmix-400b-shuffle"
+HF_DATASET_CONFIG = None
 HF_DATASET_SPLIT = "train"
 HF_TEXT_FIELD = "text"
 
@@ -178,7 +238,7 @@ RESUME_CKPT_PATH = None         # Set to checkpoint dir (e.g. ".../step_010000")
 MAX_SESSION_MINUTES = 480.0     # Auto-checkpoint & exit at 8h (before Kaggle's 9h TPU cap; None=off)
 
 RUN_DECODE_SANITY_CHECK = True  # Run compact FlashTPA single-token decode check at end
-AUTO_INSTALL_DEPS = False       # Set True if Kaggle image needs newer optax for Muon
+AUTO_INSTALL_DEPS = False       # Set True if Kaggle image needs newer optax/tiktoken/datasets/kagglehub
 
 # Apply scaling-ladder preset overrides (or QUICK_TINY_TEST)
 _active_preset = "tiny" if QUICK_TINY_TEST else MODEL_PRESET
@@ -204,6 +264,8 @@ if _active_preset == "tiny":
   TOTAL_STEPS = 5
   WARMUP_STEPS = 1
   DECAY_STEPS = 1
+  DATA_MODE = "synthetic"
+  PREFETCH_BATCHES = 2
   LOG_EVERY = 1
   CKPT_EVERY = 0
   MAX_SESSION_MINUTES = None
@@ -246,16 +308,21 @@ CELL_ENV_AND_CONFIG = '''\
 # =============================================================================
 from __future__ import annotations
 
+import glob
+import gzip
 import inspect
+import json
 import math
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple
 
 import numpy as np
 import jax
@@ -265,11 +332,32 @@ import flax
 import flax.linen as nn
 import optax
 
-if AUTO_INSTALL_DEPS and not hasattr(optax.contrib, "muon"):
-  print("Upgrading optax for optax.contrib.muon...", flush=True)
-  subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "optax"])
-  import importlib
-  importlib.reload(optax)
+if AUTO_INSTALL_DEPS:
+  _pkgs = []
+  if not hasattr(optax.contrib, "muon"):
+    _pkgs.append("optax")
+  _active_kinds = (
+      {s["kind"] for s in DATA_MIX}
+      if DATA_MODE == "mix"
+      else ({"hf"} if DATA_MODE == "hf_stream" else set())
+  )
+  _need_mods = []
+  if _active_kinds & {"hf", "kaggle_files", "local_files"}:
+    _need_mods.append("tiktoken")
+  if "hf" in _active_kinds:
+    _need_mods.append("datasets")
+  if _active_kinds & {"kaggle_files", "kaggle_bin"}:
+    _need_mods.append("kagglehub")
+  for _mod in _need_mods:
+    try:
+      __import__(_mod)
+    except ImportError:
+      _pkgs.append(_mod)
+  if _pkgs:
+    print("Installing/upgrading:", _pkgs, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", *_pkgs])
+    import importlib
+    importlib.reload(optax)
 
 assert hasattr(optax.contrib, "muon"), (
     "optax.contrib.muon not found. Set AUTO_INSTALL_DEPS = True in Cell 1 or run "
@@ -419,86 +507,20 @@ def restore_checkpoint(ckpt_path: str, step: jax.Array, params: Any, opt_state: 
 '''
 
 
-CELL_DATA = '''\
-# =============================================================================
-# CELL 10: Data Pipeline (synthetic | memmapped .bin | HF streaming + tiktoken)
-# =============================================================================
-class DataPipeline:
-  """Unified token batcher supporting synthetic, memmapped .bin, and HF streaming."""
+CELL_DATA_INIT = '''\
+_stage2_start_step = (
+    compute_stage2_start_step(
+        train_cfg.total_steps, train_cfg.warmup_steps, train_cfg.decay_steps
+    )
+    if (ENABLE_WSD_STAGE2_MIX and DATA_MODE == "mix")
+    else None
+)
 
-  def __init__(
-      self,
-      mode: str,
-      vocab_size: int,
-      seq_len: int,
-      bin_path: str | None = None,
-      token_dtype: str = "uint16",
-      hf_name: str = "HuggingFaceFW/fineweb-edu",
-      hf_config: str | None = "sample-10BT",
-      hf_split: str = "train",
-      hf_text_field: str = "text",
-      seed: int = 42,
-  ):
-    self.mode = mode
-    self.vocab_size = vocab_size
-    self.seq_len = seq_len
-    self.rng = np.random.default_rng(seed)
-    self.tokens = None
-    self._hf_iter = None
-    self._tok_buf: list[int] = []
-    self._enc = None
-    self._hf_text_field = hf_text_field
-
-    if mode == "bin":
-      assert bin_path is not None and Path(bin_path).exists(), f"Binary file not found: {bin_path}"
-      dt = np.uint16 if token_dtype == "uint16" else np.uint32
-      self.tokens = np.memmap(bin_path, dtype=dt, mode="r")
-      assert len(self.tokens) > seq_len + 1, f"Token file too small: {len(self.tokens)}"
-      print(f"Loaded memmapped token stream: {bin_path} ({len(self.tokens):,} tokens)")
-    elif mode == "hf_stream":
-      import tiktoken
-      from datasets import load_dataset
-
-      self._enc = tiktoken.get_encoding("gpt2")
-      self._eot = self._enc.eot_token
-      ds = load_dataset(hf_name, hf_config, split=hf_split, streaming=True)
-      self._hf_iter = iter(ds)
-      print(f"Streaming HF dataset: {hf_name} ({hf_config}/{hf_split}) with tiktoken gpt2")
-    elif mode == "synthetic":
-      print("Using synthetic random token stream (throughput / HBM benchmark mode).")
-    else:
-      raise ValueError(f"Unknown DATA_MODE: {mode}")
-
-  def _next_hf_seq(self) -> np.ndarray:
-    need = self.seq_len + 1
-    while len(self._tok_buf) < need:
-      row = next(self._hf_iter)
-      ids = self._enc.encode_ordinary(row[self._hf_text_field])
-      self._tok_buf.extend(ids)
-      self._tok_buf.append(self._eot)
-    seq = np.asarray(self._tok_buf[:need], dtype=np.int32)
-    del self._tok_buf[:self.seq_len]
-    return seq
-
-  def sample_batch(self, grad_accum: int, global_batch: int) -> tuple[np.ndarray, np.ndarray]:
-    total = grad_accum * global_batch
-    if self.mode == "synthetic":
-      arr = self.rng.integers(0, self.vocab_size, size=(total, self.seq_len + 1), dtype=np.int32)
-    elif self.mode == "bin":
-      max_start = len(self.tokens) - self.seq_len - 1
-      starts = self.rng.integers(0, max_start, size=(total,))
-      arr = np.stack([self.tokens[s : s + self.seq_len + 1] for s in starts], axis=0).astype(np.int32)
-    else:
-      arr = np.stack([self._next_hf_seq() for _ in range(total)], axis=0)
-    x = arr[:, :-1].reshape(grad_accum, global_batch, self.seq_len)
-    y = arr[:, 1:].reshape(grad_accum, global_batch, self.seq_len)
-    return x, y
-
-
-train_stream = DataPipeline(
+train_stream = MixedDataPipeline.from_config(
     mode=DATA_MODE,
     vocab_size=model_cfg.vocab_size,
     seq_len=model_cfg.seq_len,
+    data_mix=DATA_MIX,
     bin_path=TRAIN_BIN_PATH if DATA_MODE == "bin" else None,
     token_dtype=TOKEN_DTYPE,
     hf_name=HF_DATASET_NAME,
@@ -506,10 +528,16 @@ train_stream = DataPipeline(
     hf_split=HF_DATASET_SPLIT,
     hf_text_field=HF_TEXT_FIELD,
     seed=train_cfg.seed,
+    stage2_start_step=_stage2_start_step,
+)
+print(
+    f"Train data pipeline (DATA_MODE={DATA_MODE}, prefetch={PREFETCH_BATCHES}): "
+    f"{train_stream.describe()}",
+    flush=True,
 )
 
 val_stream = (
-    DataPipeline(
+    MixedDataPipeline.from_config(
         mode="bin",
         vocab_size=model_cfg.vocab_size,
         seq_len=model_cfg.seq_len,
@@ -552,71 +580,79 @@ session_t0 = time.perf_counter()
 t0 = session_t0
 last_saved_step = start_step
 
-for step_i in range(start_step + 1, train_cfg.total_steps + 1):
-  x_np, y_np = train_stream.sample_batch(train_cfg.grad_accum_steps, global_batch)
-  x = jax.device_put(x_np, batch_sharding)
-  y = jax.device_put(y_np, batch_sharding)
+with PrefetchDataLoader(
+    train_stream,
+    train_cfg.grad_accum_steps,
+    global_batch,
+    start_step=start_step,
+    total_steps=train_cfg.total_steps,
+    prefetch_batches=PREFETCH_BATCHES,
+) as train_loader:
+  for step_i in range(start_step + 1, train_cfg.total_steps + 1):
+    x_np, y_np = train_loader.next_batch(step=step_i)
+    x = jax.device_put(x_np, batch_sharding)
+    y = jax.device_put(y_np, batch_sharding)
 
-  step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
+    step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
 
-  is_first = step_i == start_step + 1
-  if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
-    jax.block_until_ready(metrics["loss"])
-    dt = time.perf_counter() - t0
-    n_win = 1 if is_first else (
-        train_cfg.log_every if step_i % train_cfg.log_every == 0 else step_i % train_cfg.log_every
-    )
-    tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
-    loss_val = float(metrics["loss"])
-    gnorm_val = float(metrics["grad_norm"])
-    kv_ratio = float(metrics["kv_grad_ratio"])
-    kv_e = float(metrics["kv_grad_early"])
-    kv_l = float(metrics["kv_grad_late"])
+    is_first = step_i == start_step + 1
+    if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
+      jax.block_until_ready(metrics["loss"])
+      dt = time.perf_counter() - t0
+      n_win = 1 if is_first else (
+          train_cfg.log_every if step_i % train_cfg.log_every == 0 else step_i % train_cfg.log_every
+      )
+      tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
+      loss_val = float(metrics["loss"])
+      gnorm_val = float(metrics["grad_norm"])
+      kv_ratio = float(metrics["kv_grad_ratio"])
+      kv_e = float(metrics["kv_grad_early"])
+      kv_l = float(metrics["kv_grad_late"])
 
-    history["step"].append(step_i)
-    history["loss"].append(loss_val)
-    history["grad_norm"].append(gnorm_val)
-    history["kv_grad_ratio"].append(kv_ratio)
+      history["step"].append(step_i)
+      history["loss"].append(loss_val)
+      history["grad_norm"].append(gnorm_val)
+      history["kv_grad_ratio"].append(kv_ratio)
 
-    suffix = " (incl. JIT)" if is_first else ""
-    print(
-        f"step {step_i:6d}/{train_cfg.total_steps} | loss {loss_val:.4f} | "
-        f"gnorm {gnorm_val:.3f} | kv_g0/gL {kv_ratio:.3f} ({kv_e:.2e}/{kv_l:.2e}) | "
-        f"{tok_s:,.0f} tok/s{suffix}",
-        flush=True,
-    )
-    if is_first:
-      print_tpu_hbm("after step 1")
-    t0 = time.perf_counter()
+      suffix = " (incl. JIT)" if is_first else ""
+      print(
+          f"step {step_i:6d}/{train_cfg.total_steps} | loss {loss_val:.4f} | "
+          f"gnorm {gnorm_val:.3f} | kv_g0/gL {kv_ratio:.3f} ({kv_e:.2e}/{kv_l:.2e}) | "
+          f"{tok_s:,.0f} tok/s{suffix}",
+          flush=True,
+      )
+      if is_first:
+        print_tpu_hbm("after step 1")
+      t0 = time.perf_counter()
 
-  if eval_step is not None and EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
-    val_losses = []
-    for _ in range(EVAL_STEPS):
-      vx_np, vy_np = val_stream.sample_batch(1, global_batch)
-      vx = jax.device_put(vx_np[0], eval_batch_sharding)
-      vy = jax.device_put(vy_np[0], eval_batch_sharding)
-      val_losses.append(float(eval_step(params, vx, vy)))
-    vloss = float(np.mean(val_losses))
-    history["val_step"].append(step_i)
-    history["val_loss"].append(vloss)
-    print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
-    t0 = time.perf_counter()
+    if eval_step is not None and EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
+      val_losses = []
+      for _ in range(EVAL_STEPS):
+        vx_np, vy_np = val_stream.sample_batch(1, global_batch)
+        vx = jax.device_put(vx_np[0], eval_batch_sharding)
+        vy = jax.device_put(vy_np[0], eval_batch_sharding)
+        val_losses.append(float(eval_step(params, vx, vy)))
+      vloss = float(np.mean(val_losses))
+      history["val_step"].append(step_i)
+      history["val_loss"].append(vloss)
+      print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
+      t0 = time.perf_counter()
 
-  if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
-    saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
-    last_saved_step = step_i
-    print(f"  [ckpt] saved -> {saved}", flush=True)
-    t0 = time.perf_counter()
+    if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
+      saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
+      last_saved_step = step_i
+      print(f"  [ckpt] saved -> {saved}", flush=True)
+      t0 = time.perf_counter()
 
-  if train_cfg.max_session_minutes is not None:
-    elapsed_min = (time.perf_counter() - session_t0) / 60.0
-    if elapsed_min >= train_cfg.max_session_minutes:
-      if last_saved_step != step_i:
-        saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
-        last_saved_step = step_i
-        print(f"  [session cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
-      print("Exiting loop cleanly before Kaggle's 9-hour limit; resume with RESUME_CKPT_PATH.", flush=True)
-      break
+    if train_cfg.max_session_minutes is not None:
+      elapsed_min = (time.perf_counter() - session_t0) / 60.0
+      if elapsed_min >= train_cfg.max_session_minutes:
+        if last_saved_step != step_i:
+          saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
+          last_saved_step = step_i
+          print(f"  [session cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
+        print("Exiting loop cleanly before Kaggle's 9-hour limit; resume with RESUME_CKPT_PATH.", flush=True)
+        break
 
 # Optional training curve plot
 try:
@@ -686,6 +722,7 @@ def build_notebook() -> dict:
   model_body = _strip_yam_imports((YAM_DIR / "model.py").read_text())
   optim_body = _strip_yam_imports((YAM_DIR / "optim.py").read_text())
   train_body = _strip_yam_imports((YAM_DIR / "train.py").read_text())
+  data_body = _strip_yam_imports((YAM_DIR / "data.py").read_text())
 
   cells = [
       # Literal FIRST cell: all hyperparameters!
@@ -700,7 +737,8 @@ def build_notebook() -> dict:
           "5. Joint-Softmax GQA Attention (`online_einsum` + TPU Pallas `splash`) & FlashTPA Decode\n"
           "6. `YAMModel`, memory-safe custom VJP chunk-128 scan, parallel Coda block & `decode_step`\n"
           "7. Optimizer (`Muon` + `AdamW` + high-LR `TN-gram`) & ZeRO-1 TPU sharding + Orbax checkpointing\n"
-          "8. Zero-RAM parameter & HBM audit, Data pipeline, Training loop, and Decode sanity check",
+          "8. Zero-RAM parameter & HBM audit, Unified HF Hub + Kaggle Hub `DATA_MODE = \"mix\"` streaming "
+          "pipeline (with WSD Stage-2 annealing & background prefetching), Training loop, and Decode sanity check",
           "cell-01b-overview",
       ),
       _code_cell(
@@ -754,7 +792,15 @@ def build_notebook() -> dict:
           "cell-08-optim-train",
       ),
       _code_cell(CELL_INSPECT, "cell-09-inspect"),
-      _code_cell(CELL_DATA, "cell-10-data"),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 10: Unified HF Hub + Kaggle Hub Streaming Mixer & Background Prefetcher\n"
+          "# =============================================================================\n"
+          + data_body
+          + "\n\n"
+          + CELL_DATA_INIT,
+          "cell-10-data",
+      ),
       _code_cell(CELL_TRAIN_LOOP, "cell-11-train-loop"),
       _code_cell(CELL_DECODE_CHECK, "cell-12-decode-check"),
   ]

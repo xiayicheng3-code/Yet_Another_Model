@@ -435,6 +435,9 @@ def test_mtp_ab_notebook_structure_and_end_to_end_execution(tmp_path: Path):
       "MTP_KV_SHARE",
       "MAX_ARM_MINUTES",
       "DATA_MODE",
+      "DATA_MIX",
+      "PREFETCH_BATCHES",
+      "ENABLE_WSD_STAGE2_MIX",
       "EVAL_EVERY",
   ):
     assert key in first_src, f"Expected {key!r} in Cell 1 of A/B notebook"

@@ -35,6 +35,9 @@ def test_kaggle_notebook_structure_and_end_to_end_execution():
       "TN_GRAM_RANK = 1536",
       "MUON_LR",
       "DATA_MODE",
+      "DATA_MIX",
+      "PREFETCH_BATCHES",
+      "ENABLE_WSD_STAGE2_MIX",
       "MAX_SESSION_MINUTES",
   ):
     assert key in first_src, f"Expected {key!r} in Cell 1 hyperparameter block"
