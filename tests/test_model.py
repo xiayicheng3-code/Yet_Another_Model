@@ -187,7 +187,7 @@ def test_splash_backend_matches_online_einsum_fwd_and_bwd():
 
 
 def test_default_800m_parameter_count_and_hbm_budget():
-  """Audit ~408M backbone + ~399M TN-gram parameter counts and TPU v5e-8 HBM via eval_shape."""
+  """Audit scaling ladder presets (150m, 400m, 800m) and honest TPU v5e-8 HBM via eval_shape."""
   cfg = YAMConfig.default_800m()
   model = YAMModel(cfg)
   dummy = jax.ShapeDtypeStruct((1, cfg.seq_len), jnp.int32)
@@ -199,7 +199,72 @@ def test_default_800m_parameter_count_and_hbm_budget():
   assert 385_000_000 < counts["tn_gram"] < 415_000_000
   assert 785_000_000 < counts["total"] < 835_000_000
   assert hbm["kv_compression_ratio"] > 6.5
-  assert hbm["estimated_total_before_chunk_acts_gib"] < 7.0  # Plenty of room in 15.75 GiB v5e
+  assert hbm["chunked_ce_peak_gib"] < 0.5
+  assert hbm["sharded_grad_accum_fp32_gib"] < 0.5
+  assert hbm["estimated_total_before_chunk_acts_gib"] < 7.5  # Plenty of room in 15.75 GiB v5e
+
+  # Verify smaller scaling-ladder presets build cleanly via from_preset
+  c150 = YAMConfig.from_preset("small_150m")
+  c400 = YAMConfig.from_preset("medium_400m")
+  h150 = estimate_hbm_bytes(c150, batch_size_per_device=8, n_devices=8)
+  h400 = estimate_hbm_bytes(c400, batch_size_per_device=8, n_devices=8)
+  assert h150["estimated_total_before_chunk_acts_gib"] < h400["estimated_total_before_chunk_acts_gib"]
+  assert h400["estimated_total_before_chunk_acts_gib"] < hbm["estimated_total_before_chunk_acts_gib"]
+
+
+def test_chunked_linear_cross_entropy_matches_naive():
+  """Chunked fused linear+CE must match full `[B, T, V]` log_softmax in fwd & bwd."""
+  from yam.model import chunked_linear_cross_entropy
+
+  k1, k2, k3 = jax.random.split(jax.random.PRNGKey(101), 3)
+  h = jax.random.normal(k1, (2, 32, 64), dtype=jnp.float32)
+  w = jax.random.normal(k2, (256, 64), dtype=jnp.float32) * 0.05
+  targets = jax.random.randint(k3, (2, 32), 0, 256)
+
+  def naive_lce(h_in, w_in):
+    logits = jnp.einsum("btd,vd->btv", h_in, w_in)
+    lp = jax.nn.log_softmax(logits, axis=-1)
+    return -jnp.mean(jnp.take_along_axis(lp, targets[..., None], axis=-1)[..., 0])
+
+  l_naive, (dh_naive, dw_naive) = jax.value_and_grad(naive_lce, argnums=(0, 1))(h, w)
+  l_chunk, (dh_chunk, dw_chunk) = jax.value_and_grad(
+      lambda hh, ww: chunked_linear_cross_entropy(hh, ww, targets, chunk_size=8),
+      argnums=(0, 1),
+  )(h, w)
+
+  assert float(jnp.abs(l_naive - l_chunk)) < 1e-5
+  assert float(jnp.max(jnp.abs(dh_naive - dh_chunk))) < 1e-5
+  assert float(jnp.max(jnp.abs(dw_naive - dw_chunk))) < 1e-5
+
+
+def test_bf16_grads_accumulate_in_fp32_without_swamping():
+  """Verify BF16 runs keep trunk scan, embed, and TN-gram factor gradients in FP32."""
+  cfg = YAMConfig.tiny_for_test(dtype_str="bfloat16")
+  model = YAMModel(cfg)
+  # Repeat token 0 heavily to exercise frequent-token scatter-add on embed and tn_gram.factors.
+  tokens = jnp.zeros((2, cfg.seq_len), dtype=jnp.int32)
+  targets = jax.random.randint(jax.random.PRNGKey(5), (2, cfg.seq_len), 0, cfg.vocab_size)
+  params_fp32 = _activate_zero_init_params(model.init(jax.random.PRNGKey(6), tokens)["params"])
+
+  # Simulate make_train_step compute casting: embed & tn_gram.factors stay FP32, large trunk matrices BF16.
+  def _cast(path, x):
+    keys = [str(getattr(k, "key", k)) for k in path]
+    if keys[-2:] in (["embed", "embedding"], ["tn_gram", "factors"]) or x.size <= 65_536:
+      return x.astype(jnp.float32)
+    return x.astype(jnp.bfloat16)
+
+  params_compute = jax.tree_util.tree_map_with_path(_cast, params_fp32)
+  loss, grads, kv_norms = value_and_grad_with_kv_diag(params_compute, tokens, targets, cfg)
+
+  assert jnp.isfinite(loss)
+  assert jnp.all(jnp.isfinite(kv_norms))
+  assert grads["embed"]["embedding"].dtype == jnp.float32
+  assert grads["tn_gram"]["factors"].dtype == jnp.float32
+  for leaf in jax.tree.leaves(grads["trunk"]):
+    assert leaf.dtype == jnp.float32, f"Expected FP32 trunk grad, got {leaf.dtype}"
+  # Frequent token 0 must have non-zero FP32 gradient in both embed and tn_gram.factors.
+  assert float(jnp.linalg.norm(grads["embed"]["embedding"][0])) > 0.0
+  assert float(jnp.linalg.norm(grads["tn_gram"]["factors"][:, 0, :])) > 0.0
 
 
 def test_zero1_muon_training_step_decreases_loss():

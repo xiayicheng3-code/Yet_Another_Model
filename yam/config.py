@@ -133,8 +133,46 @@ class YAMConfig:
 
   @classmethod
   def default_800m(cls, **overrides) -> "YAMConfig":
-    """~408M dense backbone + ~399M TN-gram for Kaggle TPU v5e-8."""
+    """~408M dense backbone + ~399M TN-gram (~807M total) for Kaggle TPU v5e-8."""
     return cls(**overrides)
+
+  @classmethod
+  def medium_400m(cls, **overrides) -> "YAMConfig":
+    """Mid-scale scaling-ladder preset (~193M backbone + ~198M TN-gram = ~391M, fits 1 Kaggle session)."""
+    defaults = dict(
+        d_model=768,
+        n_layers=18,
+        n_blocks=6,  # 3 layers/block -> blocks 0..4 recurrent (15L), block 5 coda (3L)
+        n_heads=12,
+        n_kv_heads=4,
+        head_dim=128,
+        d_ff=2304,
+        tpa_rank_k=6,
+        tpa_rank_v=6,
+        tn_gram_rank=768,
+        tn_gram_layers=(1,),
+    )
+    defaults.update(overrides)
+    return cls(**defaults)
+
+  @classmethod
+  def small_150m(cls, **overrides) -> "YAMConfig":
+    """Fast ablation scaling-ladder preset (~71M backbone + ~65M TN-gram = ~136M, ~1.5-2h on TPU v5e-8)."""
+    defaults = dict(
+        d_model=512,
+        n_layers=12,
+        n_blocks=4,  # 3 layers/block -> blocks 0..2 recurrent (9L), block 3 coda (3L)
+        n_heads=8,
+        n_kv_heads=2,
+        head_dim=128,
+        d_ff=1536,
+        tpa_rank_k=4,
+        tpa_rank_v=4,
+        tn_gram_rank=256,
+        tn_gram_layers=(1,),
+    )
+    defaults.update(overrides)
+    return cls(**defaults)
 
   @classmethod
   def tiny_for_test(cls, **overrides) -> "YAMConfig":
@@ -167,6 +205,22 @@ class YAMConfig:
     defaults.update(overrides)
     return cls(**defaults)
 
+  @classmethod
+  def from_preset(cls, preset: str, **overrides) -> "YAMConfig":
+    """Instantiate a scaling-ladder preset by name."""
+    table = {
+        "tiny": cls.tiny_for_test,
+        "small_150m": cls.small_150m,
+        "150m": cls.small_150m,
+        "medium_400m": cls.medium_400m,
+        "400m": cls.medium_400m,
+        "full_800m": cls.default_800m,
+        "800m": cls.default_800m,
+    }
+    if preset not in table:
+      raise ValueError(f"Unknown preset {preset!r}; choose from {sorted(table)}")
+    return table[preset](**overrides)
+
 
 @dataclass(frozen=True)
 class TrainConfig:
@@ -193,3 +247,4 @@ class TrainConfig:
   log_every: int = 10
   ckpt_every: int = 1000
   ckpt_dir: str = "checkpoints/yam_800m"
+  max_session_minutes: float | None = 480.0  # Auto-checkpoint & stop cleanly before Kaggle's 9h cap

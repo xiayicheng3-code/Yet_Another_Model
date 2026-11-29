@@ -11,21 +11,15 @@ from yam.config import YAMConfig
 from yam.model import YAMModel, count_parameters, estimate_hbm_bytes
 
 
-def main() -> None:
-  parser = argparse.ArgumentParser()
-  parser.add_argument("--preset", choices=["800m", "tiny"], default="800m")
-  parser.add_argument("--batch-per-chip", type=int, default=8)
-  parser.add_argument("--n-devices", type=int, default=8)
-  args = parser.parse_args()
-
-  cfg = YAMConfig.default_800m() if args.preset == "800m" else YAMConfig.tiny_for_test()
+def _inspect_one(preset: str, batch_per_chip: int, n_devices: int) -> None:
+  cfg = YAMConfig.from_preset(preset)
   model = YAMModel(cfg)
   dummy = jax.ShapeDtypeStruct((1, cfg.seq_len), jnp.int32)
   param_shapes = jax.eval_shape(model.init, jax.random.PRNGKey(0), dummy)["params"]
   counts = count_parameters(param_shapes)
-  hbm = estimate_hbm_bytes(cfg, batch_size_per_device=args.batch_per_chip, n_devices=args.n_devices)
+  hbm = estimate_hbm_bytes(cfg, batch_size_per_device=batch_per_chip, n_devices=n_devices)
 
-  print(f"=== YAM ({args.preset}) Configuration ===")
+  print(f"=== YAM ({preset}) Configuration ===")
   print(
       f"  V={cfg.vocab_size:,}, T={cfg.seq_len}, W={cfg.chunk_size} ({cfg.n_chunks} chunks), "
       f"d={cfg.d_model}, L={cfg.n_layers} ({cfg.n_blocks} blocks x {cfg.layers_per_block}L; "
@@ -40,19 +34,40 @@ def main() -> None:
   for k, v in counts.items():
     print(f"  {k:20s}: {v:>13,d} ({v / 1e6:7.2f} M)")
 
-  print(f"\n=== KV Cache & TPU v5e-{args.n_devices} HBM Estimate (B/chip={args.batch_per_chip}) ===")
-  print(f"  Standard GQA-4 KV cache : {hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
-  print(f"  Compact TPA KV cache    : {hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
-  print(f"  KV compression ratio    : {hbm['kv_compression_ratio']:.2f}x")
-  print(f"  Replicated BF16 weights : {hbm['replicated_bf16_gib']:.2f} GiB / chip")
-  print(f"  Sharded FP32 master     : {hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
-  print(f"  Sharded FP32 opt state  : {hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")
-  print(f"  Static HBM total        : {hbm['static_total_gib']:.2f} GiB / chip")
-  print(f"  Global KV (fwd + bwd)   : {hbm['global_kv_fwd_bwd_gib']:.2f} GiB / chip")
-  print(f"  Chunk boundary states   : {hbm['boundary_states_gib']:.2f} GiB / chip")
+  print(f"\n=== KV Cache & TPU v5e-{n_devices} HBM Estimate (B/chip={batch_per_chip}) ===")
+  print(f"  Standard GQA KV cache     : {hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
+  print(f"  Compact TPA KV cache      : {hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
+  print(f"  KV compression ratio      : {hbm['kv_compression_ratio']:.2f}x")
+  print(f"  Replicated compute weights: {hbm['replicated_bf16_gib']:.2f} GiB / chip")
+  print(f"  Sharded FP32 master       : {hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
+  print(f"  Sharded FP32 opt state    : {hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")
+  print(f"  Sharded FP32 grad accum   : {hbm['sharded_grad_accum_fp32_gib']:.2f} GiB / chip")
+  print(f"  Trunk scan FP32 grads     : {hbm['trunk_scan_grad_fp32_gib']:.2f} GiB / chip")
+  print(f"  Global KV (fwd BF16+bwd32): {hbm['global_kv_fwd_bwd_gib']:.2f} GiB / chip")
+  print(f"  Chunk boundary states     : {hbm['boundary_states_gib']:.2f} GiB / chip")
+  print(f"  Chunked CE peak (W={cfg.chunk_size:<3d})   : {hbm['chunked_ce_peak_gib']:.2f} GiB / chip")
   print(
-      f"  Total before chunk acts : {hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB"
+      f"  Total before chunk acts   : {hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB"
   )
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser()
+  parser.add_argument(
+      "--preset",
+      choices=["tiny", "small_150m", "150m", "medium_400m", "400m", "full_800m", "800m"],
+      default="800m",
+  )
+  parser.add_argument("--all", action="store_true", help="Inspect the entire scaling ladder")
+  parser.add_argument("--batch-per-chip", type=int, default=8)
+  parser.add_argument("--n-devices", type=int, default=8)
+  args = parser.parse_args()
+
+  presets = ["small_150m", "medium_400m", "full_800m"] if args.all else [args.preset]
+  for i, p in enumerate(presets):
+    if i > 0:
+      print("\n" + "-" * 72 + "\n")
+    _inspect_one(p, args.batch_per_chip, args.n_devices)
 
 
 if __name__ == "__main__":

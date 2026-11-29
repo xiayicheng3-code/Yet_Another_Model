@@ -79,14 +79,20 @@ CELL_0_HYPERPARAMS = '''\
 # CELL 1: ALL HYPERPARAMETERS & RUN CONFIGURATION (Edit ONLY this cell!)
 # =============================================================================
 # Yet Another Model (YAM): Chunk-128 Recurrent Unified TPA-KV Transformer
-#   - Block Attention Residuals (Kimi, arXiv:2603.15031)
-#   - Unified per-token TPA KV Writer (R_K=R_V=8 -> per-layer GQA 16/4, d_h=128)
+#   - Block Attention Residuals (Kimi AttnRes, arXiv:2603.15031)
+#   - Unified per-token TPA KV Writer (arXiv:2501.06425; R_K=R_V=8 -> GQA 16/4, d_h=128)
+#   - Recurrent Transformer (arXiv:2604.21215) + HySparse2 (arXiv:2609.26368) Coda Block
 #   - Joint Softmax (Local SWA-128 + Global <= t-128) + Partial RoPE 0.25 + Output Gate
-#   - Inkling 4-tap Causal KV Conv + Parallel Coda Block (Block 7 outside scan)
-#   - Tensorized Engram (TN-gram, order 5, ~399M) + ~408M Dense SwiGLU Backbone
-#   - ZeRO-1 (Replicated BF16 weights + Sharded FP32 Master/Muon/AdamW) for TPU v5e-8
+#   - Inkling 4-tap Causal KV Conv + Tensorized Engram (TN-gram, arXiv:2606.08347)
+#   - Explicit jax.shard_map ZeRO-1 + Rank-Sharded FP32 TN-gram + Chunked Cross-Entropy
 
-# Set True for a fast (~15s) tiny-model sanity check before a full 800M TPU run.
+# Scaling ladder preset (or set QUICK_TINY_TEST = True for a ~15s smoke check):
+#   "tiny"        -> ~0.7M   (~15s CPU/TPU sanity check)
+#   "small_150m"  -> ~136M   (~1.5-2h ablations on Kaggle TPU v5e-8)
+#   "medium_400m" -> ~391M   (~4-6h single-session run on Kaggle TPU v5e-8)
+#   "full_800m"   -> ~807M   (full target; 1-2 sessions via MAX_SESSION_MINUTES + resume)
+#   "custom"      -> uses the raw values below untouched
+MODEL_PRESET = "full_800m"
 QUICK_TINY_TEST = False
 
 # --- 1. Architecture (~408M dense backbone + ~399M TN-gram = ~807M total) ---
@@ -122,7 +128,7 @@ TN_GRAM_CONV_KERNEL = 4
 TIE_EMBEDDINGS = True
 DTYPE = "bfloat16"              # "bfloat16" on TPU v5e-8 ("float32" for CPU debugging)
 ATTN_BACKEND = "online_einsum"  # "online_einsum" (zero KV copy) or "splash" (TPU Pallas Splash)
-USE_CUSTOM_VJP_SCAN = True      # Memory-safe O(1)-KV-buffer reverse scan
+USE_CUSTOM_VJP_SCAN = True      # Memory-safe O(1)-KV-buffer reverse scan (FP32 grad accum)
 REMAT_CODA_LAYERS = True        # Activation checkpointing on parallel coda block
 
 # --- 2. Training & Optimizer (Muon + AdamW + High-LR TN-gram AdamW) ---
@@ -142,7 +148,7 @@ MUON_CONSISTENT_RMS = 0.2
 GRAD_CLIP_NORM = 1.0
 SEED = 42
 
-# --- 3. Data, Evaluation, Checkpointing & Environment ---
+# --- 3. Data, Evaluation, Checkpointing & Kaggle 9-Hour Session Guard ---
 # DATA_MODE options:
 #   "synthetic" -> random tokens (zero-setup throughput & HBM benchmark)
 #   "bin"       -> memmapped uint16/uint32 token file (e.g. FineWeb GPT-2 .bin on Kaggle)
@@ -158,18 +164,20 @@ HF_DATASET_SPLIT = "train"
 HF_TEXT_FIELD = "text"
 
 LOG_EVERY = 10
-EVAL_EVERY = 500                # Only runs if VAL_BIN_PATH is set (or synthetic val check)
+EVAL_EVERY = 500                # Only runs if VAL_BIN_PATH is set
 EVAL_STEPS = 10
 
 CKPT_DIR = "/kaggle/working/checkpoints/yam_800m"
 CKPT_EVERY = 1000               # Set 0 to disable periodic checkpointing
-RESUME_CKPT_PATH = None         # Set to checkpoint dir (e.g. ".../step_5000") to resume
+RESUME_CKPT_PATH = None         # Set to checkpoint dir (e.g. ".../step_010000") to resume
+MAX_SESSION_MINUTES = 480.0     # Auto-checkpoint & exit at 8h (before Kaggle's 9h TPU cap; None=off)
 
 RUN_DECODE_SANITY_CHECK = True  # Run compact FlashTPA single-token decode check at end
 AUTO_INSTALL_DEPS = False       # Set True if Kaggle image needs newer optax for Muon
 
-# Optional tiny override for fast smoke verification
-if QUICK_TINY_TEST:
+# Apply scaling-ladder preset overrides (or QUICK_TINY_TEST)
+_active_preset = "tiny" if QUICK_TINY_TEST else MODEL_PRESET
+if _active_preset == "tiny":
   VOCAB_SIZE = 256
   SEQ_LEN = 32
   CHUNK_SIZE = 8
@@ -193,6 +201,37 @@ if QUICK_TINY_TEST:
   DECAY_STEPS = 1
   LOG_EVERY = 1
   CKPT_EVERY = 0
+  MAX_SESSION_MINUTES = None
+elif _active_preset == "small_150m":
+  D_MODEL = 512
+  N_LAYERS = 12
+  N_BLOCKS = 4
+  N_HEADS = 8
+  N_KV_HEADS = 2
+  HEAD_DIM = 128
+  D_FF = 1536
+  TPA_RANK_K = 4
+  TPA_RANK_V = 4
+  TN_GRAM_RANK = 256
+  TOTAL_STEPS = 8_000
+  WARMUP_STEPS = 250
+  DECAY_STEPS = 800
+  CKPT_DIR = "/kaggle/working/checkpoints/yam_150m"
+elif _active_preset == "medium_400m":
+  D_MODEL = 768
+  N_LAYERS = 18
+  N_BLOCKS = 6
+  N_HEADS = 12
+  N_KV_HEADS = 4
+  HEAD_DIM = 128
+  D_FF = 2304
+  TPA_RANK_K = 6
+  TPA_RANK_V = 6
+  TN_GRAM_RANK = 768
+  TOTAL_STEPS = 12_000
+  WARMUP_STEPS = 350
+  DECAY_STEPS = 1_200
+  CKPT_DIR = "/kaggle/working/checkpoints/yam_400m"
 '''
 
 
@@ -303,6 +342,7 @@ train_cfg = TrainConfig(
     log_every=LOG_EVERY,
     ckpt_every=CKPT_EVERY,
     ckpt_dir=CKPT_DIR,
+    max_session_minutes=MAX_SESSION_MINUTES,
 )
 
 print("Config validated:", model_cfg)
@@ -328,49 +368,25 @@ for _k, _v in _counts.items():
   print(f"  {_k:20s}: {_v:>13,d} ({_v / 1e6:7.2f} M)")
 
 print(f"\\n=== KV Cache & HBM Estimate ({jax.device_count()} device(s), B/dev={train_cfg.batch_size_per_device}) ===")
-print(f"  Standard GQA KV cache   : {_hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
-print(f"  Compact TPA KV cache    : {_hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
-print(f"  KV compression ratio    : {_hbm['kv_compression_ratio']:.2f}x")
-print(f"  Replicated BF16 weights : {_hbm['replicated_bf16_gib']:.2f} GiB / chip")
-print(f"  Sharded FP32 master     : {_hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
-print(f"  Sharded FP32 opt state  : {_hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")
-print(f"  Static HBM total        : {_hbm['static_total_gib']:.2f} GiB / chip")
-print(f"  Global KV (fwd + bwd)   : {_hbm['global_kv_fwd_bwd_gib']:.2f} GiB / chip")
-print(f"  Chunk boundary states   : {_hbm['boundary_states_gib']:.2f} GiB / chip")
-print(f"  Total before chunk acts : {_hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB")
+print(f"  Standard GQA KV cache     : {_hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
+print(f"  Compact TPA KV cache      : {_hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
+print(f"  KV compression ratio      : {_hbm['kv_compression_ratio']:.2f}x")
+print(f"  Replicated compute weights: {_hbm['replicated_bf16_gib']:.2f} GiB / chip")
+print(f"  Sharded FP32 master       : {_hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
+print(f"  Sharded FP32 opt state    : {_hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")
+print(f"  Sharded FP32 grad accum   : {_hbm['sharded_grad_accum_fp32_gib']:.2f} GiB / chip")
+print(f"  Trunk scan FP32 grads     : {_hbm['trunk_scan_grad_fp32_gib']:.2f} GiB / chip")
+print(f"  Global KV (fwd BF16+bwd32): {_hbm['global_kv_fwd_bwd_gib']:.2f} GiB / chip")
+print(f"  Chunk boundary states     : {_hbm['boundary_states_gib']:.2f} GiB / chip")
+print(f"  Chunked CE peak (W={model_cfg.chunk_size:<3d})   : {_hbm['chunked_ce_peak_gib']:.2f} GiB / chip")
+print(f"  Total before chunk acts   : {_hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB")
 '''
 
 
 CELL_EVAL_AND_CKPT = '''\
 # =============================================================================
-# Validation Step & Orbax Sharded Checkpoint Save / Restore Helpers
+# Orbax Sharded Checkpoint Save / Restore Helpers (make_eval_step inlined above)
 # =============================================================================
-def make_eval_step(model_cfg: YAMConfig, mesh: Mesh, param_shardings: Any):
-  """Compiled ZeRO-1 validation loss step (replicates BF16 weights once)."""
-  replicated = NamedSharding(mesh, P())
-  batch_sharding = NamedSharding(mesh, P("data", None))
-  model = YAMModel(model_cfg)
-
-  def _eval(params_fp32, input_ids, targets):
-    params_compute = jax.tree.map(
-        lambda x: jax.lax.with_sharding_constraint(
-            x.astype(model_cfg.dtype) if x.size > 65_536 else x.astype(jnp.float32),
-            replicated,
-        ),
-        params_fp32,
-    )
-    logits = model.apply({"params": params_compute}, input_ids)
-    log_probs = jax.nn.log_softmax(logits, axis=-1)
-    nll = -jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
-    return jnp.mean(nll)
-
-  return jax.jit(
-      _eval,
-      in_shardings=(param_shardings, batch_sharding, batch_sharding),
-      out_shardings=replicated,
-  )
-
-
 def save_checkpoint(ckpt_dir: str, step: int, params: Any, opt_state: Any) -> Path:
   """Save ZeRO-1 sharded params & optimizer state with Orbax."""
   import orbax.checkpoint as ocp
@@ -523,12 +539,14 @@ eval_step = make_eval_step(model_cfg, mesh, state_shardings[1]) if val_stream is
 history = {"step": [], "loss": [], "grad_norm": [], "kv_grad_ratio": [], "val_step": [], "val_loss": []}
 
 start_step = int(step)
-t0 = time.perf_counter()
+session_t0 = time.perf_counter()
+t0 = session_t0
+last_saved_step = start_step
 
 for step_i in range(start_step + 1, train_cfg.total_steps + 1):
   x_np, y_np = train_stream.sample_batch(train_cfg.grad_accum_steps, global_batch)
-  x = jax.device_put(jnp.asarray(x_np), batch_sharding)
-  y = jax.device_put(jnp.asarray(y_np), batch_sharding)
+  x = jax.device_put(x_np, batch_sharding)
+  y = jax.device_put(y_np, batch_sharding)
 
   step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
 
@@ -566,8 +584,8 @@ for step_i in range(start_step + 1, train_cfg.total_steps + 1):
     val_losses = []
     for _ in range(EVAL_STEPS):
       vx_np, vy_np = val_stream.sample_batch(1, global_batch)
-      vx = jax.device_put(jnp.asarray(vx_np[0]), eval_batch_sharding)
-      vy = jax.device_put(jnp.asarray(vy_np[0]), eval_batch_sharding)
+      vx = jax.device_put(vx_np[0], eval_batch_sharding)
+      vy = jax.device_put(vy_np[0], eval_batch_sharding)
       val_losses.append(float(eval_step(params, vx, vy)))
     vloss = float(np.mean(val_losses))
     history["val_step"].append(step_i)
@@ -577,8 +595,19 @@ for step_i in range(start_step + 1, train_cfg.total_steps + 1):
 
   if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
     saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
+    last_saved_step = step_i
     print(f"  [ckpt] saved -> {saved}", flush=True)
     t0 = time.perf_counter()
+
+  if train_cfg.max_session_minutes is not None:
+    elapsed_min = (time.perf_counter() - session_t0) / 60.0
+    if elapsed_min >= train_cfg.max_session_minutes:
+      if last_saved_step != step_i:
+        saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
+        last_saved_step = step_i
+        print(f"  [session cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
+      print("Exiting loop cleanly before Kaggle's 9-hour limit; resume with RESUME_CKPT_PATH.", flush=True)
+      break
 
 # Optional training curve plot
 try:
