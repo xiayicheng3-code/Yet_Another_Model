@@ -238,7 +238,7 @@ RESUME_CKPT_PATH = None         # Set to checkpoint dir (e.g. ".../step_010000")
 MAX_SESSION_MINUTES = 480.0     # Auto-checkpoint & exit at 8h (before Kaggle's 9h TPU cap; None=off)
 
 RUN_DECODE_SANITY_CHECK = True  # Run compact FlashTPA single-token decode check at end
-AUTO_INSTALL_DEPS = False       # Set True if Kaggle image needs newer optax/tiktoken/datasets/kagglehub
+AUTO_INSTALL_DEPS = True        # Auto-install missing tiktoken/datasets/kagglehub on Kaggle TPU VMs
 
 # Apply scaling-ladder preset overrides (or QUICK_TINY_TEST)
 _active_preset = "tiny" if QUICK_TINY_TEST else MODEL_PRESET
@@ -333,9 +333,11 @@ import flax.linen as nn
 import optax
 
 if AUTO_INSTALL_DEPS:
-  _pkgs = []
   if not hasattr(optax.contrib, "muon"):
-    _pkgs.append("optax")
+    print("Upgrading optax for optax.contrib.muon...", flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "optax"])
+    import importlib
+    importlib.reload(optax)
   _active_kinds = (
       {s["kind"] for s in DATA_MIX}
       if DATA_MODE == "mix"
@@ -348,16 +350,15 @@ if AUTO_INSTALL_DEPS:
     _need_mods.append("datasets")
   if _active_kinds & {"kaggle_files", "kaggle_bin"}:
     _need_mods.append("kagglehub")
+  _missing = []
   for _mod in _need_mods:
     try:
       __import__(_mod)
     except ImportError:
-      _pkgs.append(_mod)
-  if _pkgs:
-    print("Installing/upgrading:", _pkgs, flush=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", *_pkgs])
-    import importlib
-    importlib.reload(optax)
+      _missing.append(_mod)
+  if _missing:
+    print("Installing missing data packages:", _missing, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *_missing])
 
 assert hasattr(optax.contrib, "muon"), (
     "optax.contrib.muon not found. Set AUTO_INSTALL_DEPS = True in Cell 1 or run "
