@@ -2,7 +2,9 @@
 
 After blocks 0..N-2 finish computing for a token/chunk, this module composes each
 rank factor (A_K, B_K, A_V, B_V) using a distinct learned AttnRes mixture over the
-completed Block AttnRes states `[b_0 (emb), b_1 (block 0), ..., b_{N-1} (block N-2)]`.
+completed Block AttnRes states `[b_0 (emb), b_1 (block 0), ..., b_{N-1} (block N-2)]`
+(cf. TPA, arXiv:2501.06425; Kimi AttnRes, arXiv:2603.15031; WhiteMatter cross-layer KV
+source mixing, arXiv:2608.18486 — here exact in one pass via the W=128 sliding cutoff).
 
 Pipeline per factor:
   1. Per-rank AttnRes mix over `n_kv_sources` completed block states (pseudo-queries
