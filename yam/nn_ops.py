@@ -143,10 +143,14 @@ def causal_conv1d_short(
   return acc, next_state
 
 
+_ATTN_RES_NEG_INF = -1e30
+
+
 def block_attn_res(
     sources: list[jax.Array] | jax.Array,
     pseudo_query: jax.Array,
     eps: float = 1e-6,
+    valid_mask: jax.Array | None = None,
 ) -> jax.Array:
   """Block Attention Residuals (Kimi, arXiv:2603.15031).
 
@@ -158,17 +162,20 @@ def block_attn_res(
       `[N_src, B, T, d]`.
     pseudo_query: Learned pseudo-query vector `[d]` (zero-initialized for backbone).
     eps: RMSNorm epsilon.
+    valid_mask: Optional boolean mask `[N_src]` over uniform padded `sources`
+      (`True` = active block/partial state, `False` = unused padding slot).
+      Guarantees exact mathematical & gradient equivalence to variable-length `sources`.
 
   Returns:
     Depth-mixed hidden state `[B, T, d]`.
   """
   if isinstance(sources, (list, tuple)):
-    if len(sources) == 1:
+    if len(sources) == 1 and valid_mask is None:
       return sources[0]
     v = jnp.stack(sources, axis=0)  # [N_src, B, T, d]
   else:
     v = sources
-    if v.shape[0] == 1:
+    if v.shape[0] == 1 and valid_mask is None:
       return v[0]
 
   orig_dtype = v.dtype
@@ -176,6 +183,12 @@ def block_attn_res(
   inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(v_f32), axis=-1, keepdims=True) + eps)
   k_f32 = v_f32 * inv_rms  # parameter-free RMSNorm keys
   logits = jnp.einsum("d,nbtd->nbt", pseudo_query.astype(jnp.float32), k_f32)
-  weights = jax.nn.softmax(logits, axis=0)
+  if valid_mask is not None:
+    mask_3d = valid_mask[:, None, None]
+    logits = jnp.where(mask_3d, logits, _ATTN_RES_NEG_INF)
+    weights = jax.nn.softmax(logits, axis=0)
+    weights = jnp.where(mask_3d, weights, 0.0)
+  else:
+    weights = jax.nn.softmax(logits, axis=0)
   out = jnp.einsum("nbt,nbtd->btd", weights, v_f32)
   return out.astype(orig_dtype)

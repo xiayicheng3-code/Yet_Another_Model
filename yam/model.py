@@ -84,11 +84,95 @@ class SwiGLUFFN(nn.Module):
     return w_down(jax.nn.silu(w_gate(x)) * w_up(x))
 
 
+def _trunk_tn_indices(cfg: YAMConfig) -> tuple[int, ...]:
+  if not cfg.use_tn_gram:
+    return ()
+  return tuple(l_idx for l_idx in cfg.tn_gram_layers if l_idx < cfg.n_write_layers)
+
+
+def _coda_tn_indices(cfg: YAMConfig) -> tuple[int, ...]:
+  if not cfg.use_tn_gram:
+    return ()
+  return tuple(l_idx for l_idx in cfg.tn_gram_layers if l_idx >= cfg.n_write_layers)
+
+
+def _make_tn_schedule(
+    layer_start: int,
+    n_layers_group: int,
+    tn_indices: tuple[int, ...],
+) -> tuple[jax.Array, jax.Array]:
+  """Build per-layer `(has_tn [N], tn_slot [N])` arrays for a scanned layer group."""
+  tn_map = {l_idx: slot for slot, l_idx in enumerate(tn_indices)}
+  has_tn = [((layer_start + i) in tn_map) for i in range(n_layers_group)]
+  tn_slot = [tn_map.get(layer_start + i, 0) for i in range(n_layers_group)]
+  return jnp.asarray(has_tn, dtype=jnp.bool_), jnp.asarray(tn_slot, dtype=jnp.int32)
+
+
+def _block_slot_and_masks(
+    l_global: jax.Array,
+    lpb: int,
+    max_sources: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Compute `(cur_slot, is_block_start, pre_mask, mlp_mask)` for uniform `blocks_buf`.
+
+  Layout of `blocks_buf` (`[max_sources, B, T_seg, d_model]`):
+    - Slot `0`: token embeddings `b_0`.
+    - Slot `b + 1` (`b = l_global // lpb`): holds the in-progress `partial_block` while
+      Block `b` is executing (`rem = l_global % lpb`), and seamlessly becomes the completed
+      block state `b_{b+1}` once `rem == lpb - 1` finishes.
+  """
+  b = l_global // lpb
+  rem = l_global % lpb
+  is_block_start = rem == 0
+  cur_slot = b + 1
+  n_pre = b + 1 + jnp.where(is_block_start, 0, 1)
+  n_mlp = b + 2
+  src_idx = jnp.arange(max_sources, dtype=jnp.int32)
+  pre_mask = src_idx < n_pre
+  mlp_mask = src_idx < n_mlp
+  return cur_slot, is_block_start, pre_mask, mlp_mask
+
+
+def _apply_optional_tn_gate(
+    cfg: YAMConfig,
+    h_attn: jax.Array,
+    partial: jax.Array,
+    has_tn_l: jax.Array | None,
+    tn_slot_l: jax.Array | None,
+    tn_gates_params: Any,
+    tn_k_group: jax.Array | None,
+    tn_v_group: jax.Array | None,
+    tn_conv: jax.Array | None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+  """Conditionally apply `TNGramGate` inside `jax.lax.scan` with zero wasted FLOPs on non-TN layers."""
+  if has_tn_l is None or tn_gates_params is None:
+    return h_attn, partial, tn_conv
+  assert tn_slot_l is not None and tn_k_group is not None and tn_v_group is not None
+
+  def _do_tn(operands):
+    h_in, p_in, tnc_in = operands
+    k_l = tn_k_group[tn_slot_l]
+    v_l = tn_v_group[tn_slot_l]
+    prev_c = None if tnc_in is None else tnc_in[:, tn_slot_l]
+    w_l = jax.tree.map(lambda w: w[tn_slot_l], tn_gates_params)
+    delta, next_c = TNGramGate(cfg, parent=None).apply(
+        {"params": w_l}, h_in, k_l, v_l, prev_c
+    )
+    tnc_out = None if tnc_in is None else tnc_in.at[:, tn_slot_l].set(next_c)
+    return h_in + delta, p_in + delta, tnc_out
+
+  return jax.lax.cond(has_tn_l, _do_tn, lambda operands: operands, (h_attn, partial, tn_conv))
+
+
 class YAMLayer(nn.Module):
-  """Single Transformer layer with Block AttnRes, optional TN-gram gate, Joint-GQA, and SwiGLU."""
+  """Single homogeneous Transformer layer (Block AttnRes + Joint-GQA + SwiGLU).
+
+  Executed via `jax.lax.scan` over uniform padded `blocks_buf` (`[max_sources, B, T_seg, d]`)
+  with layer weights stacked along axis `0` so XLA compiles ONE reusable layer body instead
+  of unrolling all `L` layers in forward, backward, and Muon Newton-Schulz.
+  """
 
   cfg: YAMConfig
-  has_tn_gram: bool = False
 
   def setup(self) -> None:
     d_model = self.cfg.d_model
@@ -99,42 +183,69 @@ class YAMLayer(nn.Module):
     self.attn = YAMAttention(self.cfg)
     self.mlp_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
     self.mlp = SwiGLUFFN(self.cfg)
-    if self.has_tn_gram:
-      self.tn_gate = TNGramGate(self.cfg)
 
-  def _pre_attn_mix(
-      self,
-      blocks: list[jax.Array],
-      partial_block: jax.Array | None,
-      k_tn: jax.Array | None,
-      v_tn: jax.Array | None,
-      prev_tn_conv: jax.Array | None,
-  ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    sources = blocks if partial_block is None else blocks + [partial_block]
-    h_attn = block_attn_res(sources, self.attn_res_q, eps=self.cfg.rms_norm_eps)
-    next_tn_conv = None
-    if self.has_tn_gram:
-      assert k_tn is not None and v_tn is not None
-      tn_delta, next_tn_conv = self.tn_gate(h_attn, k_tn, v_tn, prev_tn_conv)
-      h_attn = h_attn + tn_delta
-      partial_block = tn_delta if partial_block is None else partial_block + tn_delta
-    return h_attn, partial_block, next_tn_conv
+  def init_layer_params(self, x_dummy: jax.Array) -> jax.Array:
+    """Lightweight 1-token parameter initializer for `nn.vmap` layer stacking."""
+    pos_dummy = jnp.zeros((x_dummy.shape[1],), dtype=jnp.int32)
+    h = self.attn_norm(x_dummy)
+    _, _, v_loc, gate_logits, _, _ = self.attn._project_qkv_and_gate(h, pos_dummy)
+    dummy_attn = jnp.repeat(v_loc, self.cfg.kv_groups, axis=1)
+    y = self.attn._apply_gate_and_out_proj(dummy_attn, gate_logits)
+    m = self.mlp(self.mlp_norm(y))
+    return m + self.attn_res_q.astype(m.dtype) + self.mlp_res_q.astype(m.dtype)
 
-  def _post_attn_mlp(
+  def _pre_attn_buf(
       self,
-      blocks: list[jax.Array],
-      partial_block: jax.Array | None,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+      tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None]:
+    cur_slot, is_block_start, pre_mask, mlp_mask = _block_slot_and_masks(
+        l_global, self.cfg.layers_per_block, blocks_buf.shape[0]
+    )
+    h_attn = block_attn_res(
+        blocks_buf, self.attn_res_q, eps=self.cfg.rms_norm_eps, valid_mask=pre_mask
+    )
+    partial = jnp.where(is_block_start, jnp.zeros_like(h_attn), blocks_buf[cur_slot])
+    h_attn, partial, tn_conv = _apply_optional_tn_gate(
+        self.cfg,
+        h_attn,
+        partial,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        tn_conv,
+    )
+    return h_attn, partial, cur_slot, mlp_mask, tn_conv
+
+  def _post_attn_mlp_buf(
+      self,
+      blocks_buf: jax.Array,
+      partial: jax.Array,
       attn_out: jax.Array,
+      cur_slot: jax.Array,
+      mlp_mask: jax.Array,
   ) -> jax.Array:
-    partial_block = attn_out if partial_block is None else partial_block + attn_out
-    h_mlp = block_attn_res(blocks + [partial_block], self.mlp_res_q, eps=self.cfg.rms_norm_eps)
+    partial = partial + attn_out
+    blocks_buf = blocks_buf.at[cur_slot].set(partial)
+    h_mlp = block_attn_res(
+        blocks_buf, self.mlp_res_q, eps=self.cfg.rms_norm_eps, valid_mask=mlp_mask
+    )
     mlp_out = self.mlp(self.mlp_norm(h_mlp))
-    return partial_block + mlp_out
+    partial = partial + mlp_out
+    return blocks_buf.at[cur_slot].set(partial)
 
-  def forward_chunk(
+  def forward_chunk_buf(
       self,
-      blocks: list[jax.Array],
-      partial_block: jax.Array | None,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
       positions: jax.Array,
       chunk_idx: jax.Array,
       k_loc_prev: jax.Array,
@@ -143,12 +254,22 @@ class YAMLayer(nn.Module):
       prev_conv_v: jax.Array,
       k_glob_buf: jax.Array,
       v_glob_buf: jax.Array,
-      k_tn: jax.Array | None = None,
-      v_tn: jax.Array | None = None,
-      prev_tn_conv: jax.Array | None = None,
-  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None]:
-    h_attn, partial_block, next_tn_conv = self._pre_attn_mix(
-        blocks, partial_block, k_tn, v_tn, prev_tn_conv
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+      tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array]:
+    h_attn, partial, cur_slot, mlp_mask, next_tn_conv = self._pre_attn_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        tn_conv,
     )
     attn_out, k_loc_curr, v_loc_curr, next_conv_k, next_conv_v = self.attn.forward_chunk(
         self.attn_norm(h_attn),
@@ -161,46 +282,71 @@ class YAMLayer(nn.Module):
         k_glob_buf=k_glob_buf,
         v_glob_buf=v_glob_buf,
     )
-    partial_block = self._post_attn_mlp(blocks, partial_block, attn_out)
-    return partial_block, k_loc_curr, v_loc_curr, next_conv_k, next_conv_v, next_tn_conv
+    blocks_buf = self._post_attn_mlp_buf(blocks_buf, partial, attn_out, cur_slot, mlp_mask)
+    return blocks_buf, next_tn_conv, k_loc_curr, v_loc_curr, next_conv_k, next_conv_v
 
-  def forward_full_seq(
+  def forward_full_seq_buf(
       self,
-      blocks: list[jax.Array],
-      partial_block: jax.Array | None,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
       positions: jax.Array,
       k_glob: jax.Array,
       v_glob: jax.Array,
-      k_tn: jax.Array | None = None,
-      v_tn: jax.Array | None = None,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
   ) -> jax.Array:
-    h_attn, partial_block, _ = self._pre_attn_mix(blocks, partial_block, k_tn, v_tn, None)
+    h_attn, partial, cur_slot, mlp_mask, _ = self._pre_attn_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        None,
+    )
     attn_out = self.attn.forward_full_seq(
         self.attn_norm(h_attn), positions=positions, k_glob=k_glob, v_glob=v_glob
     )
-    return self._post_attn_mlp(blocks, partial_block, attn_out)
+    return self._post_attn_mlp_buf(blocks_buf, partial, attn_out, cur_slot, mlp_mask)
 
-  def forward_full_seq_with_kv(
+  def forward_full_seq_with_kv_buf(
       self,
-      blocks: list[jax.Array],
-      partial_block: jax.Array | None,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
       positions: jax.Array,
       k_glob: jax.Array,
       v_glob: jax.Array,
-      k_tn: jax.Array | None = None,
-      v_tn: jax.Array | None = None,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
   ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Full-sequence forward also returning post-RoPE local `(k_loc, v_loc)` for KVShare MTP."""
-    h_attn, partial_block, _ = self._pre_attn_mix(blocks, partial_block, k_tn, v_tn, None)
+    """Full-sequence forward over uniform `blocks_buf`, also returning `(k_loc, v_loc)`."""
+    h_attn, partial, cur_slot, mlp_mask, _ = self._pre_attn_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        None,
+    )
     attn_out, k_loc, v_loc = self.attn.forward_full_seq_with_kv(
         self.attn_norm(h_attn), positions=positions, k_glob=k_glob, v_glob=v_glob
     )
-    return self._post_attn_mlp(blocks, partial_block, attn_out), k_loc, v_loc
+    blocks_buf = self._post_attn_mlp_buf(blocks_buf, partial, attn_out, cur_slot, mlp_mask)
+    return blocks_buf, k_loc, v_loc
 
-  def forward_decode_step(
+  def forward_decode_step_buf(
       self,
-      blocks: list[jax.Array],
-      partial_block: jax.Array | None,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
       cur_pos: jax.Array,
       k_loc_ring: jax.Array,
       v_loc_ring: jax.Array,
@@ -211,16 +357,24 @@ class YAMLayer(nn.Module):
       b_k_cache: jax.Array,
       a_v_cache_l: jax.Array,
       b_v_cache: jax.Array,
-      k_tn: jax.Array | None = None,
-      v_tn: jax.Array | None = None,
-      prev_tn_conv: jax.Array | None = None,
-  ) -> tuple[
-      jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None
-  ]:
-    h_attn, partial_block, next_tn_conv = self._pre_attn_mix(
-        blocks, partial_block, k_tn, v_tn, prev_tn_conv
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+      tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array, jax.Array]:
+    h_attn, partial, cur_slot, mlp_mask, next_tn_conv = self._pre_attn_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        tn_conv,
     )
-    attn_out, k_loc_ring, v_loc_ring, loc_ring_pos, next_conv_k, next_conv_v = (
+    attn_out, k_loc_ring, v_loc_ring, _, next_conv_k, next_conv_v = (
         self.attn.forward_decode_step(
             self.attn_norm(h_attn),
             cur_pos=cur_pos,
@@ -235,44 +389,37 @@ class YAMLayer(nn.Module):
             b_v_cache=b_v_cache,
         )
     )
-    partial_block = self._post_attn_mlp(blocks, partial_block, attn_out)
-    return (
-        partial_block,
-        k_loc_ring,
-        v_loc_ring,
-        loc_ring_pos,
-        next_conv_k,
-        next_conv_v,
-        next_tn_conv,
-    )
+    blocks_buf = self._post_attn_mlp_buf(blocks_buf, partial, attn_out, cur_slot, mlp_mask)
+    return blocks_buf, next_tn_conv, k_loc_ring, v_loc_ring, next_conv_k, next_conv_v
 
   def __call__(self, *args, **kwargs):
-    return self.forward_chunk(*args, **kwargs)
-
-
-def _trunk_tn_indices(cfg: YAMConfig) -> tuple[int, ...]:
-  if not cfg.use_tn_gram:
-    return ()
-  return tuple(l_idx for l_idx in cfg.tn_gram_layers if l_idx < cfg.n_write_layers)
-
-
-def _coda_tn_indices(cfg: YAMConfig) -> tuple[int, ...]:
-  if not cfg.use_tn_gram:
-    return ()
-  return tuple(l_idx for l_idx in cfg.tn_gram_layers if l_idx >= cfg.n_write_layers)
+    return self.forward_chunk_buf(*args, **kwargs)
 
 
 class RecurrentTrunkStep(nn.Module):
-  """Executes blocks `0 .. n_write_blocks-1` and writes global TPA KV for one W-token chunk."""
+  """Executes blocks `0 .. n_write_blocks-1` via `jax.lax.scan` and writes global TPA KV."""
 
   cfg: YAMConfig
 
   def setup(self) -> None:
-    tn_set = set(_trunk_tn_indices(self.cfg))
-    self.layers = [
-        YAMLayer(self.cfg, has_tn_gram=(l_idx in tn_set), name=f"layer_{l_idx}")
-        for l_idx in range(self.cfg.n_write_layers)
-    ]
+    vmap_layer_cls = nn.vmap(
+        YAMLayer,
+        variable_axes={"params": 0},
+        split_rngs={"params": True},
+        in_axes=0,
+        out_axes=0,
+        methods=["init_layer_params"],
+    )
+    self.layers_vmap = vmap_layer_cls(self.cfg, name="layers")
+    if len(_trunk_tn_indices(self.cfg)) > 0:
+      vmap_tn_cls = nn.vmap(
+          TNGramGate,
+          variable_axes={"params": 0},
+          split_rngs={"params": True},
+          in_axes=0,
+          out_axes=0,
+      )
+      self.tn_gates_vmap = vmap_tn_cls(self.cfg, name="tn_gates")
     self.tpa_kv = TPAGlobalKVWriter(self.cfg, name="tpa_kv")
 
   def __call__(
@@ -300,55 +447,83 @@ class RecurrentTrunkStep(nn.Module):
         - `new_k_glob, new_v_glob`: `[B, L, H_kv, W, d_h]`
         - `next_boundary`: `TrunkBoundaryState` for chunk `c + 1`
     """
-    w = self.cfg.chunk_size
-    positions = chunk_idx * w + jnp.arange(w, dtype=jnp.int32)
-    lpb = self.cfg.layers_per_block
-    trunk_tn_map = {l_idx: idx for idx, l_idx in enumerate(_trunk_tn_indices(self.cfg))}
+    n_wl = self.cfg.n_write_layers
+    trunk_tn_idx = _trunk_tn_indices(self.cfg)
+    n_tn_trunk = len(trunk_tn_idx)
+    dtype = self.cfg.dtype
 
-    blocks: list[jax.Array] = [tok_emb_c]
-    partial_block: jax.Array | None = None
-
-    next_loc_k_list = []
-    next_loc_v_list = []
-    next_conv_k_list = []
-    next_conv_v_list = []
-    next_tn_conv_list = []
-
-    for l_idx, layer in enumerate(self.layers):
-      tn_slot = trunk_tn_map.get(l_idx)
-      k_tn_l = tn_k_c[tn_slot] if tn_slot is not None else None
-      v_tn_l = tn_v_c[tn_slot] if tn_slot is not None else None
-      prev_tn_conv_l = boundary.prev_tn_conv[:, tn_slot] if tn_slot is not None else None
-
-      partial_block, k_loc_curr, v_loc_curr, n_ck, n_cv, n_tn_conv = layer.forward_chunk(
-          blocks=blocks,
-          partial_block=partial_block,
-          positions=positions,
-          chunk_idx=chunk_idx,
-          k_loc_prev=boundary.prev_loc_k[:, l_idx],
-          v_loc_prev=boundary.prev_loc_v[:, l_idx],
-          prev_conv_k=boundary.prev_conv_k[:, l_idx],
-          prev_conv_v=boundary.prev_conv_v[:, l_idx],
-          k_glob_buf=k_glob_buf[:, l_idx],
-          v_glob_buf=v_glob_buf[:, l_idx],
-          k_tn=k_tn_l,
-          v_tn=v_tn_l,
-          prev_tn_conv=prev_tn_conv_l,
+    if self.is_initializing():
+      _ = self.layers_vmap.init_layer_params(
+          jnp.zeros((n_wl, 1, 1, self.cfg.d_model), dtype=dtype)
       )
-      next_loc_k_list.append(k_loc_curr)
-      next_loc_v_list.append(v_loc_curr)
-      next_conv_k_list.append(n_ck)
-      next_conv_v_list.append(n_cv)
-      if n_tn_conv is not None:
-        next_tn_conv_list.append(n_tn_conv)
+      if n_tn_trunk > 0:
+        z_tn = jnp.zeros((n_tn_trunk, 1, 1, self.cfg.d_model), dtype=dtype)
+        _ = self.tn_gates_vmap(z_tn, z_tn, z_tn)
 
-      # Archive completed block representation at block boundary
-      if (l_idx + 1) % lpb == 0:
-        assert partial_block is not None
-        blocks.append(partial_block)
-        partial_block = None
+    layer_params = self.variables["params"]["layers"]
+    tn_gates_params = self.variables["params"]["tn_gates"] if n_tn_trunk > 0 else None
 
-    write_block_states = jnp.stack(blocks, axis=0)  # [n_kv_sources, B, W, d_model]
+    bsz, w, d_model = tok_emb_c.shape
+    positions = chunk_idx * w + jnp.arange(w, dtype=jnp.int32)
+    blocks_buf0 = (
+        jnp.zeros((self.cfg.n_kv_sources, bsz, w, d_model), dtype=tok_emb_c.dtype)
+        .at[0]
+        .set(tok_emb_c)
+    )
+
+    l_indices = jnp.arange(n_wl, dtype=jnp.int32)
+    kl_prev_xs = jnp.swapaxes(boundary.prev_loc_k, 0, 1)
+    vl_prev_xs = jnp.swapaxes(boundary.prev_loc_v, 0, 1)
+    ck_prev_xs = jnp.swapaxes(boundary.prev_conv_k, 0, 1)
+    cv_prev_xs = jnp.swapaxes(boundary.prev_conv_v, 0, 1)
+    kg_xs = jnp.swapaxes(k_glob_buf[:, :n_wl], 0, 1)
+    vg_xs = jnp.swapaxes(v_glob_buf[:, :n_wl], 0, 1)
+    has_tn_xs, tn_slot_xs = (
+        _make_tn_schedule(0, n_wl, trunk_tn_idx) if n_tn_trunk > 0 else (None, None)
+    )
+
+    layer_eval = YAMLayer(self.cfg, parent=None)
+
+    def _trunk_layer_body(carry, xs):
+      blocks_buf, tn_conv = carry
+      l_idx, lp, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l, has_tn_l, tn_slot_l = xs
+      blocks_buf, tn_conv, kl_c, vl_c, n_ck, n_cv = layer_eval.apply(
+          {"params": lp},
+          blocks_buf,
+          l_idx,
+          positions,
+          chunk_idx,
+          kl_p,
+          vl_p,
+          ck_p,
+          cv_p,
+          kg_l,
+          vg_l,
+          has_tn_l,
+          tn_slot_l,
+          tn_gates_params,
+          tn_k_c if n_tn_trunk > 0 else None,
+          tn_v_c if n_tn_trunk > 0 else None,
+          tn_conv,
+          method=YAMLayer.forward_chunk_buf,
+      )
+      return (blocks_buf, tn_conv), (kl_c, vl_c, n_ck, n_cv)
+
+    scan_xs = (
+        l_indices,
+        layer_params,
+        kl_prev_xs,
+        vl_prev_xs,
+        ck_prev_xs,
+        cv_prev_xs,
+        kg_xs,
+        vg_xs,
+        has_tn_xs,
+        tn_slot_xs,
+    )
+    (write_block_states, next_tn_conv), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
+        _trunk_layer_body, (blocks_buf0, boundary.prev_tn_conv), scan_xs
+    )
 
     # Compose unified TPA KV factors from completed block states and expand to per-layer GQA
     (a_k, b_k, a_v, b_v), (next_glob_conv_bk, next_glob_conv_bv) = self.tpa_kv(
@@ -365,20 +540,11 @@ class RecurrentTrunkStep(nn.Module):
       new_k_glob = gamma * new_k_glob + (1.0 - gamma) * jax.lax.stop_gradient(new_k_glob)
       new_v_glob = gamma * new_v_glob + (1.0 - gamma) * jax.lax.stop_gradient(new_v_glob)
 
-    bsz = tok_emb_c.shape[0]
-    if next_tn_conv_list:
-      next_tn_conv = jnp.stack(next_tn_conv_list, axis=1)
-    else:
-      next_tn_conv = jnp.zeros(
-          (bsz, 0, self.cfg.tn_gram_conv_kernel - 1, self.cfg.d_model),
-          dtype=self.cfg.dtype,
-      )
-
     next_boundary = TrunkBoundaryState(
-        prev_loc_k=jnp.stack(next_loc_k_list, axis=1),
-        prev_loc_v=jnp.stack(next_loc_v_list, axis=1),
-        prev_conv_k=jnp.stack(next_conv_k_list, axis=1),
-        prev_conv_v=jnp.stack(next_conv_v_list, axis=1),
+        prev_loc_k=jnp.swapaxes(kl_out, 0, 1),
+        prev_loc_v=jnp.swapaxes(vl_out, 0, 1),
+        prev_conv_k=jnp.swapaxes(ck_out, 0, 1),
+        prev_conv_v=jnp.swapaxes(cv_out, 0, 1),
         prev_glob_conv_bk=next_glob_conv_bk,
         prev_glob_conv_bv=next_glob_conv_bv,
         prev_tn_conv=next_tn_conv,
@@ -719,20 +885,25 @@ class CodaAndHead(nn.Module):
   cfg: YAMConfig
 
   def setup(self) -> None:
-    coda_tn_set = set(_coda_tn_indices(self.cfg))
-    layer_cls = (
-        nn.remat(YAMLayer, methods=["forward_full_seq", "forward_full_seq_with_kv"])
-        if self.cfg.remat_coda_layers
-        else YAMLayer
-    )
-    self.coda_layers = [
-        layer_cls(
-            self.cfg,
-            has_tn_gram=((self.cfg.n_write_layers + offset) in coda_tn_set),
-            name=f"layer_{self.cfg.n_write_layers + offset}",
+    if self.cfg.n_coda_layers > 0:
+      vmap_layer_cls = nn.vmap(
+          YAMLayer,
+          variable_axes={"params": 0},
+          split_rngs={"params": True},
+          in_axes=0,
+          out_axes=0,
+          methods=["init_layer_params"],
+      )
+      self.layers_vmap = vmap_layer_cls(self.cfg, name="layers")
+      if len(_coda_tn_indices(self.cfg)) > 0:
+        vmap_tn_cls = nn.vmap(
+            TNGramGate,
+            variable_axes={"params": 0},
+            split_rngs={"params": True},
+            in_axes=0,
+            out_axes=0,
         )
-        for offset in range(self.cfg.n_coda_layers)
-    ]
+        self.tn_gates_vmap = vmap_tn_cls(self.cfg, name="tn_gates")
     self.final_attn_res_q = self.param(
         "final_attn_res_q", nn.initializers.zeros, (self.cfg.d_model,), jnp.float32
     )
@@ -755,47 +926,104 @@ class CodaAndHead(nn.Module):
       tn_v_coda: jax.Array,
       capture_last_kv: bool = False,
   ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    seq_len = block_states_full.shape[2]
-    positions = jnp.arange(seq_len, dtype=jnp.int32)
-    coda_tn_map = {
-        l_idx - self.cfg.n_write_layers: idx for idx, l_idx in enumerate(_coda_tn_indices(self.cfg))
-    }
+    n_coda = self.cfg.n_coda_layers
+    if n_coda == 0:
+      h_final = block_attn_res(block_states_full, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
+      return self.final_norm(h_final), None, None
 
-    blocks = [block_states_full[i] for i in range(block_states_full.shape[0])]
-    partial_block: jax.Array | None = None
+    coda_tn_idx = _coda_tn_indices(self.cfg)
+    n_tn_coda = len(coda_tn_idx)
+    dtype = self.cfg.dtype
+
+    if self.is_initializing():
+      _ = self.layers_vmap.init_layer_params(
+          jnp.zeros((n_coda, 1, 1, self.cfg.d_model), dtype=dtype)
+      )
+      if n_tn_coda > 0:
+        z_tn = jnp.zeros((n_tn_coda, 1, 1, self.cfg.d_model), dtype=dtype)
+        _ = self.tn_gates_vmap(z_tn, z_tn, z_tn)
+
+    layer_params = self.variables["params"]["layers"]
+    tn_gates_params = self.variables["params"]["tn_gates"] if n_tn_coda > 0 else None
+
+    lpb = self.cfg.layers_per_block
+    n_coda_blocks = (n_coda + lpb - 1) // lpb
+    _, bsz, seq_len, d_model = block_states_full.shape
+    pad_blocks = jnp.zeros((n_coda_blocks, bsz, seq_len, d_model), dtype=block_states_full.dtype)
+    coda_blocks_buf = jnp.concatenate([block_states_full, pad_blocks], axis=0)
+
+    positions = jnp.arange(seq_len, dtype=jnp.int32)
+    l_globals = self.cfg.n_write_layers + jnp.arange(n_coda, dtype=jnp.int32)
+    kg_xs = jnp.swapaxes(k_glob_coda, 0, 1)
+    vg_xs = jnp.swapaxes(v_glob_coda, 0, 1)
+    has_tn_xs, tn_slot_xs = (
+        _make_tn_schedule(self.cfg.n_write_layers, n_coda, coda_tn_idx)
+        if n_tn_coda > 0
+        else (None, None)
+    )
+
+    layer_eval = YAMLayer(self.cfg, parent=None)
+    tn_k_arg = tn_k_coda if n_tn_coda > 0 else None
+    tn_v_arg = tn_v_coda if n_tn_coda > 0 else None
+
+    def _coda_scan_step(blocks_buf, xs):
+      l_glob, lp, kg_l, vg_l, has_tn_l, tn_slot_l = xs
+      blocks_buf = layer_eval.apply(
+          {"params": lp},
+          blocks_buf,
+          l_glob,
+          positions,
+          kg_l,
+          vg_l,
+          has_tn_l,
+          tn_slot_l,
+          tn_gates_params,
+          tn_k_arg,
+          tn_v_arg,
+          method=YAMLayer.forward_full_seq_buf,
+      )
+      return blocks_buf, None
+
+    if self.cfg.remat_coda_layers:
+      _coda_scan_step = jax.checkpoint(_coda_scan_step, prevent_cse=False)
+
     k_loc_last: jax.Array | None = None
     v_loc_last: jax.Array | None = None
-    last_offset = self.cfg.n_coda_layers - 1
+    scan_xs = (l_globals, layer_params, kg_xs, vg_xs, has_tn_xs, tn_slot_xs)
 
-    for offset, layer in enumerate(self.coda_layers):
-      tn_slot = coda_tn_map.get(offset)
-      k_tn_l = tn_k_coda[tn_slot] if tn_slot is not None else None
-      v_tn_l = tn_v_coda[tn_slot] if tn_slot is not None else None
-      if capture_last_kv and offset == last_offset:
-        partial_block, k_loc_last, v_loc_last = layer.forward_full_seq_with_kv(
-            blocks=blocks,
-            partial_block=partial_block,
-            positions=positions,
-            k_glob=k_glob_coda[:, offset],
-            v_glob=v_glob_coda[:, offset],
-            k_tn=k_tn_l,
-            v_tn=v_tn_l,
+    if not capture_last_kv:
+      coda_blocks_buf, _ = jax.lax.scan(_coda_scan_step, coda_blocks_buf, scan_xs)
+    else:
+      def _coda_scan_step_with_kv(carry, xs):
+        blocks_buf, _, _ = carry
+        l_glob, lp, kg_l, vg_l, has_tn_l, tn_slot_l = xs
+        blocks_buf, k_loc, v_loc = layer_eval.apply(
+            {"params": lp},
+            blocks_buf,
+            l_glob,
+            positions,
+            kg_l,
+            vg_l,
+            has_tn_l,
+            tn_slot_l,
+            tn_gates_params,
+            tn_k_arg,
+            tn_v_arg,
+            method=YAMLayer.forward_full_seq_with_kv_buf,
         )
-      else:
-        partial_block = layer.forward_full_seq(
-            blocks=blocks,
-            partial_block=partial_block,
-            positions=positions,
-            k_glob=k_glob_coda[:, offset],
-            v_glob=v_glob_coda[:, offset],
-            k_tn=k_tn_l,
-            v_tn=v_tn_l,
-        )
+        return (blocks_buf, k_loc, v_loc), None
 
-    if partial_block is not None:
-      blocks.append(partial_block)
+      if self.cfg.remat_coda_layers:
+        _coda_scan_step_with_kv = jax.checkpoint(_coda_scan_step_with_kv, prevent_cse=False)
 
-    h_final = block_attn_res(blocks, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
+      kv_zero = jnp.zeros(
+          (bsz, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim), dtype=block_states_full.dtype
+      )
+      (coda_blocks_buf, k_loc_last, v_loc_last), _ = jax.lax.scan(
+          _coda_scan_step_with_kv, (coda_blocks_buf, kv_zero, kv_zero), scan_xs
+      )
+
+    h_final = block_attn_res(coda_blocks_buf, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
     return self.final_norm(h_final), k_loc_last, v_loc_last
 
   def forward_hidden(
@@ -1424,6 +1652,88 @@ def init_decode_cache(bsz: int, max_len: int, cfg: YAMConfig) -> DecodeCache:
   )
 
 
+def _scan_decode_layer_group(
+    cfg: YAMConfig,
+    layer_params: Any,
+    tn_gates_params: Any,
+    layer_start: int,
+    n_group: int,
+    tn_indices: tuple[int, ...],
+    blocks_buf: jax.Array,
+    cur_pos: jax.Array,
+    k_loc_ring_grp: jax.Array,
+    v_loc_ring_grp: jax.Array,
+    loc_ring_pos_in: jax.Array,
+    conv_k_grp: jax.Array,
+    conv_v_grp: jax.Array,
+    a_k_grp: jax.Array,
+    b_k_cache: jax.Array,
+    a_v_grp: jax.Array,
+    b_v_cache: jax.Array,
+    tn_k_grp: jax.Array | None,
+    tn_v_grp: jax.Array | None,
+    tn_conv_grp: jax.Array | None,
+):
+  """Scan single-token FlashTPA decode over a homogeneous layer group (`trunk` or `coda`)."""
+  n_tn = len(tn_indices)
+  l_globals = layer_start + jnp.arange(n_group, dtype=jnp.int32)
+  has_tn_xs, tn_slot_xs = (
+      _make_tn_schedule(layer_start, n_group, tn_indices) if n_tn > 0 else (None, None)
+  )
+  layer_eval = YAMLayer(cfg, parent=None)
+
+  def _body(carry, xs):
+    b_buf, tnc = carry
+    l_glob, lp, kl_r, vl_r, ck_p, cv_p, ak_l, av_l, has_tn_l, tn_slot_l = xs
+    b_buf, tnc, kl_r_out, vl_r_out, ck_out, cv_out = layer_eval.apply(
+        {"params": lp},
+        b_buf,
+        l_glob,
+        cur_pos,
+        kl_r,
+        vl_r,
+        loc_ring_pos_in,
+        ck_p,
+        cv_p,
+        ak_l,
+        b_k_cache,
+        av_l,
+        b_v_cache,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params if n_tn > 0 else None,
+        tn_k_grp if n_tn > 0 else None,
+        tn_v_grp if n_tn > 0 else None,
+        tnc,
+        method=YAMLayer.forward_decode_step_buf,
+    )
+    return (b_buf, tnc), (kl_r_out, vl_r_out, ck_out, cv_out)
+
+  scan_xs = (
+      l_globals,
+      layer_params,
+      jnp.swapaxes(k_loc_ring_grp, 0, 1),
+      jnp.swapaxes(v_loc_ring_grp, 0, 1),
+      jnp.swapaxes(conv_k_grp, 0, 1),
+      jnp.swapaxes(conv_v_grp, 0, 1),
+      jnp.moveaxis(a_k_grp, 3, 0),
+      jnp.moveaxis(a_v_grp, 3, 0),
+      has_tn_xs,
+      tn_slot_xs,
+  )
+  (blocks_out, tn_conv_out), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
+      _body, (blocks_buf, tn_conv_grp), scan_xs
+  )
+  return (
+      blocks_out,
+      tn_conv_out,
+      jnp.swapaxes(kl_out, 0, 1),
+      jnp.swapaxes(vl_out, 0, 1),
+      jnp.swapaxes(ck_out, 0, 1),
+      jnp.swapaxes(cv_out, 0, 1),
+  )
+
+
 def decode_step(
     params: Any,
     token_id: jax.Array,
@@ -1447,75 +1757,76 @@ def decode_step(
     `(logits [B, 1, V] float32, updated_cache)` (or `(logits, updated_cache, h_final)`
     when `return_hidden=True`).
   """
+  bsz = token_id.shape[0]
   cur_pos = cache.cur_pos
   embed_table = params["embed"]["embedding"]
   tok_emb = embed_table[token_id].astype(cfg.dtype)  # [B, 1, d_model]
 
-  # 1. Single-token TN-gram lookup
-  tn_map = {l_idx: i for i, l_idx in enumerate(cfg.tn_gram_layers)} if cfg.use_tn_gram else {}
+  # 1. Single-token TN-gram lookup & split into trunk vs. coda slots
+  trunk_tn_idx = _trunk_tn_indices(cfg)
+  coda_tn_idx = _coda_tn_indices(cfg)
+  trunk_slots: list[int] = []
+  coda_slots: list[int] = []
   if cfg.use_tn_gram and len(cfg.tn_gram_layers) > 0:
     k_tn_all, v_tn_all, next_tn_hist = TNGramMemory(cfg, parent=None).apply(
         {"params": params["tn_gram"]}, token_id, prev_token_ids=cache.tn_token_hist
     )
+    trunk_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l < cfg.n_write_layers]
+    coda_slots = [i for i, l in enumerate(cfg.tn_gram_layers) if l >= cfg.n_write_layers]
+    tn_k_trunk = jnp.stack([k_tn_all[i] for i in trunk_slots], axis=0) if trunk_slots else None
+    tn_v_trunk = jnp.stack([v_tn_all[i] for i in trunk_slots], axis=0) if trunk_slots else None
+    tn_conv_trunk = (
+        jnp.stack([cache.tn_conv[:, i] for i in trunk_slots], axis=1) if trunk_slots else None
+    )
+    tn_k_coda = jnp.stack([k_tn_all[i] for i in coda_slots], axis=0) if coda_slots else None
+    tn_v_coda = jnp.stack([v_tn_all[i] for i in coda_slots], axis=0) if coda_slots else None
+    tn_conv_coda = (
+        jnp.stack([cache.tn_conv[:, i] for i in coda_slots], axis=1) if coda_slots else None
+    )
   else:
-    k_tn_all = v_tn_all = None
+    tn_k_trunk = tn_v_trunk = tn_conv_trunk = None
+    tn_k_coda = tn_v_coda = tn_conv_coda = None
     next_tn_hist = cache.tn_token_hist
 
-  blocks: list[jax.Array] = [tok_emb]
-  partial_block: jax.Array | None = None
+  n_wl = cfg.n_write_layers
+  n_coda = cfg.n_coda_layers
   lpb = cfg.layers_per_block
+  blocks_buf0 = (
+      jnp.zeros((cfg.n_kv_sources, bsz, 1, cfg.d_model), dtype=cfg.dtype).at[0].set(tok_emb)
+  )
 
-  k_loc_ring = cache.k_loc_ring
-  v_loc_ring = cache.v_loc_ring
-  loc_ring_pos_in = cache.loc_ring_pos
-  loc_ring_pos_out = loc_ring_pos_in
-  conv_k_loc = cache.conv_k_loc
-  conv_v_loc = cache.conv_v_loc
-  tn_conv = cache.tn_conv
-
-  # 2. Recurrent trunk layers (blocks 0 .. n_write_blocks - 1)
-  for l_idx in range(cfg.n_write_layers):
-    layer_mod = YAMLayer(cfg, has_tn_gram=(l_idx in tn_map), parent=None)
-    layer_params = params["trunk"][f"layer_{l_idx}"]
-    tn_slot = tn_map.get(l_idx)
-    k_tn_l = k_tn_all[tn_slot] if tn_slot is not None else None
-    v_tn_l = v_tn_all[tn_slot] if tn_slot is not None else None
-    prev_tn_conv_l = tn_conv[:, tn_slot] if tn_slot is not None else None
-
-    partial_block, k_r, v_r, pos_r, n_ck, n_cv, n_tnc = layer_mod.apply(
-        {"params": layer_params},
-        blocks=blocks,
-        partial_block=partial_block,
-        cur_pos=cur_pos,
-        k_loc_ring=k_loc_ring[:, l_idx],
-        v_loc_ring=v_loc_ring[:, l_idx],
-        loc_ring_pos=loc_ring_pos_in,
-        prev_conv_k=conv_k_loc[:, l_idx],
-        prev_conv_v=conv_v_loc[:, l_idx],
-        a_k_cache_l=cache.a_k_cache[:, :, :, l_idx, :],
-        b_k_cache=cache.b_k_cache,
-        a_v_cache_l=cache.a_v_cache[:, :, :, l_idx, :],
-        b_v_cache=cache.b_v_cache,
-        k_tn=k_tn_l,
-        v_tn=v_tn_l,
-        prev_tn_conv=prev_tn_conv_l,
-        method=YAMLayer.forward_decode_step,
-    )
-    k_loc_ring = k_loc_ring.at[:, l_idx].set(k_r)
-    v_loc_ring = v_loc_ring.at[:, l_idx].set(v_r)
-    loc_ring_pos_out = pos_r
-    conv_k_loc = conv_k_loc.at[:, l_idx].set(n_ck)
-    conv_v_loc = conv_v_loc.at[:, l_idx].set(n_cv)
-    if tn_slot is not None and n_tnc is not None:
-      tn_conv = tn_conv.at[:, tn_slot].set(n_tnc)
-
-    if (l_idx + 1) % lpb == 0:
-      assert partial_block is not None
-      blocks.append(partial_block)
-      partial_block = None
+  # 2. Recurrent trunk layers (blocks 0 .. n_write_blocks - 1) via lax.scan
+  (
+      write_block_states,
+      tn_conv_trunk_out,
+      kl_trunk,
+      vl_trunk,
+      ck_trunk,
+      cv_trunk,
+  ) = _scan_decode_layer_group(
+      cfg=cfg,
+      layer_params=params["trunk"]["layers"],
+      tn_gates_params=params["trunk"].get("tn_gates"),
+      layer_start=0,
+      n_group=n_wl,
+      tn_indices=trunk_tn_idx,
+      blocks_buf=blocks_buf0,
+      cur_pos=cur_pos,
+      k_loc_ring_grp=cache.k_loc_ring[:, :n_wl],
+      v_loc_ring_grp=cache.v_loc_ring[:, :n_wl],
+      loc_ring_pos_in=cache.loc_ring_pos,
+      conv_k_grp=cache.conv_k_loc[:, :n_wl],
+      conv_v_grp=cache.conv_v_loc[:, :n_wl],
+      a_k_grp=cache.a_k_cache[:, :, :, :n_wl, :],
+      b_k_cache=cache.b_k_cache,
+      a_v_grp=cache.a_v_cache[:, :, :, :n_wl, :],
+      b_v_cache=cache.b_v_cache,
+      tn_k_grp=tn_k_trunk,
+      tn_v_grp=tn_v_trunk,
+      tn_conv_grp=tn_conv_trunk,
+  )
 
   # 3. Write compact TPA global KV factors for token `cur_pos`
-  write_block_states = jnp.stack(blocks, axis=0)  # [n_kv_sources, B, 1, d]
   (a_k_t, b_k_t, a_v_t, b_v_t), (next_conv_bk, next_conv_bv) = TPAGlobalKVWriter(
       cfg, parent=None
   ).apply(
@@ -1530,49 +1841,65 @@ def decode_step(
   a_v_cache = cache.a_v_cache.at[:, cur_pos].set(a_v_t[:, 0])
   b_v_cache = cache.b_v_cache.at[:, cur_pos].set(b_v_t[:, 0])
 
-  # 4. Coda layers (block N-1; note global attention masks `s <= cur_pos - W`, so
-  #    writing `cur_pos` above cannot leak into token `cur_pos`.)
-  for offset in range(cfg.n_coda_layers):
-    l_idx = cfg.n_write_layers + offset
-    layer_mod = YAMLayer(cfg, has_tn_gram=(l_idx in tn_map), parent=None)
-    layer_params = params["coda"][f"layer_{l_idx}"]
-    tn_slot = tn_map.get(l_idx)
-    k_tn_l = k_tn_all[tn_slot] if tn_slot is not None else None
-    v_tn_l = v_tn_all[tn_slot] if tn_slot is not None else None
-    prev_tn_conv_l = tn_conv[:, tn_slot] if tn_slot is not None else None
-
-    partial_block, k_r, v_r, pos_r, n_ck, n_cv, n_tnc = layer_mod.apply(
-        {"params": layer_params},
-        blocks=blocks,
-        partial_block=partial_block,
+  # 4. Coda layers (block N-1; global attention masks `s <= cur_pos - W`, so writing
+  #    `cur_pos` above cannot leak into token `cur_pos`.)
+  if n_coda > 0:
+    n_coda_blocks = (n_coda + lpb - 1) // lpb
+    pad_blocks = jnp.zeros((n_coda_blocks, bsz, 1, cfg.d_model), dtype=cfg.dtype)
+    coda_blocks_in = jnp.concatenate([write_block_states, pad_blocks], axis=0)
+    (
+        all_blocks_buf,
+        tn_conv_coda_out,
+        kl_coda,
+        vl_coda,
+        ck_coda,
+        cv_coda,
+    ) = _scan_decode_layer_group(
+        cfg=cfg,
+        layer_params=params["coda"]["layers"],
+        tn_gates_params=params["coda"].get("tn_gates"),
+        layer_start=n_wl,
+        n_group=n_coda,
+        tn_indices=coda_tn_idx,
+        blocks_buf=coda_blocks_in,
         cur_pos=cur_pos,
-        k_loc_ring=k_loc_ring[:, l_idx],
-        v_loc_ring=v_loc_ring[:, l_idx],
-        loc_ring_pos=loc_ring_pos_in,
-        prev_conv_k=conv_k_loc[:, l_idx],
-        prev_conv_v=conv_v_loc[:, l_idx],
-        a_k_cache_l=a_k_cache[:, :, :, l_idx, :],
+        k_loc_ring_grp=cache.k_loc_ring[:, n_wl:],
+        v_loc_ring_grp=cache.v_loc_ring[:, n_wl:],
+        loc_ring_pos_in=cache.loc_ring_pos,
+        conv_k_grp=cache.conv_k_loc[:, n_wl:],
+        conv_v_grp=cache.conv_v_loc[:, n_wl:],
+        a_k_grp=a_k_cache[:, :, :, n_wl:, :],
         b_k_cache=b_k_cache,
-        a_v_cache_l=a_v_cache[:, :, :, l_idx, :],
+        a_v_grp=a_v_cache[:, :, :, n_wl:, :],
         b_v_cache=b_v_cache,
-        k_tn=k_tn_l,
-        v_tn=v_tn_l,
-        prev_tn_conv=prev_tn_conv_l,
-        method=YAMLayer.forward_decode_step,
+        tn_k_grp=tn_k_coda,
+        tn_v_grp=tn_v_coda,
+        tn_conv_grp=tn_conv_coda,
     )
-    k_loc_ring = k_loc_ring.at[:, l_idx].set(k_r)
-    v_loc_ring = v_loc_ring.at[:, l_idx].set(v_r)
-    loc_ring_pos_out = pos_r
-    conv_k_loc = conv_k_loc.at[:, l_idx].set(n_ck)
-    conv_v_loc = conv_v_loc.at[:, l_idx].set(n_cv)
-    if tn_slot is not None and n_tnc is not None:
-      tn_conv = tn_conv.at[:, tn_slot].set(n_tnc)
+    k_loc_ring = jnp.concatenate([kl_trunk, kl_coda], axis=1)
+    v_loc_ring = jnp.concatenate([vl_trunk, vl_coda], axis=1)
+    conv_k_loc = jnp.concatenate([ck_trunk, ck_coda], axis=1)
+    conv_v_loc = jnp.concatenate([cv_trunk, cv_coda], axis=1)
+  else:
+    all_blocks_buf = write_block_states
+    tn_conv_coda_out = None
+    k_loc_ring = kl_trunk
+    v_loc_ring = vl_trunk
+    conv_k_loc = ck_trunk
+    conv_v_loc = cv_trunk
 
-  if partial_block is not None:
-    blocks.append(partial_block)
+  loc_ring_pos_out = cache.loc_ring_pos.at[cur_pos % cfg.chunk_size].set(cur_pos)
+
+  tn_conv = cache.tn_conv
+  if trunk_slots and tn_conv_trunk_out is not None:
+    for local_i, global_slot in enumerate(trunk_slots):
+      tn_conv = tn_conv.at[:, global_slot].set(tn_conv_trunk_out[:, local_i])
+  if coda_slots and tn_conv_coda_out is not None:
+    for local_i, global_slot in enumerate(coda_slots):
+      tn_conv = tn_conv.at[:, global_slot].set(tn_conv_coda_out[:, local_i])
 
   # 5. Final AttnRes + RMSNorm + LM head
-  h_final = block_attn_res(blocks, params["coda"]["final_attn_res_q"], eps=cfg.rms_norm_eps)
+  h_final = block_attn_res(all_blocks_buf, params["coda"]["final_attn_res_q"], eps=cfg.rms_norm_eps)
   h_final = RMSNorm(eps=cfg.rms_norm_eps, parent=None).apply(
       {"params": params["coda"]["final_norm"]}, h_final
   )

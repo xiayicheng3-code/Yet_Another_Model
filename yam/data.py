@@ -216,6 +216,9 @@ class SyntheticTokenSource:
     for _ in range(n):
       self.next_seq()
 
+  def close(self) -> None:
+    pass
+
 
 class BinMemmapSource:
   """Zero-copy memmap sampler over one or more `.bin` token shards (local or Kaggle Hub)."""
@@ -266,6 +269,9 @@ class BinMemmapSource:
   def skip_seqs(self, n: int) -> None:
     for _ in range(n):
       self.next_seq()
+
+  def close(self) -> None:
+    self.shards.clear()
 
 
 class TextStreamSource:
@@ -343,6 +349,8 @@ class TextStreamSource:
       yield from _iter_local_text_rows(self._files, self.file_fmt, self.text_field)
 
   def _next_text(self) -> str:
+    if self._row_iter is None:
+      self._row_iter = self._make_row_iter()
     try:
       return next(self._row_iter)
     except StopIteration:
@@ -372,6 +380,14 @@ class TextStreamSource:
   def skip_seqs(self, n: int) -> None:
     for _ in range(n):
       self.next_seq()
+
+  def close(self) -> None:
+    if self._row_iter is not None:
+      close_gen = getattr(self._row_iter, "close", None)
+      if callable(close_gen):
+        close_gen()
+      self._row_iter = None
+    self._tok_buf.clear()
 
 
 def _normalize_weights(weights: list[float]) -> np.ndarray:
@@ -542,6 +558,13 @@ class MixedDataPipeline:
     y = arr[:, 1:].reshape(grad_accum, global_batch, self.seq_len)
     return x, y
 
+  def close(self) -> None:
+    """Release open streaming iterators / memmaps cleanly before interpreter shutdown."""
+    for src in self.sources:
+      close_fn = getattr(src, "close", None)
+      if callable(close_fn):
+        close_fn()
+
   @classmethod
   def from_config(
       cls,
@@ -698,6 +721,9 @@ class PrefetchDataLoader:
     if self._thread is not None:
       self._thread.join(timeout=2.0)
       self._thread = None
+    close_fn = getattr(self.pipeline, "close", None)
+    if callable(close_fn):
+      close_fn()
 
   def __enter__(self) -> "PrefetchDataLoader":
     return self

@@ -27,6 +27,7 @@ Full preset (`YAMConfig.default_800m()`): **~408M dense SwiGLU backbone + ~399M 
    - Explicit **`jax.shard_map` ZeRO-1**: each chip strictly executes only its local microbatch `[B_per_device, T]` with zero cross-chip collectives inside the 16-chunk scan, followed by per-microbatch `psum_scatter` into a sharded FP32 gradient accumulator (`~0.38 GiB/chip` vs `3.23 GiB/chip` replicated).
    - **Chunked Linear Cross-Entropy (`W = 128`)**: never materializes the full FP32 `[B, T, V]` logits tensor (`~0.41 GiB` peak vs `~6.6–9.9 GiB` naive).
    - **FP32 Gradient Accumulation**: 16-chunk reverse-scan parameter & KV gradients, LM-head gradients, embedding scatter-add, and rank-sharded TN-gram scatter-add all accumulate in FP32.
+   - **O(1)-Depth `jax.lax.scan` Layer Compilation**: Homogeneous trunk, coda, and `decode_step` layers stack weights along axis `0` and scan over a fixed-shape padded `blocks_buf` using masked `block_attn_res(..., valid_mask=...)` (with sparse `TNGramGate` dispatch via `jax.lax.cond`). XLA compiles **one** reusable layer body and **batched 3D Muon Newton–Schulz** ops regardless of model depth (`12L` and `24L` produce identical-size HLO), slashing JIT compile time on Kaggle TPU v5e-8.
 
 ---
 

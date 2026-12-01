@@ -120,11 +120,21 @@ def _prepare_compute_params(
 
   def _cast_and_constrain(path, x):
     keys = _path_keys(path)
+    leaf_name = keys[-1]
     is_tn_factors = len(keys) >= 2 and keys[-2] == "tn_gram" and keys[-1] == "factors"
     is_embed = len(keys) >= 2 and keys[-2] == "embed" and keys[-1] == "embedding"
+    is_fp32_param = (
+        leaf_name.endswith("_res_q")
+        or leaf_name == "scale"
+        or leaf_name.startswith("conv_")
+        or leaf_name.startswith("norm_")
+        or leaf_name.endswith("_norm_scale")
+        or leaf_name
+        in ("w_ak", "w_bk", "w_av", "w_bv", "ak_head_gain", "order_absorb", "log_scales")
+    )
     if tn_rank_sharded and is_tn_factors:
       return jax.lax.with_sharding_constraint(x.astype(jnp.float32), tn_factor_sharding)
-    if is_embed or is_tn_factors or x.size <= 65_536:
+    if is_embed or is_tn_factors or is_fp32_param or x.size <= 65_536:
       return jax.lax.with_sharding_constraint(x.astype(jnp.float32), replicated)
     return jax.lax.with_sharding_constraint(x.astype(model_cfg.dtype), replicated)
 

@@ -365,6 +365,11 @@ assert hasattr(optax.contrib, "muon"), (
     "`!pip install -q -U optax` and restart kernel."
 )
 
+if not QUICK_TINY_TEST:
+  _jax_cache = Path("/kaggle/working/.jax_cache" if Path("/kaggle/working").exists() else ".jax_cache")
+  _jax_cache.mkdir(parents=True, exist_ok=True)
+  jax.config.update("jax_compilation_cache_dir", str(_jax_cache.resolve()))
+
 print(f"JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}")
 print(f"Devices ({jax.device_count()}): {jax.devices()}")
 
@@ -579,6 +584,7 @@ history = {"step": [], "loss": [], "grad_norm": [], "kv_grad_ratio": [], "val_st
 start_step = int(step)
 session_t0 = time.perf_counter()
 t0 = session_t0
+steps_since_t0 = 0
 last_saved_step = start_step
 
 with PrefetchDataLoader(
@@ -595,14 +601,13 @@ with PrefetchDataLoader(
     y = jax.device_put(y_np, batch_sharding)
 
     step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
+    steps_since_t0 += 1
 
     is_first = step_i == start_step + 1
     if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
       jax.block_until_ready(metrics["loss"])
       dt = time.perf_counter() - t0
-      n_win = 1 if is_first else (
-          train_cfg.log_every if step_i % train_cfg.log_every == 0 else step_i % train_cfg.log_every
-      )
+      n_win = max(steps_since_t0, 1)
       tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
       loss_val = float(metrics["loss"])
       gnorm_val = float(metrics["grad_norm"])
@@ -625,6 +630,7 @@ with PrefetchDataLoader(
       if is_first:
         print_tpu_hbm("after step 1")
       t0 = time.perf_counter()
+      steps_since_t0 = 0
 
     if eval_step is not None and EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
       val_losses = []
@@ -638,12 +644,14 @@ with PrefetchDataLoader(
       history["val_loss"].append(vloss)
       print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
       t0 = time.perf_counter()
+      steps_since_t0 = 0
 
     if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
       saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
       last_saved_step = step_i
       print(f"  [ckpt] saved -> {saved}", flush=True)
       t0 = time.perf_counter()
+      steps_since_t0 = 0
 
     if train_cfg.max_session_minutes is not None:
       elapsed_min = (time.perf_counter() - session_t0) / 60.0
@@ -654,6 +662,9 @@ with PrefetchDataLoader(
           print(f"  [session cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
         print("Exiting loop cleanly before Kaggle's 9-hour limit; resume with RESUME_CKPT_PATH.", flush=True)
         break
+
+if val_stream is not None:
+  val_stream.close()
 
 # Optional training curve plot
 try:

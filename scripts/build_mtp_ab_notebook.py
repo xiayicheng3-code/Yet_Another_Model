@@ -360,6 +360,11 @@ assert hasattr(optax.contrib, "muon"), (
 if str(OUT_DIR).startswith("/kaggle/working") and not Path("/kaggle/working").exists():
   OUT_DIR = str((Path.cwd() / "yam_mtp_ab").resolve())
 
+if not QUICK_TINY_TEST:
+  _jax_cache = Path(OUT_DIR) / ".jax_cache"
+  _jax_cache.mkdir(parents=True, exist_ok=True)
+  jax.config.update("jax_compilation_cache_dir", str(_jax_cache.resolve()))
+
 print(f"JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}")
 print(f"Devices ({jax.device_count()}): {jax.devices()}")
 
@@ -562,6 +567,7 @@ for _ in range(EVAL_STEPS):
 
 if VAL_BIN_PATH is None and DATA_MODE in ("mix", "hf_stream"):
   _val_skip_per_source = _val_pipe.seqs_per_source
+_val_pipe.close()
 del _val_pipe
 
 _stage2_start_step = (
@@ -660,6 +666,7 @@ def run_arm(
 
   arm_t0 = time.perf_counter()
   t0 = arm_t0
+  steps_since_t0 = 0
   steady_tok_s: list[float] = []
   steps_done = 0
 
@@ -678,6 +685,7 @@ def run_arm(
 
       step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
       steps_done = step_i
+      steps_since_t0 += 1
 
       is_first = step_i == 1
       if is_first or step_i % tcfg.log_every == 0 or step_i == tcfg.total_steps:
@@ -685,9 +693,7 @@ def run_arm(
         now = time.perf_counter()
         dt = now - t0
         elapsed_min = (now - arm_t0) / 60.0
-        n_win = 1 if is_first else (
-            tcfg.log_every if step_i % tcfg.log_every == 0 else step_i % tcfg.log_every
-        )
+        n_win = max(steps_since_t0, 1)
         tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
         if not is_first:
           steady_tok_s.append(tok_s)
@@ -718,6 +724,7 @@ def run_arm(
         if is_first:
           print_tpu_hbm(f"{arm_tag} after step 1")
         t0 = time.perf_counter()
+        steps_since_t0 = 0
 
       if EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
         vloss = _eval_ntp()
@@ -731,6 +738,7 @@ def run_arm(
             flush=True,
         )
         t0 = time.perf_counter()
+        steps_since_t0 = 0
 
       if tcfg.max_session_minutes is not None:
         elapsed_min = (time.perf_counter() - arm_t0) / 60.0
@@ -764,6 +772,7 @@ def run_arm(
     print(f"[{arm_tag}] Saved final checkpoint -> {saved}", flush=True)
 
   # Explicitly free TPU HBM before starting the next arm!
+  stream.close()
   del state, params, opt_state, optimizer, train_step, eval_step, stream
   gc.collect()
   jax.clear_caches()
