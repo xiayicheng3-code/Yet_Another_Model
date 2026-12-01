@@ -1,0 +1,563 @@
+11.8s 1 [IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
+17.1s 2 /usr/local/lib/python3.12/site-packages/jax/_src/cloud_tpu_init.py:88: UserWarning: Transparent hugepages are not enabled. TPU runtime startup and shutdown time should be significantly improved on TPU v5e and newer. If not already set, you may need to enable transparent hugepages in your VM image (sudo sh -c "echo always > /sys/kernel/mm/transparent_hugepage/enabled")
+17.1s 3 warnings.warn(
+17.1s 4 
+17.1s 5 /usr/local/lib/python3.12/site-packages/jax/_src/cloud_tpu_init.py:88: UserWarning: Transparent hugepages are not enabled. TPU runtime startup and shutdown time should be significantly improved on TPU v5e and newer. If not already set, you may need to enable transparent hugepages in your VM image (sudo sh -c "echo always > /sys/kernel/mm/transparent_hugepage/enabled")
+17.1s 6 warnings.warn(
+24.0s 7 Installing missing data packages: ['tiktoken']
+26.1s 8 [33mWARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.[0m
+29.6s 9 WARNING: Logging before InitGoogle() is written to STDERR
+29.6s 10 E0000 00:00:1796104146.628829      73 common_lib.cc:648] Could not set metric server port: INVALID_ARGUMENT: Could not find SliceBuilder port 8471 in any of the 0 ports provided in `tpu_process_addresses`="local"
+29.6s 11 === Source Location Trace: ===
+29.6s 12 learning/45eac/tfrc/runtime/common_lib.cc:238
+29.6s 13 [33mWARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.[0m
+29.6s 14 
+29.6s 15 [33mWARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.[0m
+29.6s 16 JAX 0.11.0 | Flax 0.12.8 | Optax 0.2.9
+29.9s 17 WARNING: Logging before InitGoogle() is written to STDERR
+29.9s 18 E0000 00:00:1796104146.628829      73 common_lib.cc:648] Could not set metric server port: INVALID_ARGUMENT: Could not find SliceBuilder port 8471 in any of the 0 ports provided in `tpu_process_addresses`="local"
+29.9s 19 === Source Location Trace: ===
+29.9s 20 learning/45eac/tfrc/runtime/common_lib.cc:238
+29.9s 21 
+29.9s 22 WARNING: Logging before InitGoogle() is written to STDERR
+29.9s 23 E0000 00:00:1796104146.628829      73 common_lib.cc:648] Could not set metric server port: INVALID_ARGUMENT: Could not find SliceBuilder port 8471 in any of the 0 ports provided in `tpu_process_addresses`="local"
+29.9s 24 === Source Location Trace: ===
+29.9s 25 learning/45eac/tfrc/runtime/common_lib.cc:238
+38.9s 26 Devices (8): [TpuDevice(id=0, process_index=0, coords=(0,0,0), core_on_chip=0), TpuDevice(id=1, process_index=0, coords=(1,0,0), core_on_chip=0), TpuDevice(id=2, process_index=0, coords=(0,1,0), core_on_chip=0), TpuDevice(id=3, process_index=0, coords=(1,1,0), core_on_chip=0), TpuDevice(id=4, process_index=0, coords=(0,2,0), core_on_chip=0), TpuDevice(id=5, process_index=0, coords=(1,2,0), core_on_chip=0), TpuDevice(id=6, process_index=0, coords=(0,3,0), core_on_chip=0), TpuDevice(id=7, process_index=0, coords=(1,3,0), core_on_chip=0)]
+38.9s 27 A/B Preset: small_150m | Steps/arm: 4,000 | Arm B mode: Soft-MTP + KVShare (lambda=0.3)
+38.9s 28 Arm A (Baseline NTP): YAMConfig(vocab_size=50304, seq_len=2048, chunk_size=128, d_model=512, n_layers=12, n_blocks=4, drop_last_block_from_kv=True, n_heads=8, n_kv_heads=2, head_dim=128, rope_fraction=0.25, rope_theta=10000.0, kv_conv_kernel=4, attn_gate_mode='head', d_ff=1536, tpa_rank_k=4, tpa_rank_v=4, attnres_kv_noise_std=0.1, kv_hop_gamma=1.0, use_tn_gram=True, tn_gram_max_order=5, tn_gram_rank=256, tn_gram_layers=(1,), tn_gram_conv_kernel=4, use_mtp=False, mtp_loss_weight=0.0, use_soft_mtp=True, mtp_kv_share=True, tie_embeddings=True, rms_norm_eps=1e-06, dtype_str='bfloat16', attn_backend='online_einsum', splash_interpret=False, use_custom_vjp_scan=True, remat_coda_layers=True)
+38.9s 29 Arm B (MTP-1)       : YAMConfig(vocab_size=50304, seq_len=2048, chunk_size=128, d_model=512, n_layers=12, n_blocks=4, drop_last_block_from_kv=True, n_heads=8, n_kv_heads=2, head_dim=128, rope_fraction=0.25, rope_theta=10000.0, kv_conv_kernel=4, attn_gate_mode='head', d_ff=1536, tpa_rank_k=4, tpa_rank_v=4, attnres_kv_noise_std=0.1, kv_hop_gamma=1.0, use_tn_gram=True, tn_gram_max_order=5, tn_gram_rank=256, tn_gram_layers=(1,), tn_gram_conv_kernel=4, use_mtp=True, mtp_loss_weight=0.3, use_soft_mtp=True, mtp_kv_share=True, tie_embeddings=True, rms_norm_eps=1e-06, dtype_str='bfloat16', attn_backend='online_einsum', splash_interpret=False, use_custom_vjp_scan=True, remat_coda_layers=True)
+41.2s 30 === Arm A — Baseline YAM (Pure NTP) ===
+41.2s 31 Backbone:   70.54M (MTP-1 head:  0.00M) | TN-gram:   65.44M | Total:  135.98M
+41.2s 32 Est. HBM/chip before chunk acts (8 dev, B/dev=8): 1.63 GiB / 15.75 GiB (KV compression: 5.05x)
+42.2s 33 === Arm B — YAM + Soft-MTP + KVShare (lambda=0.3) ===
+42.2s 34 Backbone:   74.48M (MTP-1 head:  3.94M) | TN-gram:   65.44M | Total:  139.92M
+42.2s 35 Est. HBM/chip before chunk acts (8 dev, B/dev=8): 1.64 GiB / 15.75 GiB (KV compression: 5.05x)
+42.2s 36 
+42.2s 37 MTP-1 overhead: +3.94M train-only params (+5.58% of backbone; 0 extra KV cache with KVShare=True, 0 extra inference params when discarded).
+43.2s 38 Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+43.2s 39 
+43.2s 40 Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+56.4s 41 Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+56.4s 42 
+56.4s 43 Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+66.4s 44 Prepared fixed held-out NTP validation set: 10 batches x 64 seqs x 2048 tok = 1,310,720 tokens (skipping [356, 94, 65, 65, 60] val seqs/source on train streams).
+66.4s 45 
+66.4s 46 ==============================================================================
+66.4s 47 STARTING Arm A — Baseline YAM (Pure NTP)
+66.4s 48 ==============================================================================
+96.3s 49 [arm_a_ntp after init] Device 0 HBM: 0.17 GiB in use | 0.18 GiB peak | 15.75 GiB limit
+173.0s 50 [arm_a_ntp] step      0 | val_ntp_loss 10.92762 | val_ppl 55693.75
+176.3s 51 Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+176.3s 52 
+176.3s 53 Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+183.8s 54 [arm_a_ntp] Data stream (DATA_MODE=mix, prefetch=4): climbmix:55.0%->15.0%, dclm:15.0%->5.0%, code:10.0%->20.0%, finemath:10.0%->35.0%, cosmopedia:10.0%->25.0% (WSD Stage-2 shift @ step 3601)
+2509.9s 55 [arm_a_ntp] step      1/4000 | ntp 10.9304 | gnorm 169.177 | kv_g0/gL 228.090 | 113 tok/s | 38.77m (incl. JIT)
+2510.3s 56 [arm_a_ntp after step 1] Device 0 HBM: 0.55 GiB in use | 0.55 GiB peak | 15.75 GiB limit
+2530.0s 57 [arm_a_ntp] step     20/4000 | ntp 10.8718 | gnorm 3.518 | kv_g0/gL 69.214 | 261,103 tok/s | 39.10m
+2551.1s 58 [arm_a_ntp] step     40/4000 | ntp 10.6680 | gnorm 35.376 | kv_g0/gL 88.766 | 247,964 tok/s | 39.45m
+2572.2s 59 [arm_a_ntp] step     60/4000 | ntp 10.1204 | gnorm 2.076 | kv_g0/gL 33.261 | 247,940 tok/s | 39.81m
+2593.4s 60 [arm_a_ntp] step     80/4000 | ntp 9.0651 | gnorm 1.709 | kv_g0/gL 23.202 | 248,004 tok/s | 40.16m
+2614.5s 61 [arm_a_ntp] step    100/4000 | ntp 7.8188 | gnorm 1.245 | kv_g0/gL 23.348 | 248,038 tok/s | 40.51m
+2635.7s 62 [arm_a_ntp] step    120/4000 | ntp 7.1014 | gnorm 0.444 | kv_g0/gL 26.526 | 248,046 tok/s | 40.86m
+2656.8s 63 [arm_a_ntp] step    140/4000 | ntp 6.5073 | gnorm 0.774 | kv_g0/gL 24.840 | 248,028 tok/s | 41.22m
+2678.0s 64 [arm_a_ntp] step    160/4000 | ntp 6.4309 | gnorm 0.665 | kv_g0/gL 11.422 | 248,025 tok/s | 41.57m
+2699.1s 65 [arm_a_ntp] step    180/4000 | ntp 6.0259 | gnorm 0.380 | kv_g0/gL 8.624 | 248,043 tok/s | 41.92m
+2720.2s 66 [arm_a_ntp] step    200/4000 | ntp 6.0156 | gnorm 0.473 | kv_g0/gL 7.884 | 248,036 tok/s | 42.27m
+2741.4s 67 [arm_a_ntp] step    220/4000 | ntp 5.8051 | gnorm 0.535 | kv_g0/gL 8.175 | 247,997 tok/s | 42.63m
+2762.5s 68 [arm_a_ntp] step    240/4000 | ntp 5.7552 | gnorm 0.556 | kv_g0/gL 7.229 | 248,015 tok/s | 42.98m
+2774.1s 69 [arm_a_ntp eval @ step 250] val_ntp_loss=5.4627 | val_ppl=235.74
+2784.7s 70 [arm_a_ntp] step    260/4000 | ntp 5.5508 | gnorm 0.479 | kv_g0/gL 8.712 | 495,977 tok/s | 43.35m
+2805.8s 71 [arm_a_ntp] step    280/4000 | ntp 5.4179 | gnorm 0.411 | kv_g0/gL 7.090 | 248,036 tok/s | 43.70m
+2827.0s 72 [arm_a_ntp] step    300/4000 | ntp 5.2418 | gnorm 0.432 | kv_g0/gL 7.987 | 248,049 tok/s | 44.05m
+2848.1s 73 [arm_a_ntp] step    320/4000 | ntp 5.2855 | gnorm 0.493 | kv_g0/gL 7.533 | 248,032 tok/s | 44.40m
+2869.2s 74 [arm_a_ntp] step    340/4000 | ntp 5.0163 | gnorm 0.426 | kv_g0/gL 5.536 | 248,019 tok/s | 44.76m
+2890.4s 75 [arm_a_ntp] step    360/4000 | ntp 4.9030 | gnorm 0.486 | kv_g0/gL 5.517 | 248,035 tok/s | 45.11m
+2911.5s 76 [arm_a_ntp] step    380/4000 | ntp 4.7473 | gnorm 0.349 | kv_g0/gL 5.669 | 248,022 tok/s | 45.46m
+2932.7s 77 [arm_a_ntp] step    400/4000 | ntp 4.7979 | gnorm 0.415 | kv_g0/gL 5.362 | 248,051 tok/s | 45.81m
+2953.8s 78 [arm_a_ntp] step    420/4000 | ntp 4.6984 | gnorm 0.411 | kv_g0/gL 6.821 | 248,050 tok/s | 46.17m
+2974.9s 79 [arm_a_ntp] step    440/4000 | ntp 4.6184 | gnorm 0.332 | kv_g0/gL 4.380 | 248,028 tok/s | 46.52m
+2996.1s 80 [arm_a_ntp] step    460/4000 | ntp 4.6826 | gnorm 0.394 | kv_g0/gL 5.498 | 248,017 tok/s | 46.87m
+3017.2s 81 [arm_a_ntp] step    480/4000 | ntp 4.7081 | gnorm 0.393 | kv_g0/gL 4.959 | 248,018 tok/s | 47.22m
+3038.4s 82 [arm_a_ntp] step    500/4000 | ntp 4.4333 | gnorm 0.407 | kv_g0/gL 4.423 | 248,027 tok/s | 47.58m
+3039.4s 83 [arm_a_ntp eval @ step 500] val_ntp_loss=4.4440 | val_ppl=85.12
+3060.5s 84 [arm_a_ntp] step    520/4000 | ntp 4.4843 | gnorm 0.324 | kv_g0/gL 4.326 | 248,034 tok/s | 47.95m
+3081.7s 85 [arm_a_ntp] step    540/4000 | ntp 4.3118 | gnorm 0.405 | kv_g0/gL 3.890 | 248,025 tok/s | 48.30m
+3102.8s 86 [arm_a_ntp] step    560/4000 | ntp 4.3446 | gnorm 0.336 | kv_g0/gL 4.427 | 247,981 tok/s | 48.65m
+3124.0s 87 [arm_a_ntp] step    580/4000 | ntp 4.3132 | gnorm 0.283 | kv_g0/gL 4.031 | 247,996 tok/s | 49.00m
+3145.1s 88 [arm_a_ntp] step    600/4000 | ntp 4.2162 | gnorm 0.299 | kv_g0/gL 4.010 | 248,031 tok/s | 49.35m
+3166.2s 89 [arm_a_ntp] step    620/4000 | ntp 4.0320 | gnorm 0.271 | kv_g0/gL 3.622 | 248,004 tok/s | 49.71m
+3187.4s 90 [arm_a_ntp] step    640/4000 | ntp 3.8397 | gnorm 0.365 | kv_g0/gL 5.424 | 247,991 tok/s | 50.06m
+3208.5s 91 [arm_a_ntp] step    660/4000 | ntp 4.1022 | gnorm 0.327 | kv_g0/gL 4.287 | 248,024 tok/s | 50.41m
+3229.7s 92 [arm_a_ntp] step    680/4000 | ntp 3.5040 | gnorm 0.269 | kv_g0/gL 3.140 | 247,955 tok/s | 50.76m
+3250.8s 93 [arm_a_ntp] step    700/4000 | ntp 3.9532 | gnorm 0.341 | kv_g0/gL 3.508 | 247,931 tok/s | 51.12m
+3272.0s 94 [arm_a_ntp] step    720/4000 | ntp 3.8812 | gnorm 0.331 | kv_g0/gL 2.984 | 248,030 tok/s | 51.47m
+3293.1s 95 [arm_a_ntp] step    740/4000 | ntp 4.0766 | gnorm 0.288 | kv_g0/gL 2.839 | 248,002 tok/s | 51.82m
+3304.7s 96 [arm_a_ntp eval @ step 750] val_ntp_loss=3.7325 | val_ppl=41.79
+3315.3s 97 [arm_a_ntp] step    760/4000 | ntp 3.9119 | gnorm 0.257 | kv_g0/gL 2.515 | 495,983 tok/s | 52.19m
+3336.4s 98 [arm_a_ntp] step    780/4000 | ntp 3.6895 | gnorm 0.286 | kv_g0/gL 2.776 | 248,027 tok/s | 52.54m
+3357.6s 99 [arm_a_ntp] step    800/4000 | ntp 3.5804 | gnorm 0.244 | kv_g0/gL 3.211 | 247,973 tok/s | 52.90m
+3378.7s 100 [arm_a_ntp] step    820/4000 | ntp 3.8094 | gnorm 0.335 | kv_g0/gL 3.017 | 248,008 tok/s | 53.25m
+3399.9s 101 [arm_a_ntp] step    840/4000 | ntp 3.7353 | gnorm 0.294 | kv_g0/gL 2.973 | 248,012 tok/s | 53.60m
+3421.0s 102 [arm_a_ntp] step    860/4000 | ntp 3.7612 | gnorm 0.280 | kv_g0/gL 3.007 | 248,005 tok/s | 53.95m
+3442.1s 103 [arm_a_ntp] step    880/4000 | ntp 3.7100 | gnorm 0.296 | kv_g0/gL 2.788 | 248,033 tok/s | 54.31m
+3463.3s 104 [arm_a_ntp] step    900/4000 | ntp 3.7522 | gnorm 0.276 | kv_g0/gL 2.595 | 247,963 tok/s | 54.66m
+3484.4s 105 [arm_a_ntp] step    920/4000 | ntp 3.5875 | gnorm 0.279 | kv_g0/gL 2.476 | 248,038 tok/s | 55.01m
+3505.6s 106 [arm_a_ntp] step    940/4000 | ntp 3.5507 | gnorm 0.240 | kv_g0/gL 3.286 | 247,919 tok/s | 55.36m
+3526.7s 107 [arm_a_ntp] step    960/4000 | ntp 3.6777 | gnorm 0.262 | kv_g0/gL 3.052 | 248,006 tok/s | 55.71m
+3547.9s 108 [arm_a_ntp] step    980/4000 | ntp 3.6110 | gnorm 0.264 | kv_g0/gL 2.705 | 247,962 tok/s | 56.07m
+3569.0s 109 [arm_a_ntp] step   1000/4000 | ntp 3.4802 | gnorm 0.286 | kv_g0/gL 2.979 | 248,042 tok/s | 56.42m
+3570.0s 110 [arm_a_ntp eval @ step 1000] val_ntp_loss=3.4486 | val_ppl=31.46
+3591.2s 111 [arm_a_ntp] step   1020/4000 | ntp 3.6682 | gnorm 0.262 | kv_g0/gL 2.928 | 248,052 tok/s | 56.79m
+3612.3s 112 [arm_a_ntp] step   1040/4000 | ntp 3.6005 | gnorm 0.218 | kv_g0/gL 2.940 | 248,021 tok/s | 57.14m
+3633.5s 113 [arm_a_ntp] step   1060/4000 | ntp 3.6488 | gnorm 0.244 | kv_g0/gL 2.456 | 248,038 tok/s | 57.49m
+3654.6s 114 [arm_a_ntp] step   1080/4000 | ntp 3.5162 | gnorm 0.222 | kv_g0/gL 3.073 | 248,034 tok/s | 57.85m
+3675.7s 115 [arm_a_ntp] step   1100/4000 | ntp 3.5669 | gnorm 0.278 | kv_g0/gL 2.558 | 247,997 tok/s | 58.20m
+3696.9s 116 [arm_a_ntp] step   1120/4000 | ntp 3.4449 | gnorm 0.250 | kv_g0/gL 3.027 | 248,030 tok/s | 58.55m
+3718.0s 117 [arm_a_ntp] step   1140/4000 | ntp 3.6712 | gnorm 0.252 | kv_g0/gL 2.393 | 248,020 tok/s | 58.90m
+3739.2s 118 [arm_a_ntp] step   1160/4000 | ntp 3.5437 | gnorm 0.353 | kv_g0/gL 2.609 | 248,021 tok/s | 59.26m
+3760.3s 119 [arm_a_ntp] step   1180/4000 | ntp 3.3739 | gnorm 0.222 | kv_g0/gL 3.109 | 248,050 tok/s | 59.61m
+3781.4s 120 [arm_a_ntp] step   1200/4000 | ntp 3.5346 | gnorm 0.331 | kv_g0/gL 2.771 | 248,025 tok/s | 59.96m
+3802.6s 121 [arm_a_ntp] step   1220/4000 | ntp 3.2807 | gnorm 0.228 | kv_g0/gL 3.140 | 248,033 tok/s | 60.31m
+3823.7s 122 [arm_a_ntp] step   1240/4000 | ntp 3.4900 | gnorm 0.299 | kv_g0/gL 3.026 | 248,047 tok/s | 60.66m
+3835.3s 123 [arm_a_ntp eval @ step 1250] val_ntp_loss=3.3013 | val_ppl=27.15
+3845.9s 124 [arm_a_ntp] step   1260/4000 | ntp 3.6845 | gnorm 0.295 | kv_g0/gL 2.953 | 495,858 tok/s | 61.03m
+3867.0s 125 [arm_a_ntp] step   1280/4000 | ntp 3.3835 | gnorm 0.231 | kv_g0/gL 2.784 | 248,036 tok/s | 61.39m
+3888.2s 126 [arm_a_ntp] step   1300/4000 | ntp 3.4420 | gnorm 0.215 | kv_g0/gL 2.883 | 248,032 tok/s | 61.74m
+3909.3s 127 [arm_a_ntp] step   1320/4000 | ntp 3.3084 | gnorm 0.217 | kv_g0/gL 3.091 | 248,026 tok/s | 62.09m
+3930.5s 128 [arm_a_ntp] step   1340/4000 | ntp 3.2210 | gnorm 0.216 | kv_g0/gL 3.241 | 248,010 tok/s | 62.44m
+3951.6s 129 [arm_a_ntp] step   1360/4000 | ntp 3.2347 | gnorm 0.300 | kv_g0/gL 2.857 | 248,039 tok/s | 62.80m
+3972.7s 130 [arm_a_ntp] step   1380/4000 | ntp 3.3533 | gnorm 0.235 | kv_g0/gL 3.232 | 248,029 tok/s | 63.15m
+3993.9s 131 [arm_a_ntp] step   1400/4000 | ntp 3.3155 | gnorm 0.318 | kv_g0/gL 3.106 | 248,039 tok/s | 63.50m
+4015.0s 132 [arm_a_ntp] step   1420/4000 | ntp 3.3824 | gnorm 0.219 | kv_g0/gL 2.760 | 248,026 tok/s | 63.85m
+4036.2s 133 [arm_a_ntp] step   1440/4000 | ntp 3.3457 | gnorm 0.249 | kv_g0/gL 2.666 | 248,027 tok/s | 64.21m
+4057.3s 134 [arm_a_ntp] step   1460/4000 | ntp 3.4356 | gnorm 0.300 | kv_g0/gL 3.437 | 248,041 tok/s | 64.56m
+4078.4s 135 [arm_a_ntp] step   1480/4000 | ntp 3.4093 | gnorm 0.241 | kv_g0/gL 3.310 | 248,036 tok/s | 64.91m
+4099.6s 136 [arm_a_ntp] step   1500/4000 | ntp 3.4654 | gnorm 0.319 | kv_g0/gL 2.761 | 248,041 tok/s | 65.26m
+4100.6s 137 [arm_a_ntp eval @ step 1500] val_ntp_loss=3.2075 | val_ppl=24.72
+4121.8s 138 [arm_a_ntp] step   1520/4000 | ntp 3.3577 | gnorm 0.207 | kv_g0/gL 2.623 | 248,042 tok/s | 65.63m
+4142.9s 139 [arm_a_ntp] step   1540/4000 | ntp 3.4090 | gnorm 0.237 | kv_g0/gL 2.651 | 248,033 tok/s | 65.98m
+4164.0s 140 [arm_a_ntp] step   1560/4000 | ntp 3.2998 | gnorm 0.196 | kv_g0/gL 3.371 | 248,025 tok/s | 66.34m
+4185.2s 141 [arm_a_ntp] step   1580/4000 | ntp 3.1791 | gnorm 0.244 | kv_g0/gL 2.431 | 248,025 tok/s | 66.69m
+4206.3s 142 [arm_a_ntp] step   1600/4000 | ntp 3.1921 | gnorm 0.213 | kv_g0/gL 2.856 | 248,004 tok/s | 67.04m
+4227.4s 143 [arm_a_ntp] step   1620/4000 | ntp 3.2449 | gnorm 0.253 | kv_g0/gL 2.835 | 248,020 tok/s | 67.39m
+4248.6s 144 [arm_a_ntp] step   1640/4000 | ntp 3.4177 | gnorm 0.211 | kv_g0/gL 2.309 | 248,029 tok/s | 67.75m
+4269.7s 145 [arm_a_ntp] step   1660/4000 | ntp 3.2615 | gnorm 0.284 | kv_g0/gL 2.712 | 248,011 tok/s | 68.10m
+4290.9s 146 [arm_a_ntp] step   1680/4000 | ntp 3.3515 | gnorm 0.237 | kv_g0/gL 2.849 | 248,007 tok/s | 68.45m
+4312.0s 147 [arm_a_ntp] step   1700/4000 | ntp 3.2891 | gnorm 0.265 | kv_g0/gL 3.265 | 248,028 tok/s | 68.80m
+4333.2s 148 [arm_a_ntp] step   1720/4000 | ntp 3.4357 | gnorm 0.237 | kv_g0/gL 3.023 | 248,010 tok/s | 69.16m
+4354.3s 149 [arm_a_ntp] step   1740/4000 | ntp 3.1197 | gnorm 0.191 | kv_g0/gL 2.545 | 247,948 tok/s | 69.51m
+4365.9s 150 [arm_a_ntp eval @ step 1750] val_ntp_loss=3.1439 | val_ppl=23.19
+4376.5s 151 [arm_a_ntp] step   1760/4000 | ntp 3.3535 | gnorm 0.249 | kv_g0/gL 2.358 | 495,989 tok/s | 69.88m
+4397.6s 152 [arm_a_ntp] step   1780/4000 | ntp 3.3903 | gnorm 0.262 | kv_g0/gL 2.717 | 248,011 tok/s | 70.23m
+4418.8s 153 [arm_a_ntp] step   1800/4000 | ntp 3.4830 | gnorm 0.224 | kv_g0/gL 2.795 | 248,018 tok/s | 70.58m
+4439.9s 154 [arm_a_ntp] step   1820/4000 | ntp 3.3790 | gnorm 0.235 | kv_g0/gL 2.719 | 248,034 tok/s | 70.93m
+4461.0s 155 [arm_a_ntp] step   1840/4000 | ntp 3.2208 | gnorm 0.262 | kv_g0/gL 2.787 | 248,044 tok/s | 71.29m
+4482.2s 156 [arm_a_ntp] step   1860/4000 | ntp 3.0182 | gnorm 0.203 | kv_g0/gL 3.243 | 248,036 tok/s | 71.64m
+4503.3s 157 [arm_a_ntp] step   1880/4000 | ntp 3.1343 | gnorm 0.178 | kv_g0/gL 2.698 | 247,960 tok/s | 71.99m
+4524.5s 158 [arm_a_ntp] step   1900/4000 | ntp 3.0612 | gnorm 0.539 | kv_g0/gL 3.993 | 247,986 tok/s | 72.34m
+4545.6s 159 [arm_a_ntp] step   1920/4000 | ntp 3.3047 | gnorm 0.244 | kv_g0/gL 2.849 | 248,033 tok/s | 72.70m
+4566.8s 160 [arm_a_ntp] step   1940/4000 | ntp 3.1379 | gnorm 0.339 | kv_g0/gL 2.923 | 248,023 tok/s | 73.05m
+4587.9s 161 [arm_a_ntp] step   1960/4000 | ntp 3.2937 | gnorm 0.203 | kv_g0/gL 2.398 | 248,034 tok/s | 73.40m
+4609.0s 162 [arm_a_ntp] step   1980/4000 | ntp 3.1992 | gnorm 0.204 | kv_g0/gL 2.503 | 248,032 tok/s | 73.75m
+4630.2s 163 [arm_a_ntp] step   2000/4000 | ntp 3.0803 | gnorm 0.329 | kv_g0/gL 3.254 | 248,034 tok/s | 74.11m
+4631.2s 164 [arm_a_ntp eval @ step 2000] val_ntp_loss=3.0959 | val_ppl=22.11
+4652.3s 165 [arm_a_ntp] step   2020/4000 | ntp 3.3628 | gnorm 0.214 | kv_g0/gL 2.353 | 248,067 tok/s | 74.48m
+4673.5s 166 [arm_a_ntp] step   2040/4000 | ntp 3.2370 | gnorm 0.360 | kv_g0/gL 2.980 | 248,042 tok/s | 74.83m
+4694.6s 167 [arm_a_ntp] step   2060/4000 | ntp 3.1334 | gnorm 0.268 | kv_g0/gL 3.268 | 248,001 tok/s | 75.18m
+4715.8s 168 [arm_a_ntp] step   2080/4000 | ntp 3.3638 | gnorm 0.300 | kv_g0/gL 3.577 | 248,040 tok/s | 75.53m
+4736.9s 169 [arm_a_ntp] step   2100/4000 | ntp 3.1082 | gnorm 0.333 | kv_g0/gL 3.123 | 248,006 tok/s | 75.88m
+4758.0s 170 [arm_a_ntp] step   2120/4000 | ntp 3.2840 | gnorm 0.214 | kv_g0/gL 3.036 | 248,022 tok/s | 76.24m
+4779.2s 171 [arm_a_ntp] step   2140/4000 | ntp 3.2338 | gnorm 0.250 | kv_g0/gL 2.945 | 248,039 tok/s | 76.59m
+4800.3s 172 [arm_a_ntp] step   2160/4000 | ntp 3.2812 | gnorm 0.181 | kv_g0/gL 3.764 | 247,975 tok/s | 76.94m
+4821.5s 173 [arm_a_ntp] step   2180/4000 | ntp 2.9752 | gnorm 0.260 | kv_g0/gL 3.483 | 248,043 tok/s | 77.29m
+4842.6s 174 [arm_a_ntp] step   2200/4000 | ntp 3.1810 | gnorm 0.279 | kv_g0/gL 3.733 | 248,050 tok/s | 77.65m
+4863.8s 175 [arm_a_ntp] step   2220/4000 | ntp 3.1734 | gnorm 0.211 | kv_g0/gL 3.008 | 248,020 tok/s | 78.00m
+4884.9s 176 [arm_a_ntp] step   2240/4000 | ntp 3.2635 | gnorm 0.278 | kv_g0/gL 3.043 | 248,008 tok/s | 78.35m
+4896.5s 177 [arm_a_ntp eval @ step 2250] val_ntp_loss=3.0572 | val_ppl=21.27
+4907.1s 178 [arm_a_ntp] step   2260/4000 | ntp 3.1947 | gnorm 0.208 | kv_g0/gL 2.942 | 495,866 tok/s | 78.72m
+4928.2s 179 [arm_a_ntp] step   2280/4000 | ntp 3.2030 | gnorm 0.316 | kv_g0/gL 3.321 | 248,034 tok/s | 79.07m
+4949.4s 180 [arm_a_ntp] step   2300/4000 | ntp 3.1591 | gnorm 0.223 | kv_g0/gL 2.950 | 247,999 tok/s | 79.43m
+4970.5s 181 [arm_a_ntp] step   2320/4000 | ntp 3.2612 | gnorm 0.343 | kv_g0/gL 3.222 | 248,038 tok/s | 79.78m
+4991.6s 182 [arm_a_ntp] step   2340/4000 | ntp 3.1416 | gnorm 0.280 | kv_g0/gL 3.130 | 248,033 tok/s | 80.13m
+5012.8s 183 [arm_a_ntp] step   2360/4000 | ntp 3.2347 | gnorm 0.220 | kv_g0/gL 2.477 | 248,035 tok/s | 80.48m
+5033.9s 184 [arm_a_ntp] step   2380/4000 | ntp 3.2654 | gnorm 0.289 | kv_g0/gL 2.734 | 248,011 tok/s | 80.83m
+5055.1s 185 [arm_a_ntp] step   2400/4000 | ntp 3.1758 | gnorm 0.226 | kv_g0/gL 2.693 | 248,004 tok/s | 81.19m
+5076.2s 186 [arm_a_ntp] step   2420/4000 | ntp 3.1978 | gnorm 0.215 | kv_g0/gL 3.152 | 248,019 tok/s | 81.54m
+5097.3s 187 [arm_a_ntp] step   2440/4000 | ntp 3.2583 | gnorm 0.223 | kv_g0/gL 2.668 | 248,033 tok/s | 81.89m
+5118.5s 188 [arm_a_ntp] step   2460/4000 | ntp 3.1318 | gnorm 0.270 | kv_g0/gL 2.972 | 248,019 tok/s | 82.24m
+5139.6s 189 [arm_a_ntp] step   2480/4000 | ntp 3.1725 | gnorm 0.209 | kv_g0/gL 3.020 | 248,038 tok/s | 82.60m
+5160.8s 190 [arm_a_ntp] step   2500/4000 | ntp 3.0735 | gnorm 0.192 | kv_g0/gL 3.082 | 248,018 tok/s | 82.95m
+5161.8s 191 [arm_a_ntp eval @ step 2500] val_ntp_loss=3.0222 | val_ppl=20.54
+5182.9s 192 [arm_a_ntp] step   2520/4000 | ntp 3.1099 | gnorm 0.241 | kv_g0/gL 2.871 | 248,059 tok/s | 83.32m
+5204.1s 193 [arm_a_ntp] step   2540/4000 | ntp 3.1777 | gnorm 0.245 | kv_g0/gL 2.757 | 248,046 tok/s | 83.67m
+5225.2s 194 [arm_a_ntp] step   2560/4000 | ntp 3.0831 | gnorm 0.266 | kv_g0/gL 3.283 | 248,019 tok/s | 84.02m
+5246.3s 195 [arm_a_ntp] step   2580/4000 | ntp 3.2885 | gnorm 0.235 | kv_g0/gL 3.031 | 248,055 tok/s | 84.38m
+5267.5s 196 [arm_a_ntp] step   2600/4000 | ntp 3.0482 | gnorm 0.278 | kv_g0/gL 2.804 | 248,045 tok/s | 84.73m
+5288.6s 197 [arm_a_ntp] step   2620/4000 | ntp 3.2078 | gnorm 0.199 | kv_g0/gL 3.441 | 248,026 tok/s | 85.08m
+5309.8s 198 [arm_a_ntp] step   2640/4000 | ntp 3.0241 | gnorm 0.253 | kv_g0/gL 2.921 | 248,045 tok/s | 85.43m
+5330.9s 199 [arm_a_ntp] step   2660/4000 | ntp 3.1039 | gnorm 0.261 | kv_g0/gL 2.242 | 248,022 tok/s | 85.78m
+5352.1s 200 [arm_a_ntp] step   2680/4000 | ntp 3.1486 | gnorm 0.184 | kv_g0/gL 2.709 | 247,996 tok/s | 86.14m
+5373.2s 201 [arm_a_ntp] step   2700/4000 | ntp 3.3465 | gnorm 0.346 | kv_g0/gL 2.890 | 247,999 tok/s | 86.49m
+5394.4s 202 [arm_a_ntp] step   2720/4000 | ntp 3.2208 | gnorm 0.213 | kv_g0/gL 2.476 | 248,006 tok/s | 86.84m
+5415.5s 203 [arm_a_ntp] step   2740/4000 | ntp 3.0690 | gnorm 0.208 | kv_g0/gL 3.323 | 248,008 tok/s | 87.19m
+5427.1s 204 [arm_a_ntp eval @ step 2750] val_ntp_loss=2.9959 | val_ppl=20.00
+5437.7s 205 [arm_a_ntp] step   2760/4000 | ntp 3.0790 | gnorm 0.227 | kv_g0/gL 3.024 | 495,969 tok/s | 87.56m
+5458.8s 206 [arm_a_ntp] step   2780/4000 | ntp 2.8360 | gnorm 0.222 | kv_g0/gL 3.114 | 248,036 tok/s | 87.92m
+5479.9s 207 [arm_a_ntp] step   2800/4000 | ntp 3.1128 | gnorm 0.258 | kv_g0/gL 3.044 | 248,022 tok/s | 88.27m
+5501.1s 208 [arm_a_ntp] step   2820/4000 | ntp 3.1004 | gnorm 0.177 | kv_g0/gL 2.522 | 248,003 tok/s | 88.62m
+5522.2s 209 [arm_a_ntp] step   2840/4000 | ntp 2.9540 | gnorm 0.189 | kv_g0/gL 2.672 | 248,043 tok/s | 88.97m
+5543.4s 210 [arm_a_ntp] step   2860/4000 | ntp 3.1497 | gnorm 0.373 | kv_g0/gL 2.727 | 247,974 tok/s | 89.33m
+5564.5s 211 [arm_a_ntp] step   2880/4000 | ntp 3.0514 | gnorm 0.288 | kv_g0/gL 3.098 | 247,992 tok/s | 89.68m
+5585.7s 212 [arm_a_ntp] step   2900/4000 | ntp 3.1694 | gnorm 0.197 | kv_g0/gL 2.916 | 247,997 tok/s | 90.03m
+5606.8s 213 [arm_a_ntp] step   2920/4000 | ntp 3.1059 | gnorm 0.211 | kv_g0/gL 3.226 | 248,021 tok/s | 90.38m
+5628.0s 214 [arm_a_ntp] step   2940/4000 | ntp 2.9625 | gnorm 0.242 | kv_g0/gL 3.078 | 248,014 tok/s | 90.74m
+5649.1s 215 [arm_a_ntp] step   2960/4000 | ntp 3.1140 | gnorm 0.206 | kv_g0/gL 2.712 | 248,019 tok/s | 91.09m
+5670.2s 216 [arm_a_ntp] step   2980/4000 | ntp 3.0958 | gnorm 0.195 | kv_g0/gL 3.089 | 248,046 tok/s | 91.44m
+5691.4s 217 [arm_a_ntp] step   3000/4000 | ntp 3.3054 | gnorm 0.231 | kv_g0/gL 2.662 | 248,050 tok/s | 91.79m
+5692.4s 218 [arm_a_ntp eval @ step 3000] val_ntp_loss=2.9665 | val_ppl=19.42
+5713.5s 219 [arm_a_ntp] step   3020/4000 | ntp 3.1608 | gnorm 0.348 | kv_g0/gL 3.107 | 248,051 tok/s | 92.16m
+5734.7s 220 [arm_a_ntp] step   3040/4000 | ntp 3.0371 | gnorm 0.276 | kv_g0/gL 3.092 | 247,985 tok/s | 92.51m
+5755.8s 221 [arm_a_ntp] step   3060/4000 | ntp 2.9936 | gnorm 0.305 | kv_g0/gL 3.579 | 247,981 tok/s | 92.87m
+5777.0s 222 [arm_a_ntp] step   3080/4000 | ntp 3.1279 | gnorm 0.224 | kv_g0/gL 3.025 | 248,000 tok/s | 93.22m
+5798.1s 223 [arm_a_ntp] step   3100/4000 | ntp 3.0110 | gnorm 0.320 | kv_g0/gL 2.683 | 248,016 tok/s | 93.57m
+5819.3s 224 [arm_a_ntp] step   3120/4000 | ntp 3.1568 | gnorm 0.221 | kv_g0/gL 3.221 | 248,007 tok/s | 93.92m
+5840.4s 225 [arm_a_ntp] step   3140/4000 | ntp 3.0711 | gnorm 0.328 | kv_g0/gL 3.102 | 248,005 tok/s | 94.28m
+5861.5s 226 [arm_a_ntp] step   3160/4000 | ntp 3.0554 | gnorm 0.187 | kv_g0/gL 2.951 | 248,034 tok/s | 94.63m
+5882.7s 227 [arm_a_ntp] step   3180/4000 | ntp 3.1538 | gnorm 0.185 | kv_g0/gL 2.974 | 248,004 tok/s | 94.98m
+5903.8s 228 [arm_a_ntp] step   3200/4000 | ntp 3.1433 | gnorm 0.266 | kv_g0/gL 2.370 | 248,012 tok/s | 95.33m
+5925.0s 229 [arm_a_ntp] step   3220/4000 | ntp 2.8797 | gnorm 0.258 | kv_g0/gL 3.476 | 247,908 tok/s | 95.69m
+5946.1s 230 [arm_a_ntp] step   3240/4000 | ntp 3.1225 | gnorm 0.311 | kv_g0/gL 2.743 | 247,985 tok/s | 96.04m
+5957.7s 231 [arm_a_ntp eval @ step 3250] val_ntp_loss=2.9461 | val_ppl=19.03
+5968.3s 232 [arm_a_ntp] step   3260/4000 | ntp 3.1153 | gnorm 0.207 | kv_g0/gL 2.863 | 495,944 tok/s | 96.41m
+5989.4s 233 [arm_a_ntp] step   3280/4000 | ntp 3.0644 | gnorm 0.320 | kv_g0/gL 3.402 | 248,017 tok/s | 96.76m
+6010.6s 234 [arm_a_ntp] step   3300/4000 | ntp 3.0716 | gnorm 0.201 | kv_g0/gL 3.305 | 248,015 tok/s | 97.11m
+6031.7s 235 [arm_a_ntp] step   3320/4000 | ntp 3.1781 | gnorm 0.263 | kv_g0/gL 2.732 | 248,012 tok/s | 97.46m
+6052.9s 236 [arm_a_ntp] step   3340/4000 | ntp 3.1799 | gnorm 0.198 | kv_g0/gL 2.614 | 248,002 tok/s | 97.82m
+6074.0s 237 [arm_a_ntp] step   3360/4000 | ntp 3.0434 | gnorm 0.366 | kv_g0/gL 3.421 | 247,999 tok/s | 98.17m
+6095.1s 238 [arm_a_ntp] step   3380/4000 | ntp 3.1024 | gnorm 0.307 | kv_g0/gL 2.574 | 247,990 tok/s | 98.52m
+6116.3s 239 [arm_a_ntp] step   3400/4000 | ntp 3.0925 | gnorm 0.218 | kv_g0/gL 3.434 | 248,032 tok/s | 98.87m
+6137.4s 240 [arm_a_ntp] step   3420/4000 | ntp 3.0819 | gnorm 0.246 | kv_g0/gL 2.979 | 248,032 tok/s | 99.23m
+6158.6s 241 [arm_a_ntp] step   3440/4000 | ntp 3.2064 | gnorm 0.421 | kv_g0/gL 2.792 | 248,015 tok/s | 99.58m
+6179.7s 242 [arm_a_ntp] step   3460/4000 | ntp 3.2753 | gnorm 0.216 | kv_g0/gL 3.126 | 248,049 tok/s | 99.93m
+6200.9s 243 [arm_a_ntp] step   3480/4000 | ntp 3.0121 | gnorm 0.312 | kv_g0/gL 3.515 | 248,042 tok/s | 100.28m
+6222.0s 244 [arm_a_ntp] step   3500/4000 | ntp 3.0680 | gnorm 0.220 | kv_g0/gL 3.748 | 247,998 tok/s | 100.64m
+6223.0s 245 [arm_a_ntp eval @ step 3500] val_ntp_loss=2.9250 | val_ppl=18.63
+6244.2s 246 [arm_a_ntp] step   3520/4000 | ntp 3.1227 | gnorm 0.364 | kv_g0/gL 2.368 | 248,048 tok/s | 101.01m
+6265.3s 247 [arm_a_ntp] step   3540/4000 | ntp 3.1955 | gnorm 0.219 | kv_g0/gL 3.350 | 248,002 tok/s | 101.36m
+6286.5s 248 [arm_a_ntp] step   3560/4000 | ntp 3.0939 | gnorm 0.183 | kv_g0/gL 2.709 | 248,032 tok/s | 101.71m
+6307.6s 249 [arm_a_ntp] step   3580/4000 | ntp 3.1135 | gnorm 0.351 | kv_g0/gL 2.988 | 247,988 tok/s | 102.06m
+6309.3s 250 [data] Switched to WSD Stage-2 annealing mix @ step 3601: climbmix:15.0%, dclm:5.0%, code:20.0%, finemath:35.0%, cosmopedia:25.0%
+6328.7s 251 [arm_a_ntp] step   3600/4000 | ntp 3.0061 | gnorm 0.261 | kv_g0/gL 3.280 | 247,992 tok/s | 102.42m
+6349.9s 252 [arm_a_ntp] step   3620/4000 | ntp 2.3051 | gnorm 0.269 | kv_g0/gL 3.089 | 247,924 tok/s | 102.77m
+6371.0s 253 [arm_a_ntp] step   3640/4000 | ntp 2.5075 | gnorm 0.215 | kv_g0/gL 3.621 | 247,931 tok/s | 103.12m
+6392.2s 254 [arm_a_ntp] step   3660/4000 | ntp 2.3485 | gnorm 0.222 | kv_g0/gL 3.474 | 247,913 tok/s | 103.47m
+6413.3s 255 [arm_a_ntp] step   3680/4000 | ntp 2.4587 | gnorm 0.211 | kv_g0/gL 3.472 | 247,933 tok/s | 103.83m
+6434.5s 256 [arm_a_ntp] step   3700/4000 | ntp 2.4289 | gnorm 0.194 | kv_g0/gL 2.819 | 247,928 tok/s | 104.18m
+6455.6s 257 [arm_a_ntp] step   3720/4000 | ntp 3.5175 | gnorm 0.451 | kv_g0/gL 3.356 | 247,938 tok/s | 104.53m
+6476.8s 258 [arm_a_ntp] step   3740/4000 | ntp 2.4561 | gnorm 0.248 | kv_g0/gL 3.757 | 247,943 tok/s | 104.88m
+6488.4s 259 [arm_a_ntp eval @ step 3750] val_ntp_loss=2.9156 | val_ppl=18.46
+6499.0s 260 [arm_a_ntp] step   3760/4000 | ntp 2.3463 | gnorm 0.288 | kv_g0/gL 3.835 | 495,754 tok/s | 105.25m
+6520.1s 261 [arm_a_ntp] step   3780/4000 | ntp 2.4452 | gnorm 0.157 | kv_g0/gL 3.326 | 247,892 tok/s | 105.60m
+6541.3s 262 [arm_a_ntp] step   3800/4000 | ntp 2.4009 | gnorm 0.186 | kv_g0/gL 3.531 | 247,952 tok/s | 105.96m
+6562.4s 263 [arm_a_ntp] step   3820/4000 | ntp 2.5498 | gnorm 0.171 | kv_g0/gL 3.074 | 247,932 tok/s | 106.31m
+6583.6s 264 [arm_a_ntp] step   3840/4000 | ntp 2.5653 | gnorm 0.171 | kv_g0/gL 2.778 | 247,933 tok/s | 106.66m
+6604.7s 265 [arm_a_ntp] step   3860/4000 | ntp 2.5312 | gnorm 0.174 | kv_g0/gL 3.849 | 247,901 tok/s | 107.01m
+6625.9s 266 [arm_a_ntp] step   3880/4000 | ntp 2.6130 | gnorm 0.177 | kv_g0/gL 3.247 | 247,941 tok/s | 107.37m
+6647.0s 267 [arm_a_ntp] step   3900/4000 | ntp 2.5224 | gnorm 0.167 | kv_g0/gL 2.431 | 247,917 tok/s | 107.72m
+6668.2s 268 [arm_a_ntp] step   3920/4000 | ntp 2.6309 | gnorm 0.258 | kv_g0/gL 3.880 | 247,931 tok/s | 108.07m
+6689.3s 269 [arm_a_ntp] step   3940/4000 | ntp 2.5144 | gnorm 0.158 | kv_g0/gL 2.958 | 247,960 tok/s | 108.42m
+6710.5s 270 [arm_a_ntp] step   3960/4000 | ntp 2.3962 | gnorm 0.171 | kv_g0/gL 2.883 | 247,934 tok/s | 108.78m
+6731.6s 271 [arm_a_ntp] step   3980/4000 | ntp 2.5155 | gnorm 0.169 | kv_g0/gL 3.095 | 247,935 tok/s | 109.13m
+6752.8s 272 [arm_a_ntp] step   4000/4000 | ntp 2.3976 | gnorm 0.177 | kv_g0/gL 3.196 | 247,907 tok/s | 109.48m
+6753.8s 273 [arm_a_ntp eval @ step 4000] val_ntp_loss=2.8708 | val_ppl=17.65
+6770.3s 274 [arm_a_ntp] Saved final checkpoint -> /kaggle/working/yam_mtp_ab/arm_a_ntp_step_004000
+6771.2s 275 [arm_a_ntp after cleanup] Device 0 HBM: 0.00 GiB in use | 0.55 GiB peak | 15.75 GiB limit
+6771.2s 276 
+6771.2s 277 ==============================================================================
+6771.2s 278 STARTING Arm B — YAM + Soft-MTP + KVShare (lambda=0.3)
+6771.2s 279 ==============================================================================
+6801.1s 280 [arm_b_mtp1 after init] Device 0 HBM: 0.17 GiB in use | 0.55 GiB peak | 15.75 GiB limit
+6863.6s 281 [arm_b_mtp1] step      0 | val_ntp_loss 10.92762 | val_ppl 55693.75
+6867.1s 282 Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+6867.1s 283 
+6867.1s 284 Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+6867.1s 285 WARNING:datasets.info:Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+6867.1s 286 
+6867.1s 287 WARNING:datasets.info:Ignoring part of dataset_info from the dataset card: The `splits` field in YAML is malformed or missing the name/num_examples/num_bytes fields
+6875.6s 288 [arm_b_mtp1] Data stream (DATA_MODE=mix, prefetch=4): climbmix:55.0%->15.0%, dclm:15.0%->5.0%, code:10.0%->20.0%, finemath:10.0%->35.0%, cosmopedia:10.0%->25.0% (WSD Stage-2 shift @ step 3601)
+9601.3s 289 [arm_b_mtp1] step      1/4000 | ntp 10.9304 | mtp 10.9319 | gnorm 168.891 | kv_g0/gL 227.816 | 96 tok/s | 45.43m (incl. JIT)
+9601.5s 290 [arm_b_mtp1 after step 1] Device 0 HBM: 0.58 GiB in use | 0.58 GiB peak | 15.75 GiB limit
+9625.7s 291 [arm_b_mtp1] step     20/4000 | ntp 10.8717 | mtp 10.9189 | gnorm 4.048 | kv_g0/gL 77.084 | 214,327 tok/s | 45.84m
+9651.5s 292 [arm_b_mtp1] step     40/4000 | ntp 10.6775 | mtp 10.9072 | gnorm 70.091 | kv_g0/gL 140.202 | 203,580 tok/s | 46.26m
+9677.2s 293 [arm_b_mtp1] step     60/4000 | ntp 10.1616 | mtp 10.8079 | gnorm 2.121 | kv_g0/gL 34.682 | 203,555 tok/s | 46.69m
+9703.0s 294 [arm_b_mtp1] step     80/4000 | ntp 9.0651 | mtp 10.3781 | gnorm 1.909 | kv_g0/gL 22.668 | 203,583 tok/s | 47.12m
+9728.7s 295 [arm_b_mtp1] step    100/4000 | ntp 7.8186 | mtp 9.2519 | gnorm 1.615 | kv_g0/gL 24.533 | 203,589 tok/s | 47.55m
+9754.5s 296 [arm_b_mtp1] step    120/4000 | ntp 7.1196 | mtp 7.8298 | gnorm 0.718 | kv_g0/gL 28.157 | 203,587 tok/s | 47.98m
+9780.2s 297 [arm_b_mtp1] step    140/4000 | ntp 6.5121 | mtp 7.1179 | gnorm 0.894 | kv_g0/gL 17.600 | 203,598 tok/s | 48.41m
+9806.0s 298 [arm_b_mtp1] step    160/4000 | ntp 6.4333 | mtp 6.9191 | gnorm 0.675 | kv_g0/gL 8.954 | 203,592 tok/s | 48.84m
+9831.8s 299 [arm_b_mtp1] step    180/4000 | ntp 6.0285 | mtp 6.4636 | gnorm 0.359 | kv_g0/gL 9.738 | 203,606 tok/s | 49.27m
+9857.5s 300 [arm_b_mtp1] step    200/4000 | ntp 6.0123 | mtp 6.4203 | gnorm 0.418 | kv_g0/gL 6.181 | 203,603 tok/s | 49.70m
+9883.3s 301 [arm_b_mtp1] step    220/4000 | ntp 5.7980 | mtp 6.1815 | gnorm 0.593 | kv_g0/gL 7.989 | 203,597 tok/s | 50.13m
+9909.0s 302 [arm_b_mtp1] step    240/4000 | ntp 5.7479 | mtp 6.1443 | gnorm 0.535 | kv_g0/gL 7.177 | 203,599 tok/s | 50.56m
+9922.9s 303 [arm_b_mtp1 eval @ step 250] val_ntp_loss=5.4516 | val_ppl=233.12
+9935.8s 304 [arm_b_mtp1] step    260/4000 | ntp 5.5417 | mtp 5.9185 | gnorm 0.545 | kv_g0/gL 6.587 | 407,163 tok/s | 51.00m
+9961.6s 305 [arm_b_mtp1] step    280/4000 | ntp 5.4062 | mtp 5.7735 | gnorm 0.430 | kv_g0/gL 6.436 | 203,599 tok/s | 51.43m
+9987.3s 306 [arm_b_mtp1] step    300/4000 | ntp 5.2286 | mtp 5.6013 | gnorm 0.385 | kv_g0/gL 7.595 | 203,613 tok/s | 51.86m
+10013.1s 307 [arm_b_mtp1] step    320/4000 | ntp 5.2655 | mtp 5.6434 | gnorm 0.488 | kv_g0/gL 6.624 | 203,593 tok/s | 52.29m
+10038.8s 308 [arm_b_mtp1] step    340/4000 | ntp 4.9892 | mtp 5.3491 | gnorm 0.407 | kv_g0/gL 6.100 | 203,601 tok/s | 52.72m
+10064.6s 309 [arm_b_mtp1] step    360/4000 | ntp 4.8796 | mtp 5.2616 | gnorm 0.508 | kv_g0/gL 7.299 | 203,588 tok/s | 53.15m
+10090.3s 310 [arm_b_mtp1] step    380/4000 | ntp 4.7226 | mtp 5.0674 | gnorm 0.416 | kv_g0/gL 5.769 | 203,594 tok/s | 53.58m
+10116.1s 311 [arm_b_mtp1] step    400/4000 | ntp 4.7697 | mtp 5.1134 | gnorm 0.400 | kv_g0/gL 4.301 | 203,588 tok/s | 54.01m
+10141.8s 312 [arm_b_mtp1] step    420/4000 | ntp 4.6749 | mtp 5.0589 | gnorm 0.433 | kv_g0/gL 7.476 | 203,610 tok/s | 54.44m
+10167.6s 313 [arm_b_mtp1] step    440/4000 | ntp 4.5932 | mtp 4.9465 | gnorm 0.394 | kv_g0/gL 4.362 | 203,576 tok/s | 54.87m
+10193.3s 314 [arm_b_mtp1] step    460/4000 | ntp 4.6536 | mtp 5.0047 | gnorm 0.364 | kv_g0/gL 4.319 | 203,585 tok/s | 55.30m
+10219.1s 315 [arm_b_mtp1] step    480/4000 | ntp 4.6819 | mtp 5.0743 | gnorm 0.346 | kv_g0/gL 5.202 | 203,568 tok/s | 55.73m
+10244.8s 316 [arm_b_mtp1] step    500/4000 | ntp 4.4086 | mtp 4.8902 | gnorm 0.439 | kv_g0/gL 4.899 | 203,599 tok/s | 56.15m
+10245.9s 317 [arm_b_mtp1 eval @ step 500] val_ntp_loss=4.4091 | val_ppl=82.20
+10271.6s 318 [arm_b_mtp1] step    520/4000 | ntp 4.4571 | mtp 4.8383 | gnorm 0.327 | kv_g0/gL 4.211 | 203,607 tok/s | 56.60m
+10297.4s 319 [arm_b_mtp1] step    540/4000 | ntp 4.2998 | mtp 4.7108 | gnorm 0.550 | kv_g0/gL 4.307 | 203,600 tok/s | 57.03m
+10323.2s 320 [arm_b_mtp1] step    560/4000 | ntp 4.3258 | mtp 4.6990 | gnorm 0.372 | kv_g0/gL 4.810 | 203,577 tok/s | 57.46m
+10348.9s 321 [arm_b_mtp1] step    580/4000 | ntp 4.2957 | mtp 4.6820 | gnorm 0.332 | kv_g0/gL 3.881 | 203,599 tok/s | 57.89m
+10374.7s 322 [arm_b_mtp1] step    600/4000 | ntp 4.2006 | mtp 4.5761 | gnorm 0.290 | kv_g0/gL 4.981 | 203,610 tok/s | 58.32m
+10400.4s 323 [arm_b_mtp1] step    620/4000 | ntp 4.0220 | mtp 4.3721 | gnorm 0.307 | kv_g0/gL 4.037 | 203,585 tok/s | 58.75m
+10426.2s 324 [arm_b_mtp1] step    640/4000 | ntp 3.8394 | mtp 4.1947 | gnorm 0.427 | kv_g0/gL 4.360 | 203,584 tok/s | 59.18m
+10451.9s 325 [arm_b_mtp1] step    660/4000 | ntp 4.1334 | mtp 4.5075 | gnorm 0.364 | kv_g0/gL 4.190 | 203,610 tok/s | 59.61m
+10477.7s 326 [arm_b_mtp1] step    680/4000 | ntp 3.5440 | mtp 3.8653 | gnorm 0.284 | kv_g0/gL 4.181 | 203,578 tok/s | 60.03m
+10503.4s 327 [arm_b_mtp1] step    700/4000 | ntp 4.0186 | mtp 4.3842 | gnorm 0.268 | kv_g0/gL 3.875 | 203,574 tok/s | 60.46m
+10529.2s 328 [arm_b_mtp1] step    720/4000 | ntp 3.9376 | mtp 4.3302 | gnorm 0.270 | kv_g0/gL 3.651 | 203,600 tok/s | 60.89m
+10554.9s 329 [arm_b_mtp1] step    740/4000 | ntp 4.1079 | mtp 4.5174 | gnorm 0.286 | kv_g0/gL 2.990 | 203,584 tok/s | 61.32m
+10568.8s 330 [arm_b_mtp1 eval @ step 750] val_ntp_loss=3.7672 | val_ppl=43.26
+10581.7s 331 [arm_b_mtp1] step    760/4000 | ntp 3.9301 | mtp 4.3323 | gnorm 0.273 | kv_g0/gL 2.731 | 407,148 tok/s | 61.77m
+10607.5s 332 [arm_b_mtp1] step    780/4000 | ntp 3.7039 | mtp 4.1386 | gnorm 0.272 | kv_g0/gL 2.769 | 203,605 tok/s | 62.20m
+10633.2s 333 [arm_b_mtp1] step    800/4000 | ntp 3.5839 | mtp 3.9725 | gnorm 0.224 | kv_g0/gL 2.958 | 203,581 tok/s | 62.63m
+10659.0s 334 [arm_b_mtp1] step    820/4000 | ntp 3.8108 | mtp 4.2511 | gnorm 0.299 | kv_g0/gL 3.100 | 203,592 tok/s | 63.06m
+10684.7s 335 [arm_b_mtp1] step    840/4000 | ntp 3.7331 | mtp 4.1568 | gnorm 0.296 | kv_g0/gL 3.066 | 203,598 tok/s | 63.49m
+10710.5s 336 [arm_b_mtp1] step    860/4000 | ntp 3.7576 | mtp 4.1718 | gnorm 0.304 | kv_g0/gL 2.952 | 203,589 tok/s | 63.92m
+10736.2s 337 [arm_b_mtp1] step    880/4000 | ntp 3.7017 | mtp 4.1298 | gnorm 0.278 | kv_g0/gL 3.039 | 203,601 tok/s | 64.34m
+10762.0s 338 [arm_b_mtp1] step    900/4000 | ntp 3.7427 | mtp 4.1511 | gnorm 0.239 | kv_g0/gL 2.633 | 203,588 tok/s | 64.77m
+10787.7s 339 [arm_b_mtp1] step    920/4000 | ntp 3.5847 | mtp 4.0048 | gnorm 0.306 | kv_g0/gL 2.571 | 203,602 tok/s | 65.20m
+10813.5s 340 [arm_b_mtp1] step    940/4000 | ntp 3.5462 | mtp 4.0333 | gnorm 0.249 | kv_g0/gL 3.039 | 203,568 tok/s | 65.63m
+10839.3s 341 [arm_b_mtp1] step    960/4000 | ntp 3.6718 | mtp 4.0738 | gnorm 0.260 | kv_g0/gL 2.683 | 203,599 tok/s | 66.06m
+10865.0s 342 [arm_b_mtp1] step    980/4000 | ntp 3.6041 | mtp 4.0088 | gnorm 0.240 | kv_g0/gL 2.658 | 203,563 tok/s | 66.49m
+10890.8s 343 [arm_b_mtp1] step   1000/4000 | ntp 3.4746 | mtp 3.9178 | gnorm 0.264 | kv_g0/gL 3.229 | 203,606 tok/s | 66.92m
+10891.8s 344 [arm_b_mtp1 eval @ step 1000] val_ntp_loss=3.4408 | val_ppl=31.21
+10917.6s 345 [arm_b_mtp1] step   1020/4000 | ntp 3.6596 | mtp 4.0917 | gnorm 0.285 | kv_g0/gL 3.147 | 203,603 tok/s | 67.37m
+10943.3s 346 [arm_b_mtp1] step   1040/4000 | ntp 3.5936 | mtp 4.0491 | gnorm 0.267 | kv_g0/gL 2.997 | 203,585 tok/s | 67.80m
+10969.1s 347 [arm_b_mtp1] step   1060/4000 | ntp 3.6381 | mtp 4.0504 | gnorm 0.320 | kv_g0/gL 2.318 | 203,612 tok/s | 68.22m
+10994.8s 348 [arm_b_mtp1] step   1080/4000 | ntp 3.5128 | mtp 3.8956 | gnorm 0.286 | kv_g0/gL 2.675 | 203,589 tok/s | 68.65m
+11020.6s 349 [arm_b_mtp1] step   1100/4000 | ntp 3.5584 | mtp 3.9328 | gnorm 0.240 | kv_g0/gL 2.740 | 203,561 tok/s | 69.08m
+11046.3s 350 [arm_b_mtp1] step   1120/4000 | ntp 3.4345 | mtp 3.8166 | gnorm 0.271 | kv_g0/gL 3.133 | 203,586 tok/s | 69.51m
+11072.1s 351 [arm_b_mtp1] step   1140/4000 | ntp 3.6627 | mtp 4.0494 | gnorm 0.252 | kv_g0/gL 2.370 | 203,572 tok/s | 69.94m
+11097.8s 352 [arm_b_mtp1] step   1160/4000 | ntp 3.5328 | mtp 3.9089 | gnorm 0.328 | kv_g0/gL 2.888 | 203,584 tok/s | 70.37m
+11123.6s 353 [arm_b_mtp1] step   1180/4000 | ntp 3.3685 | mtp 3.7685 | gnorm 0.262 | kv_g0/gL 3.140 | 203,607 tok/s | 70.80m
+11149.4s 354 [arm_b_mtp1] step   1200/4000 | ntp 3.5225 | mtp 3.8684 | gnorm 0.254 | kv_g0/gL 2.816 | 203,597 tok/s | 71.23m
+11175.1s 355 [arm_b_mtp1] step   1220/4000 | ntp 3.2723 | mtp 3.5916 | gnorm 0.255 | kv_g0/gL 3.076 | 203,589 tok/s | 71.66m
+11200.9s 356 [arm_b_mtp1] step   1240/4000 | ntp 3.4808 | mtp 3.7847 | gnorm 0.245 | kv_g0/gL 3.072 | 203,587 tok/s | 72.09m
+11214.8s 357 [arm_b_mtp1 eval @ step 1250] val_ntp_loss=3.2956 | val_ppl=26.99
+11227.6s 358 [arm_b_mtp1] step   1260/4000 | ntp 3.6765 | mtp 3.9676 | gnorm 0.248 | kv_g0/gL 3.247 | 407,058 tok/s | 72.53m
+11253.4s 359 [arm_b_mtp1] step   1280/4000 | ntp 3.3781 | mtp 3.6776 | gnorm 0.243 | kv_g0/gL 2.972 | 203,602 tok/s | 72.96m
+11279.2s 360 [arm_b_mtp1] step   1300/4000 | ntp 3.4353 | mtp 3.7353 | gnorm 0.241 | kv_g0/gL 3.122 | 203,605 tok/s | 73.39m
+11304.9s 361 [arm_b_mtp1] step   1320/4000 | ntp 3.2994 | mtp 3.5611 | gnorm 0.257 | kv_g0/gL 3.041 | 203,586 tok/s | 73.82m
+11330.7s 362 [arm_b_mtp1] step   1340/4000 | ntp 3.2104 | mtp 3.4896 | gnorm 0.216 | kv_g0/gL 3.648 | 203,572 tok/s | 74.25m
+11356.4s 363 [arm_b_mtp1] step   1360/4000 | ntp 3.2214 | mtp 3.5037 | gnorm 0.307 | kv_g0/gL 2.605 | 203,611 tok/s | 74.68m
+11382.2s 364 [arm_b_mtp1] step   1380/4000 | ntp 3.3435 | mtp 3.6328 | gnorm 0.204 | kv_g0/gL 2.921 | 203,588 tok/s | 75.11m
+11408.0s 365 [arm_b_mtp1] step   1400/4000 | ntp 3.3026 | mtp 3.5674 | gnorm 0.365 | kv_g0/gL 3.275 | 203,585 tok/s | 75.54m
+11433.7s 366 [arm_b_mtp1] step   1420/4000 | ntp 3.3710 | mtp 3.6418 | gnorm 0.214 | kv_g0/gL 2.782 | 203,586 tok/s | 75.97m
+11459.5s 367 [arm_b_mtp1] step   1440/4000 | ntp 3.3345 | mtp 3.6112 | gnorm 0.267 | kv_g0/gL 2.561 | 203,591 tok/s | 76.40m
+11485.2s 368 [arm_b_mtp1] step   1460/4000 | ntp 3.4209 | mtp 3.6892 | gnorm 0.288 | kv_g0/gL 3.276 | 203,606 tok/s | 76.83m
+11511.0s 369 [arm_b_mtp1] step   1480/4000 | ntp 3.3975 | mtp 3.6729 | gnorm 0.259 | kv_g0/gL 3.059 | 203,575 tok/s | 77.26m
+11536.7s 370 [arm_b_mtp1] step   1500/4000 | ntp 3.4530 | mtp 3.7265 | gnorm 0.257 | kv_g0/gL 2.869 | 203,593 tok/s | 77.69m
+11537.7s 371 [arm_b_mtp1 eval @ step 1500] val_ntp_loss=3.1980 | val_ppl=24.48
+11563.5s 372 [arm_b_mtp1] step   1520/4000 | ntp 3.3507 | mtp 3.6089 | gnorm 0.269 | kv_g0/gL 2.699 | 203,608 tok/s | 78.13m
+11589.2s 373 [arm_b_mtp1] step   1540/4000 | ntp 3.3966 | mtp 3.6668 | gnorm 0.259 | kv_g0/gL 2.833 | 203,606 tok/s | 78.56m
+11615.0s 374 [arm_b_mtp1] step   1560/4000 | ntp 3.2905 | mtp 3.5545 | gnorm 0.223 | kv_g0/gL 3.307 | 203,591 tok/s | 78.99m
+11640.8s 375 [arm_b_mtp1] step   1580/4000 | ntp 3.1669 | mtp 3.4346 | gnorm 0.203 | kv_g0/gL 2.600 | 203,604 tok/s | 79.42m
+11666.5s 376 [arm_b_mtp1] step   1600/4000 | ntp 3.1838 | mtp 3.4486 | gnorm 0.210 | kv_g0/gL 2.910 | 203,572 tok/s | 79.85m
+11692.3s 377 [arm_b_mtp1] step   1620/4000 | ntp 3.2336 | mtp 3.4888 | gnorm 0.236 | kv_g0/gL 3.050 | 203,586 tok/s | 80.28m
+11718.0s 378 [arm_b_mtp1] step   1640/4000 | ntp 3.4022 | mtp 3.6752 | gnorm 0.213 | kv_g0/gL 2.433 | 203,583 tok/s | 80.71m
+11743.8s 379 [arm_b_mtp1] step   1660/4000 | ntp 3.2492 | mtp 3.5221 | gnorm 0.262 | kv_g0/gL 2.980 | 203,575 tok/s | 81.14m
+11769.5s 380 [arm_b_mtp1] step   1680/4000 | ntp 3.3395 | mtp 3.6013 | gnorm 0.212 | kv_g0/gL 3.071 | 203,588 tok/s | 81.57m
+11795.3s 381 [arm_b_mtp1] step   1700/4000 | ntp 3.2752 | mtp 3.5483 | gnorm 0.213 | kv_g0/gL 3.321 | 203,592 tok/s | 82.00m
+11821.1s 382 [arm_b_mtp1] step   1720/4000 | ntp 3.4229 | mtp 3.6917 | gnorm 0.246 | kv_g0/gL 3.010 | 203,574 tok/s | 82.42m
+11846.8s 383 [arm_b_mtp1] step   1740/4000 | ntp 3.1067 | mtp 3.3544 | gnorm 0.203 | kv_g0/gL 2.594 | 203,555 tok/s | 82.85m
+11860.7s 384 [arm_b_mtp1 eval @ step 1750] val_ntp_loss=3.1327 | val_ppl=22.94
+11873.6s 385 [arm_b_mtp1] step   1760/4000 | ntp 3.3439 | mtp 3.6059 | gnorm 0.287 | kv_g0/gL 2.810 | 407,124 tok/s | 83.30m
+11899.4s 386 [arm_b_mtp1] step   1780/4000 | ntp 3.3777 | mtp 3.6448 | gnorm 0.243 | kv_g0/gL 2.827 | 203,577 tok/s | 83.73m
+11925.1s 387 [arm_b_mtp1] step   1800/4000 | ntp 3.4695 | mtp 3.7345 | gnorm 0.274 | kv_g0/gL 2.790 | 203,579 tok/s | 84.16m
+11950.9s 388 [arm_b_mtp1] step   1820/4000 | ntp 3.3664 | mtp 3.6463 | gnorm 0.240 | kv_g0/gL 2.806 | 203,612 tok/s | 84.59m
+11976.6s 389 [arm_b_mtp1] step   1840/4000 | ntp 3.2100 | mtp 3.4781 | gnorm 0.219 | kv_g0/gL 2.688 | 203,593 tok/s | 85.02m
+12002.4s 390 [arm_b_mtp1] step   1860/4000 | ntp 3.0073 | mtp 3.2583 | gnorm 0.281 | kv_g0/gL 3.231 | 203,600 tok/s | 85.45m
+12028.1s 391 [arm_b_mtp1] step   1880/4000 | ntp 3.1230 | mtp 3.3915 | gnorm 0.191 | kv_g0/gL 2.724 | 203,551 tok/s | 85.88m
+12053.9s 392 [arm_b_mtp1] step   1900/4000 | ntp 3.0439 | mtp 3.2844 | gnorm 0.558 | kv_g0/gL 3.605 | 203,586 tok/s | 86.31m
+12079.6s 393 [arm_b_mtp1] step   1920/4000 | ntp 3.2939 | mtp 3.5666 | gnorm 0.294 | kv_g0/gL 2.916 | 203,595 tok/s | 86.73m
+12105.4s 394 [arm_b_mtp1] step   1940/4000 | ntp 3.1276 | mtp 3.3740 | gnorm 0.257 | kv_g0/gL 3.076 | 203,587 tok/s | 87.16m
+12131.1s 395 [arm_b_mtp1] step   1960/4000 | ntp 3.2844 | mtp 3.5457 | gnorm 0.234 | kv_g0/gL 2.635 | 203,604 tok/s | 87.59m
+12156.9s 396 [arm_b_mtp1] step   1980/4000 | ntp 3.1900 | mtp 3.4545 | gnorm 0.299 | kv_g0/gL 2.743 | 203,601 tok/s | 88.02m
+12182.7s 397 [arm_b_mtp1] step   2000/4000 | ntp 3.0689 | mtp 3.3388 | gnorm 0.324 | kv_g0/gL 3.188 | 203,601 tok/s | 88.45m
+12183.7s 398 [arm_b_mtp1 eval @ step 2000] val_ntp_loss=3.0846 | val_ppl=21.86
+12209.4s 399 [arm_b_mtp1] step   2020/4000 | ntp 3.3500 | mtp 3.6184 | gnorm 0.214 | kv_g0/gL 2.479 | 203,619 tok/s | 88.90m
+12235.2s 400 [arm_b_mtp1] step   2040/4000 | ntp 3.2241 | mtp 3.4882 | gnorm 0.240 | kv_g0/gL 3.162 | 203,605 tok/s | 89.33m
+12261.0s 401 [arm_b_mtp1] step   2060/4000 | ntp 3.1168 | mtp 3.3648 | gnorm 0.223 | kv_g0/gL 3.150 | 203,588 tok/s | 89.76m
+12286.7s 402 [arm_b_mtp1] step   2080/4000 | ntp 3.3486 | mtp 3.6076 | gnorm 0.228 | kv_g0/gL 3.736 | 203,605 tok/s | 90.19m
+12312.5s 403 [arm_b_mtp1] step   2100/4000 | ntp 3.0915 | mtp 3.3400 | gnorm 0.340 | kv_g0/gL 3.100 | 203,589 tok/s | 90.61m
+12338.2s 404 [arm_b_mtp1] step   2120/4000 | ntp 3.2748 | mtp 3.5393 | gnorm 0.219 | kv_g0/gL 3.056 | 203,594 tok/s | 91.04m
+12364.0s 405 [arm_b_mtp1] step   2140/4000 | ntp 3.2215 | mtp 3.4765 | gnorm 0.247 | kv_g0/gL 2.982 | 203,595 tok/s | 91.47m
+12389.7s 406 [arm_b_mtp1] step   2160/4000 | ntp 3.2701 | mtp 3.5254 | gnorm 0.202 | kv_g0/gL 3.691 | 203,547 tok/s | 91.90m
+12415.5s 407 [arm_b_mtp1] step   2180/4000 | ntp 2.9612 | mtp 3.2093 | gnorm 0.378 | kv_g0/gL 3.723 | 203,601 tok/s | 92.33m
+12441.2s 408 [arm_b_mtp1] step   2200/4000 | ntp 3.1654 | mtp 3.4403 | gnorm 0.423 | kv_g0/gL 3.532 | 203,612 tok/s | 92.76m
+12467.0s 409 [arm_b_mtp1] step   2220/4000 | ntp 3.1617 | mtp 3.4205 | gnorm 0.247 | kv_g0/gL 3.003 | 203,578 tok/s | 93.19m
+12492.7s 410 [arm_b_mtp1] step   2240/4000 | ntp 3.2543 | mtp 3.5103 | gnorm 0.312 | kv_g0/gL 3.005 | 203,583 tok/s | 93.62m
+12506.7s 411 [arm_b_mtp1 eval @ step 2250] val_ntp_loss=3.0457 | val_ppl=21.03
+12519.5s 412 [arm_b_mtp1] step   2260/4000 | ntp 3.1837 | mtp 3.4416 | gnorm 0.272 | kv_g0/gL 2.864 | 407,064 tok/s | 94.07m
+12545.3s 413 [arm_b_mtp1] step   2280/4000 | ntp 3.1973 | mtp 3.4475 | gnorm 0.342 | kv_g0/gL 3.389 | 203,603 tok/s | 94.50m
+12571.0s 414 [arm_b_mtp1] step   2300/4000 | ntp 3.1470 | mtp 3.3933 | gnorm 0.207 | kv_g0/gL 2.796 | 203,572 tok/s | 94.92m
+12596.8s 415 [arm_b_mtp1] step   2320/4000 | ntp 3.2528 | mtp 3.5075 | gnorm 0.330 | kv_g0/gL 3.048 | 203,565 tok/s | 95.35m
+12622.6s 416 [arm_b_mtp1] step   2340/4000 | ntp 3.1280 | mtp 3.3872 | gnorm 0.259 | kv_g0/gL 3.132 | 203,587 tok/s | 95.78m
+12648.3s 417 [arm_b_mtp1] step   2360/4000 | ntp 3.2264 | mtp 3.4952 | gnorm 0.233 | kv_g0/gL 2.653 | 203,590 tok/s | 96.21m
+12674.1s 418 [arm_b_mtp1] step   2380/4000 | ntp 3.2546 | mtp 3.5199 | gnorm 0.223 | kv_g0/gL 2.952 | 203,582 tok/s | 96.64m
+12699.8s 419 [arm_b_mtp1] step   2400/4000 | ntp 3.1632 | mtp 3.4240 | gnorm 0.293 | kv_g0/gL 2.874 | 203,572 tok/s | 97.07m
+12725.6s 420 [arm_b_mtp1] step   2420/4000 | ntp 3.1825 | mtp 3.4336 | gnorm 0.209 | kv_g0/gL 3.150 | 203,573 tok/s | 97.50m
+12751.4s 421 [arm_b_mtp1] step   2440/4000 | ntp 3.2435 | mtp 3.5059 | gnorm 0.215 | kv_g0/gL 2.926 | 203,586 tok/s | 97.93m
+12777.1s 422 [arm_b_mtp1] step   2460/4000 | ntp 3.1211 | mtp 3.3816 | gnorm 0.249 | kv_g0/gL 3.262 | 203,575 tok/s | 98.36m
+12802.9s 423 [arm_b_mtp1] step   2480/4000 | ntp 3.1616 | mtp 3.4305 | gnorm 0.369 | kv_g0/gL 3.209 | 203,601 tok/s | 98.79m
+12828.6s 424 [arm_b_mtp1] step   2500/4000 | ntp 3.0624 | mtp 3.3108 | gnorm 0.226 | kv_g0/gL 3.137 | 203,599 tok/s | 99.22m
+12829.6s 425 [arm_b_mtp1 eval @ step 2500] val_ntp_loss=3.0088 | val_ppl=20.26
+12855.4s 426 [arm_b_mtp1] step   2520/4000 | ntp 3.0997 | mtp 3.3549 | gnorm 0.228 | kv_g0/gL 3.169 | 203,613 tok/s | 99.66m
+12881.1s 427 [arm_b_mtp1] step   2540/4000 | ntp 3.1638 | mtp 3.4183 | gnorm 0.253 | kv_g0/gL 2.760 | 203,607 tok/s | 100.09m
+12906.9s 428 [arm_b_mtp1] step   2560/4000 | ntp 3.0690 | mtp 3.3178 | gnorm 0.253 | kv_g0/gL 3.319 | 203,588 tok/s | 100.52m
+12932.6s 429 [arm_b_mtp1] step   2580/4000 | ntp 3.2737 | mtp 3.5290 | gnorm 0.287 | kv_g0/gL 3.445 | 203,616 tok/s | 100.95m
+12958.4s 430 [arm_b_mtp1] step   2600/4000 | ntp 3.0349 | mtp 3.2881 | gnorm 0.243 | kv_g0/gL 2.740 | 203,614 tok/s | 101.38m
+12984.1s 431 [arm_b_mtp1] step   2620/4000 | ntp 3.1976 | mtp 3.4454 | gnorm 0.287 | kv_g0/gL 3.657 | 203,597 tok/s | 101.81m
+13009.9s 432 [arm_b_mtp1] step   2640/4000 | ntp 3.0053 | mtp 3.2611 | gnorm 0.238 | kv_g0/gL 2.920 | 203,618 tok/s | 102.24m
+13035.7s 433 [arm_b_mtp1] step   2660/4000 | ntp 3.0922 | mtp 3.3577 | gnorm 0.284 | kv_g0/gL 2.386 | 203,592 tok/s | 102.67m
+13061.4s 434 [arm_b_mtp1] step   2680/4000 | ntp 3.1377 | mtp 3.3929 | gnorm 0.208 | kv_g0/gL 3.106 | 203,586 tok/s | 103.10m
+13087.2s 435 [arm_b_mtp1] step   2700/4000 | ntp 3.3321 | mtp 3.5919 | gnorm 0.212 | kv_g0/gL 3.005 | 203,597 tok/s | 103.53m
+13112.9s 436 [arm_b_mtp1] step   2720/4000 | ntp 3.2106 | mtp 3.4778 | gnorm 0.265 | kv_g0/gL 2.715 | 203,588 tok/s | 103.96m
+13138.7s 437 [arm_b_mtp1] step   2740/4000 | ntp 3.0575 | mtp 3.3110 | gnorm 0.211 | kv_g0/gL 3.229 | 203,582 tok/s | 104.39m
+13152.6s 438 [arm_b_mtp1 eval @ step 2750] val_ntp_loss=2.9810 | val_ppl=19.71
+13165.5s 439 [arm_b_mtp1] step   2760/4000 | ntp 3.0641 | mtp 3.3145 | gnorm 0.287 | kv_g0/gL 3.010 | 407,128 tok/s | 104.83m
+13191.2s 440 [arm_b_mtp1] step   2780/4000 | ntp 2.8229 | mtp 3.0762 | gnorm 0.319 | kv_g0/gL 3.398 | 203,601 tok/s | 105.26m
+13217.0s 441 [arm_b_mtp1] step   2800/4000 | ntp 3.0968 | mtp 3.3506 | gnorm 0.244 | kv_g0/gL 2.953 | 203,593 tok/s | 105.69m
+13242.8s 442 [arm_b_mtp1] step   2820/4000 | ntp 3.0891 | mtp 3.3501 | gnorm 0.257 | kv_g0/gL 2.608 | 203,577 tok/s | 106.12m
+13268.5s 443 [arm_b_mtp1] step   2840/4000 | ntp 2.9453 | mtp 3.2125 | gnorm 0.257 | kv_g0/gL 2.843 | 203,615 tok/s | 106.55m
+13294.3s 444 [arm_b_mtp1] step   2860/4000 | ntp 3.1332 | mtp 3.3928 | gnorm 0.219 | kv_g0/gL 2.710 | 203,566 tok/s | 106.98m
+13320.0s 445 [arm_b_mtp1] step   2880/4000 | ntp 3.0405 | mtp 3.2971 | gnorm 0.310 | kv_g0/gL 2.993 | 203,576 tok/s | 107.41m
+13345.8s 446 [arm_b_mtp1] step   2900/4000 | ntp 3.1593 | mtp 3.4221 | gnorm 0.230 | kv_g0/gL 3.065 | 203,578 tok/s | 107.84m
+13371.5s 447 [arm_b_mtp1] step   2920/4000 | ntp 3.0900 | mtp 3.3478 | gnorm 0.272 | kv_g0/gL 3.380 | 203,574 tok/s | 108.27m
+13397.3s 448 [arm_b_mtp1] step   2940/4000 | ntp 2.9462 | mtp 3.1975 | gnorm 0.243 | kv_g0/gL 3.421 | 203,594 tok/s | 108.69m
+13423.0s 449 [arm_b_mtp1] step   2960/4000 | ntp 3.1036 | mtp 3.3617 | gnorm 0.247 | kv_g0/gL 2.868 | 203,592 tok/s | 109.12m
+13448.8s 450 [arm_b_mtp1] step   2980/4000 | ntp 3.0812 | mtp 3.3469 | gnorm 0.272 | kv_g0/gL 2.975 | 203,616 tok/s | 109.55m
+13474.5s 451 [arm_b_mtp1] step   3000/4000 | ntp 3.2922 | mtp 3.5549 | gnorm 0.206 | kv_g0/gL 2.709 | 203,592 tok/s | 109.98m
+13475.6s 452 [arm_b_mtp1 eval @ step 3000] val_ntp_loss=2.9536 | val_ppl=19.17
+13501.3s 453 [arm_b_mtp1] step   3020/4000 | ntp 3.1480 | mtp 3.4014 | gnorm 0.273 | kv_g0/gL 3.333 | 203,619 tok/s | 110.43m
+13527.1s 454 [arm_b_mtp1] step   3040/4000 | ntp 3.0265 | mtp 3.2821 | gnorm 0.210 | kv_g0/gL 3.430 | 203,570 tok/s | 110.86m
+13552.8s 455 [arm_b_mtp1] step   3060/4000 | ntp 2.9837 | mtp 3.2180 | gnorm 0.273 | kv_g0/gL 3.324 | 203,578 tok/s | 111.29m
+13578.6s 456 [arm_b_mtp1] step   3080/4000 | ntp 3.1147 | mtp 3.3690 | gnorm 0.233 | kv_g0/gL 3.062 | 203,559 tok/s | 111.72m
+13604.4s 457 [arm_b_mtp1] step   3100/4000 | ntp 2.9974 | mtp 3.2563 | gnorm 0.208 | kv_g0/gL 2.981 | 203,593 tok/s | 112.15m
+13630.1s 458 [arm_b_mtp1] step   3120/4000 | ntp 3.1451 | mtp 3.4036 | gnorm 0.239 | kv_g0/gL 3.297 | 203,576 tok/s | 112.58m
+13655.9s 459 [arm_b_mtp1] step   3140/4000 | ntp 3.0591 | mtp 3.3183 | gnorm 0.238 | kv_g0/gL 2.914 | 203,578 tok/s | 113.00m
+13681.6s 460 [arm_b_mtp1] step   3160/4000 | ntp 3.0414 | mtp 3.3032 | gnorm 0.224 | kv_g0/gL 3.117 | 203,583 tok/s | 113.43m
+13707.4s 461 [arm_b_mtp1] step   3180/4000 | ntp 3.1414 | mtp 3.3996 | gnorm 0.249 | kv_g0/gL 3.192 | 203,583 tok/s | 113.86m
+13733.1s 462 [arm_b_mtp1] step   3200/4000 | ntp 3.1315 | mtp 3.3909 | gnorm 0.241 | kv_g0/gL 2.450 | 203,584 tok/s | 114.29m
+13758.9s 463 [arm_b_mtp1] step   3220/4000 | ntp 2.8733 | mtp 3.1096 | gnorm 0.233 | kv_g0/gL 3.455 | 203,530 tok/s | 114.72m
+13784.6s 464 [arm_b_mtp1] step   3240/4000 | ntp 3.1133 | mtp 3.3706 | gnorm 0.265 | kv_g0/gL 2.829 | 203,575 tok/s | 115.15m
+13798.6s 465 [arm_b_mtp1 eval @ step 3250] val_ntp_loss=2.9326 | val_ppl=18.78
+13811.4s 466 [arm_b_mtp1] step   3260/4000 | ntp 3.1049 | mtp 3.3586 | gnorm 0.263 | kv_g0/gL 2.941 | 407,113 tok/s | 115.60m
+13837.2s 467 [arm_b_mtp1] step   3280/4000 | ntp 3.0524 | mtp 3.3051 | gnorm 0.261 | kv_g0/gL 3.338 | 203,591 tok/s | 116.03m
+13862.9s 468 [arm_b_mtp1] step   3300/4000 | ntp 3.0549 | mtp 3.3030 | gnorm 0.214 | kv_g0/gL 3.069 | 203,586 tok/s | 116.46m
+13888.7s 469 [arm_b_mtp1] step   3320/4000 | ntp 3.1655 | mtp 3.4154 | gnorm 0.241 | kv_g0/gL 2.741 | 203,576 tok/s | 116.89m
+13914.4s 470 [arm_b_mtp1] step   3340/4000 | ntp 3.1672 | mtp 3.4290 | gnorm 0.212 | kv_g0/gL 2.949 | 203,591 tok/s | 117.31m
+13940.2s 471 [arm_b_mtp1] step   3360/4000 | ntp 3.0286 | mtp 3.2784 | gnorm 0.286 | kv_g0/gL 3.358 | 203,601 tok/s | 117.74m
+13966.0s 472 [arm_b_mtp1] step   3380/4000 | ntp 3.0901 | mtp 3.3459 | gnorm 0.213 | kv_g0/gL 2.850 | 203,591 tok/s | 118.17m
+13991.7s 473 [arm_b_mtp1] step   3400/4000 | ntp 3.0804 | mtp 3.3430 | gnorm 0.258 | kv_g0/gL 3.711 | 203,600 tok/s | 118.60m
+14017.5s 474 [arm_b_mtp1] step   3420/4000 | ntp 3.0725 | mtp 3.3357 | gnorm 0.347 | kv_g0/gL 3.492 | 203,598 tok/s | 119.03m
+14043.2s 475 [arm_b_mtp1] step   3440/4000 | ntp 3.1915 | mtp 3.4618 | gnorm 0.263 | kv_g0/gL 3.433 | 203,602 tok/s | 119.46m
+14069.0s 476 [arm_b_mtp1] step   3460/4000 | ntp 3.2591 | mtp 3.5242 | gnorm 0.266 | kv_g0/gL 3.290 | 203,621 tok/s | 119.89m
+14094.7s 477 [arm_b_mtp1] step   3480/4000 | ntp 2.9982 | mtp 3.2529 | gnorm 0.221 | kv_g0/gL 3.599 | 203,614 tok/s | 120.32m
+14120.5s 478 [arm_b_mtp1] step   3500/4000 | ntp 3.0542 | mtp 3.3165 | gnorm 0.352 | kv_g0/gL 3.772 | 203,594 tok/s | 120.75m
+14121.5s 479 [arm_b_mtp1 eval @ step 3500] val_ntp_loss=2.9134 | val_ppl=18.42
+14147.3s 480 [arm_b_mtp1] step   3520/4000 | ntp 3.1115 | mtp 3.3737 | gnorm 0.234 | kv_g0/gL 2.767 | 203,612 tok/s | 121.19m
+14173.0s 481 [arm_b_mtp1] step   3540/4000 | ntp 3.1847 | mtp 3.4521 | gnorm 0.234 | kv_g0/gL 3.446 | 203,577 tok/s | 121.62m
+14198.8s 482 [arm_b_mtp1] step   3560/4000 | ntp 3.0823 | mtp 3.3322 | gnorm 0.349 | kv_g0/gL 2.927 | 203,589 tok/s | 122.05m
+14224.5s 483 [arm_b_mtp1] step   3580/4000 | ntp 3.1027 | mtp 3.3635 | gnorm 0.337 | kv_g0/gL 3.384 | 203,575 tok/s | 122.48m
+14226.6s 484 [data] Switched to WSD Stage-2 annealing mix @ step 3601: climbmix:15.0%, dclm:5.0%, code:20.0%, finemath:35.0%, cosmopedia:25.0%
+14250.3s 485 [arm_b_mtp1] step   3600/4000 | ntp 2.9936 | mtp 3.2487 | gnorm 0.386 | kv_g0/gL 3.241 | 203,570 tok/s | 122.91m
+14276.0s 486 [arm_b_mtp1] step   3620/4000 | ntp 2.2859 | mtp 2.5117 | gnorm 0.224 | kv_g0/gL 3.300 | 203,536 tok/s | 123.34m
+14301.8s 487 [arm_b_mtp1] step   3640/4000 | ntp 2.4952 | mtp 2.7622 | gnorm 0.227 | kv_g0/gL 3.877 | 203,549 tok/s | 123.77m
+14327.6s 488 [arm_b_mtp1] step   3660/4000 | ntp 2.3391 | mtp 2.5816 | gnorm 0.249 | kv_g0/gL 3.501 | 203,539 tok/s | 124.20m
+14353.3s 489 [arm_b_mtp1] step   3680/4000 | ntp 2.4477 | mtp 2.7138 | gnorm 0.224 | kv_g0/gL 3.717 | 203,515 tok/s | 124.63m
+14379.1s 490 [arm_b_mtp1] step   3700/4000 | ntp 2.4155 | mtp 2.6762 | gnorm 0.188 | kv_g0/gL 3.181 | 203,555 tok/s | 125.06m
+14404.9s 491 [arm_b_mtp1] step   3720/4000 | ntp 3.5084 | mtp 3.6900 | gnorm 0.495 | kv_g0/gL 3.328 | 203,548 tok/s | 125.49m
+14430.6s 492 [arm_b_mtp1] step   3740/4000 | ntp 2.4428 | mtp 2.6874 | gnorm 0.218 | kv_g0/gL 3.629 | 203,546 tok/s | 125.92m
+14444.5s 493 [arm_b_mtp1 eval @ step 3750] val_ntp_loss=2.9024 | val_ppl=18.22
+14457.4s 494 [arm_b_mtp1] step   3760/4000 | ntp 2.3334 | mtp 2.5892 | gnorm 0.220 | kv_g0/gL 3.620 | 406,987 tok/s | 126.36m
+14483.2s 495 [arm_b_mtp1] step   3780/4000 | ntp 2.4340 | mtp 2.7102 | gnorm 0.189 | kv_g0/gL 3.570 | 203,511 tok/s | 126.79m
+14508.9s 496 [arm_b_mtp1] step   3800/4000 | ntp 2.3876 | mtp 2.6342 | gnorm 0.214 | kv_g0/gL 3.618 | 203,557 tok/s | 127.22m
+14534.7s 497 [arm_b_mtp1] step   3820/4000 | ntp 2.5389 | mtp 2.8076 | gnorm 0.172 | kv_g0/gL 3.372 | 203,551 tok/s | 127.65m
+14560.4s 498 [arm_b_mtp1] step   3840/4000 | ntp 2.5496 | mtp 2.8010 | gnorm 0.174 | kv_g0/gL 3.258 | 203,538 tok/s | 128.08m
+14586.2s 499 [arm_b_mtp1] step   3860/4000 | ntp 2.5185 | mtp 2.7791 | gnorm 0.203 | kv_g0/gL 4.100 | 203,524 tok/s | 128.51m
+14612.0s 500 [arm_b_mtp1] step   3880/4000 | ntp 2.6001 | mtp 2.8597 | gnorm 0.168 | kv_g0/gL 3.525 | 203,551 tok/s | 128.94m
+14637.7s 501 [arm_b_mtp1] step   3900/4000 | ntp 2.5097 | mtp 2.7954 | gnorm 0.191 | kv_g0/gL 2.822 | 203,525 tok/s | 129.37m
+14663.5s 502 [arm_b_mtp1] step   3920/4000 | ntp 2.6162 | mtp 2.8679 | gnorm 0.285 | kv_g0/gL 4.271 | 203,541 tok/s | 129.80m
+14689.3s 503 [arm_b_mtp1] step   3940/4000 | ntp 2.5030 | mtp 2.7661 | gnorm 0.164 | kv_g0/gL 3.208 | 203,551 tok/s | 130.23m
+14715.0s 504 [arm_b_mtp1] step   3960/4000 | ntp 2.3832 | mtp 2.6468 | gnorm 0.192 | kv_g0/gL 3.263 | 203,533 tok/s | 130.66m
+14740.8s 505 [arm_b_mtp1] step   3980/4000 | ntp 2.5025 | mtp 2.7620 | gnorm 0.166 | kv_g0/gL 3.451 | 203,527 tok/s | 131.09m
+14766.5s 506 [arm_b_mtp1] step   4000/4000 | ntp 2.3913 | mtp 2.6435 | gnorm 0.186 | kv_g0/gL 3.843 | 203,522 tok/s | 131.52m
+14767.6s 507 [arm_b_mtp1 eval @ step 4000] val_ntp_loss=2.8586 | val_ppl=17.44
+14783.6s 508 [arm_b_mtp1] Saved final checkpoint -> /kaggle/working/yam_mtp_ab/arm_b_mtp1_step_004000
+14784.5s 509 [arm_b_mtp1 after cleanup] Device 0 HBM: 0.00 GiB in use | 0.58 GiB peak | 15.75 GiB limit
+14784.7s 510 
+14784.7s 511 ################################################################################
+14784.7s 512 YAM PARALLEL MTP-1 A/B TEST RESULTS (Soft-MTP + KVShare)
+14784.7s 513 ################################################################################
+14784.7s 514 Preset / Data          : small_150m | DATA_MODE=mix | lambda=0.3 | soft=True | kv_share=True
+14784.7s 515 Step-0 Parity Check    : |ArmB - ArmA| = 0.00e+00 (should be ~0)
+14784.7s 516 --------------------------------------------------------------------------------
+14784.7s 517 Metric                           |    Arm A (NTP) |  Arm B (MTP-1) |  Delta (B-A)
+14784.7s 518 --------------------------------------------------------------------------------
+14784.7s 519 Steps completed                  |          4,000 |          4,000 |           +0
+14784.7s 520 Tokens seen                      |  1,048,576,000 |  1,048,576,000 |           +0
+14784.7s 521 Final val NTP loss (nats)        |         2.8708 |         2.8586 |      -0.0122
+14784.7s 522 Best  val NTP loss (nats)        |         2.8708 |         2.8586 |      -0.0122
+14784.7s 523 Final val NTP PPL                |          17.65 |          17.44 |        -0.21
+14784.7s 524 Val NTP @ 109.50m (matched time) |         2.8708 |         2.9561 |      +0.0853
+14784.7s 525 Train NTP tail avg (last 20%)    |         2.8119 |         2.7996 |      -0.0123
+14784.7s 526 Steady-state throughput (tok/s)  |        248,021 |        203,589 |       +21.8% time
+14784.7s 527 Total arm wall-clock (min)       |         109.50 |         131.53 |       +22.03
+14784.7s 528 Recurrence kv_g0/gL (mean/max)   |   5.84/228.09  |   6.18/227.82  |
+14784.7s 529 Arm B final aux MTP-1 loss       |            n/a |         2.6435 |
+14784.7s 530 --------------------------------------------------------------------------------
+14784.7s 531 VERDICT: MIXED: Soft-MTP + KVShare improves per-step NTP loss, but step-time overhead offsets it on matched-wall-clock.
+14784.7s 532 ################################################################################
+14784.7s 533 Saved full A/B metrics -> /kaggle/working/yam_mtp_ab/ab_results.json
+14788.0s 534 Fatal Python error: PyGILState_Release: thread state 0x7a1051818550 must be current when releasing
+14788.0s 535 Python runtime state: finalizing (tstate=0x00007a2c9762d3b0)
+14788.0s 536 
+14788.0s 537 Thread 0x00007a2c96ceb340 (most recent call first):
+14788.0s 538 <no Python frame>
+14788.0s 539 
+14788.0s 540 Extension modules: zmq.backend.cython._zmq, tornado.speedups, msgpack._cmsgpack, psutil._psutil_linux, _pydevd_bundle.pydevd_cython, _pydevd_sys_monitoring_cython, _pydevd_sys_monitoring._pydevd_sys_monitoring_cython, numpy._core._multiarray_umath, numpy.linalg._umath_linalg, jaxlib.cpu_feature_guard, numpy.random._common, numpy.random.bit_generator, numpy.random._bounded_integers, numpy.random._pcg64, numpy.random._generator, numpy.random._mt19937, numpy.random._philox, numpy.random._sfc64, numpy.random.mtrand, yaml._yaml, pyarrow.lib, _cyutility, pandas._libs._cyutility, pandas._libs.tslibs.ccalendar, pandas._libs.tslibs.np_datetime, pandas._libs.tslibs.dtypes, pandas._libs.tslibs.base, pandas._libs.tslibs.nattype, pandas._libs.tslibs.timezones, pandas._libs.properties, pandas._libs.tslibs.fields, pandas._libs.tslibs.timedeltas, pandas._libs.tslibs.tzconversion, pandas._libs.tslibs.timestamps, pandas._libs.tslibs.offsets, pandas._libs.tslibs.strptime, pandas._libs.tslibs.parsing, pandas._libs.tslibs.conversion, pandas._libs.tslibs.period, pandas._libs.tslibs.vectorized, pandas._libs.ops_dispatch, pandas._libs.missing, pandas._libs.hashtable, pandas._libs.algos, pandas._libs.interval, pandas._libs.lib, pyarrow._compute, pandas._libs.ops, pandas._libs.groupby, pandas._libs.hashing, pandas._libs.arrays, pandas._libs.tslib, pandas._libs.sparse, pandas._libs.internals, pandas._libs.index, pandas._libs.writers, pandas._libs.join, pandas._libs.indexing, pandas._libs.window.aggregations, pandas._libs.window.indexers, pandas._libs.reshape, pandas._libs._ujson, pandas._libs.parsers, pandas._libs.testing, pyarrow._acero, pyarrow._fs, pyarrow._csv, pyarrow._json, pyarrow._substrait, pyarrow._dataset, pyarrow._dataset_orc, pyarrow._parquet, pyarrow._azurefs, pyarrow._hdfs, pyarrow._gcsfs, pyarrow._s3fs, pyarrow._parquet_encryption, pyarrow._dataset_parquet_encryption, pyarrow._dataset_parquet, xxhash._xxhash, charset_normalizer.md, charset_normalizer.cd, simplejson._speedups, requests.packages.charset_normalizer.md, requests.packages.chardet.md, requests.packages.charset_normalizer.cd, requests.packages.chardet.cd, multidict._multidict, yarl._quoting_c, propcache._helpers_c, aiohttp._http_writer, aiohttp._http_parser, aiohttp._websocket.mask, aiohttp._websocket.reader_c, frozenlist._frozenlist, scipy._cyutility, scipy._lib._ccallback_c, scipy.sparse._sparsetools, _csparsetools, scipy.sparse._csparsetools, scipy.io.matlab._mio_utils, scipy.io.matlab._streams, scipy.io.matlab._mio5_utils, torch._C, torch._C._dynamo.autograd_compiler, torch._C._dynamo.eval_frame, torch._C._dynamo.guards, torch._C._dynamo.utils, torch._C._fft, torch._C._linalg, torch._C._nested, torch._C._nn, torch._C._sparse, torch._C._special, uvloop.loop, google._upb._message, PIL._imaging, kiwisolver._cext (total: 118)
+14788.0s 541 https://symbolize.stripped_domain/r/?trace=7a2c96e7069c,7a2c96e1bd6f,7a2c971732da,7a2c971300d0,7a2bb6eaaa30,7a2bb6f1e684,7a2bb31d5687&map=
+14788.0s 542 *** SIGABRT received by PID 73 (TID 1387) on cpu 184 from PID 73; stack trace: ***
+14788.0s 543 PC: @     0x7a2c96e7069c  (unknown)  (unknown)
+14788.0s 544 @     0x7a2b9edb47e5       1904  (unknown)
+14788.0s 545 @     0x7a2c96e1bd70       1840  (unknown)
+14788.0s 546 @     0x7a2c971732db        256  _Py_FatalErrorFormat
+14788.0s 547 @     0x7a2c971300d1         32  PyGILState_Release.cold
+14788.0s 548 @     0x7a2bb6eaaa31        128  arrow::py::PyReadableFile::Read()
+14788.0s 549 @     0x7a2bb6f1e685        128  arrow::py::PyReadableFile::ReadAt()
+14788.0s 550 @     0x7a2bb31d5688  (unknown)  arrow::io::RandomAccessFile::ReadAt()
+14788.0s 551 https://symbolize.stripped_domain/r/?trace=7a2c96e7069c,7a2b9edb47e4,7a2c96e1bd6f,7a2c971732da,7a2c971300d0,7a2bb6eaaa30,7a2bb6f1e684,7a2bb31d5687&map=
+14788.0s 552 E1201 09:55:05.106614    1387 coredump_hook.cc:301] RAW: Remote crash data gathering hook invoked.
+14788.0s 553 E1201 09:55:05.106625    1387 client.cc:270] RAW: Coroner client retries enabled, will retry for up to 30 sec.
+14788.0s 554 E1201 09:55:05.106628    1387 coredump_hook.cc:396] RAW: Sending fingerprint to remote end.
+14788.0s 555 E1201 09:55:05.106645    1387 coredump_hook.cc:405] RAW: Cannot send fingerprint to Coroner: [NOT_FOUND] stat failed on crash reporting socket /var/google/services/logmanagerd/remote_coredump.socket (Is the listener running?): No such file or directory
+14788.0s 556 E1201 09:55:05.106650    1387 coredump_hook.cc:457] RAW: Dumping core locally.
+14802.0s 557 [NbConvertApp] Converting notebook __notebook__.ipynb to notebook
+14802.3s 558 [NbConvertApp] Writing 884879 bytes to __notebook__.ipynb
+14804.8s 559 [NbConvertApp] Converting notebook __notebook__.ipynb to html
+14809.2s 560 [NbConvertApp] WARNING | Alternative text is missing on 1 image(s).
+14809.8s 561 [NbConvertApp] Support files will be in __results___files/
+14809.8s 562 [NbConvertApp] Making directory __results___files
+14809.8s 563 [NbConvertApp] Writing 1630446 bytes to __results__.html
