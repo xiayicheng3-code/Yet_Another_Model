@@ -60,6 +60,7 @@ Full preset (`YAMConfig.default_800m()`): **~408M dense SwiGLU backbone + ~399M 
 - `scripts/train_kaggle_tpu.py` — Ready-to-run Kaggle TPU v5e-8 CLI training script with resume & session-limit checkpointing
 - `scripts/generate_demo.py` — JIT-compiled FlashTPA single-token autoregressive decoding demo
 - `tests/` — Causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, unified HF/Kaggle streaming mixer & WSD Stage-2 prefetching (`test_data.py`), and standalone notebook execution tests
+- `experiments/` — Logged Kaggle TPU v5e-8 ablation runs & analysis reports (starting with [`mtp_ab_small_150m_20261201/`](experiments/mtp_ab_small_150m_20261201/README.md))
 
 ---
 
