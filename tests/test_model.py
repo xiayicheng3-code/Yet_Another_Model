@@ -147,6 +147,7 @@ def test_splash_backend_matches_online_einsum_fwd_and_bwd():
       d_model=128,
       n_layers=2,
       n_blocks=2,  # 1 recurrent block (1L) + 1 coda block (1L)
+      use_mamba3_first_layer=False,  # Minimal 1L/block Splash kernel check
       n_heads=4,
       n_kv_heads=1,
       head_dim=128,
@@ -195,13 +196,15 @@ def test_default_800m_parameter_count_and_hbm_budget():
   counts = count_parameters(shapes)
   hbm = estimate_hbm_bytes(cfg, batch_size_per_device=8, n_devices=8)
 
-  assert 390_000_000 < counts["backbone_total"] < 425_000_000
+  assert 410_000_000 < counts["backbone_total"] < 430_000_000
   assert 385_000_000 < counts["tn_gram"] < 415_000_000
-  assert 785_000_000 < counts["total"] < 835_000_000
-  assert hbm["kv_compression_ratio"] > 6.5
+  assert 805_000_000 < counts["total"] < 835_000_000
+  assert hbm["tpa_kv_floats_per_tok"] == 3072.0
+  assert abs(hbm["kv_compression_ratio"] - 8.0) < 1e-6
+  assert 0.0 < hbm["mamba3_ssm_state_mb_per_seq"] < 5.0
   assert hbm["chunked_ce_peak_gib"] < 0.5
   assert hbm["sharded_grad_accum_fp32_gib"] < 0.5
-  assert hbm["estimated_total_before_chunk_acts_gib"] < 7.5  # Plenty of room in 15.75 GiB v5e
+  assert hbm["estimated_total_before_chunk_acts_gib"] < 7.0  # Plenty of room in 15.75 GiB v5e
 
   # Verify smaller scaling-ladder presets build cleanly via from_preset
   c150 = YAMConfig.from_preset("small_150m")
@@ -365,3 +368,55 @@ def test_masked_block_attn_res_and_depth_invariant_layer_scan():
   assert abs(lines_24 - lines_12) / float(lines_12) < 0.03, (
       f"Expected O(1)-depth StableHLO from lax.scan, got 12L={lines_12} vs 24L={lines_24}"
   )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_mamba3_first_layer": False},
+        {"use_mamba3_first_layer": True, "mamba3_mimo_rank": 1, "mamba3_chunk_size": 8},
+    ],
+)
+def test_mamba3_ablation_modes_pure_attention_and_siso(overrides: dict):
+  """Verify both pure-Attention fallback (False) and Mamba-3 SISO (R=1) match decode & autodiff."""
+  cfg = YAMConfig.tiny_for_test(dtype_str="float32", **overrides)
+  cfg_ref = YAMConfig.tiny_for_test(dtype_str="float32", use_custom_vjp_scan=False, **overrides)
+  model = YAMModel(cfg)
+  model_ref = YAMModel(cfg_ref)
+
+  bsz = 2
+  tokens = jax.random.randint(jax.random.PRNGKey(81), (bsz, cfg.seq_len), 0, cfg.vocab_size)
+  targets = jax.random.randint(jax.random.PRNGKey(82), (bsz, cfg.seq_len), 0, cfg.vocab_size)
+  params = _activate_zero_init_params(model.init(jax.random.PRNGKey(83), tokens)["params"])
+
+  if overrides["use_mamba3_first_layer"]:
+    assert "mamba_layers" in params["trunk"] and "mamba_layers" in params["coda"]
+  else:
+    assert "mamba_layers" not in params["trunk"] and "mamba_layers" not in params["coda"]
+
+  # 1. Exact chunked training forward == single-token decode
+  logits_chunk = model.apply({"params": params}, tokens)
+  cache = init_decode_cache(bsz, cfg.seq_len, cfg)
+  step_fn = jax.jit(lambda p, tok, c: decode_step(p, tok, c, cfg))
+  steps = []
+  for t in range(cfg.seq_len):
+    l_t, cache = step_fn(params, tokens[:, t : t + 1], cache)
+    steps.append(l_t)
+  logits_dec = jnp.concatenate(steps, axis=1)
+  assert float(jnp.max(jnp.abs(logits_chunk - logits_dec))) < 2e-5
+
+  # 2. Exact custom VJP == reference autodiff on every leaf
+  def loss_fn(m, p):
+    logits = m.apply({"params": p}, tokens)
+    lp = jax.nn.log_softmax(logits, axis=-1)
+    return -jnp.mean(jnp.take_along_axis(lp, targets[..., None], axis=-1)[..., 0])
+
+  l_ref, g_ref = jax.jit(jax.value_and_grad(lambda p: loss_fn(model_ref, p)))(params)
+  l_vjp, g_vjp, _ = jax.jit(lambda p: value_and_grad_with_kv_diag(p, tokens, targets, cfg))(params)
+  assert abs(float(l_ref - l_vjp)) < 1e-6
+  for (path, gr), (_, gv) in zip(
+      jax.tree_util.tree_leaves_with_path(g_ref),
+      jax.tree_util.tree_leaves_with_path(g_vjp),
+  ):
+    rel = float(jnp.linalg.norm(gr - gv)) / (float(jnp.linalg.norm(gr)) + 1e-6)
+    assert rel < 1e-4, f"Mode {overrides} grad mismatch at {path}: rel={rel}"

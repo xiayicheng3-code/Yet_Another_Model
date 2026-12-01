@@ -30,6 +30,8 @@ def test_kaggle_notebook_structure_and_end_to_end_execution():
       "VOCAB_SIZE = 50_304",
       "SEQ_LEN = 2048",
       "CHUNK_SIZE = 128",
+      "USE_MAMBA3_FIRST_LAYER = True",
+      "MAMBA3_MIMO_RANK = 4",
       "TPA_RANK_K = 8",
       "TPA_RANK_V = 8",
       "TN_GRAM_RANK = 1536",

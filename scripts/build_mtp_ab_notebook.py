@@ -92,9 +92,9 @@ CELL_0_AB_HYPERPARAMS = '''\
 
 # Scaling ladder preset (default "small_150m" fits BOTH arms in ~1.5-3h on TPU v5e-8):
 #   "tiny"        -> ~0.7M   (~25s CPU/TPU A/B smoke check)
-#   "small_150m"  -> ~136M   (recommended Option-2 ablation rung: 4,000 steps = ~1.05B tok/arm)
-#   "medium_400m" -> ~391M   (mid-scale A/B; reduce TOTAL_STEPS to fit 1 Kaggle 9h session)
-#   "full_800m"   -> ~807M   (full target scale; set MAX_ARM_MINUTES <= 240 for 1 session)
+#   "small_150m"  -> ~138M   (recommended Option-2 ablation rung: 4,000 steps = ~1.05B tok/arm)
+#   "medium_400m" -> ~396M   (mid-scale A/B; reduce TOTAL_STEPS to fit 1 Kaggle 9h session)
+#   "full_800m"   -> ~820M   (full target scale; set MAX_ARM_MINUTES <= 240 for 1 session)
 #   "custom"      -> uses the raw values below untouched
 MODEL_PRESET = "small_150m"
 QUICK_TINY_TEST = False
@@ -116,6 +116,16 @@ D_MODEL = 1024
 N_LAYERS = 24
 N_BLOCKS = 8
 DROP_LAST_BLOCK_FROM_KV = True
+
+USE_MAMBA3_FIRST_LAYER = True   # Layer 0 of each AttnRes block = Mamba-3 MIMO (arXiv:2603.15569)
+MAMBA3_D_STATE = 64             # SSM state dim N
+MAMBA3_EXPAND = 2               # d_inner = expand * d_model
+MAMBA3_HEADDIM = 64             # Per-head feature dim P
+MAMBA3_NGROUPS = 1              # Shared B/C groups (MVA)
+MAMBA3_MIMO_RANK = 4            # R=4 MIMO (set 1 for SISO)
+MAMBA3_ROPE_FRACTION = 0.5      # Complex-valued state transition via data-dependent RoPE
+MAMBA3_CHUNK_SIZE = 32          # SSD sub-chunk C (32 * R=4 = 128 TPU v5e MXU tile)
+MAMBA3_OUTPROJ_NORM = True      # Pre-gate headwise RMSNorm for hybrid long-context stability
 
 N_HEADS = 16
 N_KV_HEADS = 4
@@ -246,6 +256,9 @@ if _active_preset == "tiny":
   D_MODEL = 64
   N_LAYERS = 6
   N_BLOCKS = 3
+  MAMBA3_D_STATE = 16
+  MAMBA3_HEADDIM = 16
+  MAMBA3_CHUNK_SIZE = 4
   N_HEADS = 4
   N_KV_HEADS = 2
   HEAD_DIM = 16
@@ -394,6 +407,15 @@ cfg_arm_a = YAMConfig(
     n_layers=N_LAYERS,
     n_blocks=N_BLOCKS,
     drop_last_block_from_kv=DROP_LAST_BLOCK_FROM_KV,
+    use_mamba3_first_layer=USE_MAMBA3_FIRST_LAYER,
+    mamba3_d_state=MAMBA3_D_STATE,
+    mamba3_expand=MAMBA3_EXPAND,
+    mamba3_headdim=MAMBA3_HEADDIM,
+    mamba3_ngroups=MAMBA3_NGROUPS,
+    mamba3_mimo_rank=MAMBA3_MIMO_RANK,
+    mamba3_rope_fraction=MAMBA3_ROPE_FRACTION,
+    mamba3_chunk_size=MAMBA3_CHUNK_SIZE,
+    mamba3_outproj_norm=MAMBA3_OUTPROJ_NORM,
     n_heads=N_HEADS,
     n_kv_heads=N_KV_HEADS,
     head_dim=HEAD_DIM,
@@ -507,7 +529,14 @@ def _audit_arm(label: str, cfg: YAMConfig):
   print(
       f"  Est. HBM/chip before chunk acts ({jax.device_count()} dev, B/dev={train_cfg.batch_size_per_device}): "
       f"{hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB "
-      f"(KV compression: {hbm['kv_compression_ratio']:.2f}x)"
+      f"(KV compression: {hbm['kv_compression_ratio']:.2f}x"
+      + (
+          f", Mamba-3 {cfg.n_mamba_layers}M+{cfg.n_attn_layers}A, "
+          f"SSM state: {hbm['mamba3_ssm_state_mb_per_seq']:.2f} MiB/seq"
+          if cfg.use_mamba3_first_layer
+          else ""
+      )
+      + ")"
   )
   return counts, hbm
 
@@ -950,6 +979,7 @@ def build_mtp_ab_notebook() -> dict:
   tn_gram_body = _strip_yam_imports((YAM_DIR / "tn_gram.py").read_text())
   tpa_kv_body = _strip_yam_imports((YAM_DIR / "tpa_kv.py").read_text())
   attention_body = _strip_yam_imports((YAM_DIR / "attention.py").read_text())
+  mamba3_body = _strip_yam_imports((YAM_DIR / "mamba3.py").read_text())
   model_body = _strip_yam_imports((YAM_DIR / "model.py").read_text())
   optim_body = _strip_yam_imports((YAM_DIR / "optim.py").read_text())
   train_body = _strip_yam_imports((YAM_DIR / "train.py").read_text())
@@ -961,7 +991,8 @@ def build_mtp_ab_notebook() -> dict:
       _md_cell(
           "## Yet Another Model (YAM) — Single-Run Parallel Soft-MTP + KVShare A/B Test (Kaggle TPU v5e-8)\n\n"
           "Hit **Run All** after editing **Cell 1** above. This self-contained notebook executes both arms "
-          "back-to-back with identical shared-backbone initialization, identical token batches (via the unified "
+          "back-to-back with identical shared-backbone initialization (hybrid **Mamba-3 MIMO** Layer 0 per block + "
+          "Joint-Softmax GQA + Unified TPA KV), identical token batches (via the unified "
           "HF Hub + Kaggle Hub `DATA_MODE = \"mix\"` streaming pipeline with WSD Stage-2 annealing & deterministic "
           "1-thread background prefetching), and identical zero-leakage held-out NTP validation batches:\n"
           "- **Arm A:** Baseline YAM (pure Next-Token Prediction)\n"
@@ -1004,6 +1035,13 @@ def build_mtp_ab_notebook() -> dict:
           "# =============================================================================\n"
           + attention_body,
           "cell-06-attention",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 6b: Mamba-3 MIMO Sequence Mixer (arXiv:2603.15569, Layer 0 per Block)\n"
+          "# =============================================================================\n"
+          + mamba3_body,
+          "cell-06b-mamba3",
       ),
       _code_cell(
           "# =============================================================================\n"

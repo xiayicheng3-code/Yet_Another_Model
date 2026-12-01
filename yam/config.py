@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Literal
 
 import jax.numpy as jnp
@@ -12,9 +13,10 @@ import jax.numpy as jnp
 class YAMConfig:
   """Architecture configuration for YAM.
 
-  Default configuration targets ~408M dense backbone + ~399M TN-gram (~807M total)
+  Default configuration targets ~421M dense hybrid backbone + ~399M TN-gram (~820M total)
   with GPT-2 padded vocabulary (50,304) and T=2048 (16 chunks of 128) for
-  Kaggle TPU v5e-8.
+  Kaggle TPU v5e-8. By default, the first layer of each AttnRes block uses Mamba-3 MIMO
+  (arXiv:2603.15569) while the remaining layers use Joint-Softmax GQA + Unified TPA KV.
   """
 
   # Vocabulary and sequence geometry
@@ -29,6 +31,24 @@ class YAMConfig:
   n_blocks: int = 8
   drop_last_block_from_kv: bool = True
 
+  # Hybrid Mamba-3 first-layer-per-block (Lahoti, Dao, Gu et al., arXiv:2603.15569)
+  # Replaces layer 0 of each AttnRes block (l_idx % layers_per_block == 0) with a Mamba-3
+  # SSM mixer (exponential-trapezoidal discretization + complex RoPE state + MIMO rank R +
+  # pre-gate headwise RMSNorm for hybrid long-context stability).
+  use_mamba3_first_layer: bool = True
+  mamba3_d_state: int = 64  # Paper: MIMO N=64 matches Mamba-2 N=128 at 2x smaller state
+  mamba3_expand: int = 2  # d_inner = expand * d_model
+  mamba3_headdim: int = 64  # Per-head feature dim P (nheads = d_inner // headdim)
+  mamba3_ngroups: int = 1  # Shared B/C groups (MVA head structure)
+  mamba3_mimo_rank: int = 4  # R=4 MIMO (set 1 for SISO)
+  mamba3_rope_fraction: float = 0.5  # Fraction of d_state rotated by complex phase (0.5 or 1.0)
+  mamba3_chunk_size: int = 32  # SSD sub-chunk C (32 * R=4 = 128 TPU MXU tile)
+  mamba3_outproj_norm: bool = True  # Paper Sec. 3.4: pre-gate headwise RMSNorm for hybrids
+  mamba3_dt_min: float = 0.001
+  mamba3_dt_max: float = 0.1
+  mamba3_dt_init_floor: float = 1e-4
+  mamba3_a_floor: float = 1e-4
+
   # Per-layer GQA + Joint Softmax (Local SWA-128 + Global <= t-128)
   n_heads: int = 16
   n_kv_heads: int = 4
@@ -41,7 +61,7 @@ class YAMConfig:
   # Dense SwiGLU FFN
   d_ff: int = 3072
 
-  # Unified Global TPA KV Writer (varying AttnRes mix per rank -> per-layer GQA)
+  # Unified Global TPA KV Writer (varying AttnRes mix per rank -> per-attention-layer GQA)
   tpa_rank_k: int = 8
   tpa_rank_v: int = 8
   attnres_kv_noise_std: float = 0.1  # Scaled by 1/sqrt(d_model) so logit std ~0.1
@@ -91,6 +111,31 @@ class YAMConfig:
       )
     if self.drop_last_block_from_kv and self.n_blocks < 2:
       raise ValueError("drop_last_block_from_kv=True requires n_blocks >= 2")
+    if self.use_mamba3_first_layer:
+      if self.layers_per_block < 2:
+        raise ValueError(
+            "use_mamba3_first_layer=True requires layers_per_block >= 2 so each block retains "
+            "at least one Attention layer (including Layer L-1 for KVShare MTP)."
+        )
+      if self.mamba3_d_inner % self.mamba3_headdim != 0:
+        raise ValueError(
+            f"mamba3_d_inner ({self.mamba3_d_inner}) must be divisible by "
+            f"mamba3_headdim ({self.mamba3_headdim})"
+        )
+      if self.mamba3_nheads % self.mamba3_ngroups != 0:
+        raise ValueError(
+            f"mamba3_nheads ({self.mamba3_nheads}) must be divisible by "
+            f"mamba3_ngroups ({self.mamba3_ngroups})"
+        )
+      if self.mamba3_mimo_rank < 1:
+        raise ValueError(f"mamba3_mimo_rank must be >= 1, got {self.mamba3_mimo_rank}")
+      if self.mamba3_d_state < 2 or self.mamba3_num_rope_angles < 1:
+        raise ValueError(
+            f"mamba3_d_state ({self.mamba3_d_state}) and mamba3_rope_fraction "
+            f"({self.mamba3_rope_fraction}) must yield >= 1 rotary pair"
+        )
+      if self.mamba3_chunk_size < 1:
+        raise ValueError(f"mamba3_chunk_size must be >= 1, got {self.mamba3_chunk_size}")
     if self.use_tn_gram and self.tn_gram_max_order < 2:
       raise ValueError("tn_gram_max_order must be >= 2")
     if self.mtp_loss_weight < 0.0:
@@ -117,14 +162,80 @@ class YAMConfig:
     return self.n_blocks - 1 if self.drop_last_block_from_kv else self.n_blocks
 
   @property
+  def n_coda_blocks(self) -> int:
+    """Number of AttnRes blocks in the parallel coda outside the recurrent cycle."""
+    return self.n_blocks - self.n_write_blocks
+
+  @property
   def n_write_layers(self) -> int:
-    """Number of layers inside the chunk-128 recurrent trunk."""
+    """Total number of layers (Mamba-3 + Attention) inside the chunk-128 recurrent trunk."""
     return self.n_write_blocks * self.layers_per_block
 
   @property
   def n_coda_layers(self) -> int:
-    """Number of layers in the parallel coda block outside the recurrent cycle."""
+    """Total number of layers (Mamba-3 + Attention) in the parallel coda block."""
     return self.n_layers - self.n_write_layers
+
+  @property
+  def n_write_mamba_layers(self) -> int:
+    """Number of Mamba-3 layers inside the recurrent trunk (1 per block when enabled)."""
+    return self.n_write_blocks if self.use_mamba3_first_layer else 0
+
+  @property
+  def n_coda_mamba_layers(self) -> int:
+    """Number of Mamba-3 layers inside the parallel coda (1 per coda block when enabled)."""
+    return self.n_coda_blocks if self.use_mamba3_first_layer else 0
+
+  @property
+  def n_mamba_layers(self) -> int:
+    """Total number of Mamba-3 layers across the model."""
+    return self.n_write_mamba_layers + self.n_coda_mamba_layers
+
+  @property
+  def n_write_attn_layers(self) -> int:
+    """Number of Joint-Softmax GQA Attention layers inside the recurrent trunk."""
+    return self.n_write_layers - self.n_write_mamba_layers
+
+  @property
+  def n_coda_attn_layers(self) -> int:
+    """Number of Joint-Softmax GQA Attention layers inside the parallel coda."""
+    return self.n_coda_layers - self.n_coda_mamba_layers
+
+  @property
+  def n_attn_layers(self) -> int:
+    """Total number of Attention layers consuming Unified Global TPA KV & SWA-W rings."""
+    return self.n_layers - self.n_mamba_layers
+
+  @property
+  def attn_layers_per_block(self) -> int:
+    """Number of Attention layers per AttnRes block."""
+    return self.layers_per_block - 1 if self.use_mamba3_first_layer else self.layers_per_block
+
+  @property
+  def mamba3_d_inner(self) -> int:
+    return int(self.mamba3_expand * self.d_model)
+
+  @property
+  def mamba3_nheads(self) -> int:
+    return self.mamba3_d_inner // self.mamba3_headdim
+
+  @property
+  def mamba3_rot_dim(self) -> int:
+    raw = int(self.mamba3_d_state * self.mamba3_rope_fraction)
+    return (raw // 2) * 2
+
+  @property
+  def mamba3_num_rope_angles(self) -> int:
+    return self.mamba3_rot_dim // 2
+
+  @property
+  def mamba3_effective_chunk_size(self) -> int:
+    """Sub-chunk length C for Mamba-3 SSD guaranteed to divide `chunk_size` (and `seq_len`)."""
+    return math.gcd(self.chunk_size, self.mamba3_chunk_size)
+
+  def is_mamba3_layer(self, l_idx: int) -> bool:
+    """Return True if global layer index `l_idx` is a Mamba-3 layer."""
+    return self.use_mamba3_first_layer and (l_idx % self.layers_per_block == 0)
 
   @property
   def n_kv_sources(self) -> int:
@@ -145,16 +256,16 @@ class YAMConfig:
 
   @classmethod
   def default_800m(cls, **overrides) -> "YAMConfig":
-    """~408M dense backbone + ~399M TN-gram (~807M total) for Kaggle TPU v5e-8."""
+    """~421M hybrid Mamba-3/GQA backbone + ~399M TN-gram (~820M total) for Kaggle TPU v5e-8."""
     return cls(**overrides)
 
   @classmethod
   def medium_400m(cls, **overrides) -> "YAMConfig":
-    """Mid-scale scaling-ladder preset (~193M backbone + ~198M TN-gram = ~391M, fits 1 Kaggle session)."""
+    """Mid-scale scaling-ladder preset (~199M hybrid backbone + ~198M TN-gram, fits 1 Kaggle session)."""
     defaults = dict(
         d_model=768,
         n_layers=18,
-        n_blocks=6,  # 3 layers/block -> blocks 0..4 recurrent (15L), block 5 coda (3L)
+        n_blocks=6,  # 3 layers/block -> blocks 0..4 recurrent (5M+10A), block 5 coda (1M+2A)
         n_heads=12,
         n_kv_heads=4,
         head_dim=128,
@@ -169,11 +280,11 @@ class YAMConfig:
 
   @classmethod
   def small_150m(cls, **overrides) -> "YAMConfig":
-    """Fast ablation scaling-ladder preset (~71M backbone + ~65M TN-gram = ~136M, ~1.5-2h on TPU v5e-8)."""
+    """Fast ablation scaling-ladder preset (~73M hybrid backbone + ~65M TN-gram, ~1.5-2h on TPU v5e-8)."""
     defaults = dict(
         d_model=512,
         n_layers=12,
-        n_blocks=4,  # 3 layers/block -> blocks 0..2 recurrent (9L), block 3 coda (3L)
+        n_blocks=4,  # 3 layers/block -> blocks 0..2 recurrent (3M+6A), block 3 coda (1M+2A)
         n_heads=8,
         n_kv_heads=2,
         head_dim=128,
@@ -188,14 +299,23 @@ class YAMConfig:
 
   @classmethod
   def tiny_for_test(cls, **overrides) -> "YAMConfig":
-    """Fast CPU-friendly config exercising every architectural component."""
+    """Fast CPU-friendly config exercising every architectural component (including Mamba-3 MIMO)."""
     defaults = dict(
         vocab_size=256,
         seq_len=32,
         chunk_size=8,
         d_model=64,
         n_layers=6,
-        n_blocks=3,  # 2 layers/block -> blocks 0..1 recurrent (4L), block 2 coda (2L)
+        n_blocks=3,  # 2 layers/block -> blocks 0..1 recurrent (2M+2A), block 2 coda (1M+1A)
+        use_mamba3_first_layer=True,
+        mamba3_d_state=16,
+        mamba3_expand=2,
+        mamba3_headdim=16,  # 8 heads (divisible by 8 for 8-dev ZeRO-1 tests)
+        mamba3_ngroups=1,
+        mamba3_mimo_rank=4,
+        mamba3_rope_fraction=0.5,
+        mamba3_chunk_size=4,  # 2 SSD sub-chunks per 8-tok trunk chunk
+        mamba3_outproj_norm=True,
         n_heads=4,
         n_kv_heads=2,
         head_dim=16,

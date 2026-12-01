@@ -113,7 +113,8 @@ class TPAGlobalKVWriter(nn.Module):
     d_model = self.cfg.d_model
     r_k = self.cfg.tpa_rank_k
     r_v = self.cfg.tpa_rank_v
-    n_layers = self.cfg.n_layers
+    # Only Attention layers consume global TPA KV (Mamba-3 layers have fixed O(1) SSM state).
+    n_layers = self.cfg.n_attn_layers
     n_kv_heads = self.cfg.n_kv_heads
     h_glob = n_layers * n_kv_heads
     head_dim = self.cfg.head_dim

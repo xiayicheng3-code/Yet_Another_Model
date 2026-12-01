@@ -4,19 +4,23 @@ Architecture summary:
   1. Pre-scan parallel TN-gram (Tensorized Engram) lookup & absorbed K/V projection
      over `[B, T]`.
   2. Chunk-W (W=128) recurrent trunk over AttnRes blocks `0 .. N-2`:
-     - Each layer runs Block AttnRes -> (optional TN-gram gate) -> Joint-Softmax GQA
-       (Local SWA-128 + Global `<= t-128`) -> SwiGLU FFN.
+     - Each block runs Block AttnRes -> (optional TN-gram gate) -> Sequence Mixer -> SwiGLU FFN:
+       when `use_mamba3_first_layer=True` (default), layer 0 of each block is a Mamba-3 MIMO
+       SSM mixer (arXiv:2603.15569) with O(1) recurrent state, and the remaining layers are
+       Joint-Softmax GQA (Local SWA-128 + Global `<= t-128`).
      - At the end of block `N-2`, the Unified Global TPA KV Writer composes each
        rank factor `(A_K, B_K, A_V, B_V)` via varying AttnRes mixtures over the
-       completed block states and appends the chunk's global KV into a single
-       pre-allocated buffer.
+       completed block states and appends the chunk's global KV (Attention layers only)
+       into a single pre-allocated buffer.
      - Wrapped in a memory-safe `jax.custom_vjp` reverse scan so backward never
-       duplicates the `[B, L, H_kv, T, d_h]` global KV buffer M times in HBM.
+       duplicates the `[B, L_attn, H_kv, T, d_h]` global KV buffer M times in HBM.
   3. Parallel Coda block (block `N-1`): dropped from the global KV writer so it sits
-     outside the recurrent cycle and executes in ONE fully parallel `[B, T]` pass.
+     outside the recurrent cycle and executes in ONE fully parallel `[B, T]` pass
+     (ending on an Attention layer so KVShare MTP-1 reuses Layer `L-1` KV).
   4. Final Block AttnRes + RMSNorm + tied LM head.
   5. Exact single-token autoregressive decoding (`init_decode_cache` + `decode_step`)
-     using compact FlashTPA factor-space KV caching (6.86x smaller than GQA-4).
+     using compact FlashTPA factor-space KV caching (8.00x smaller per-token KV than
+     full-attention GQA-4 at 800M) plus fixed O(1) Mamba-3 SSM states.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ import jax.numpy as jnp
 
 from yam.attention import KVShareQueryAttention, YAMAttention
 from yam.config import YAMConfig
+from yam.mamba3 import Mamba3Mixer, Mamba3State, make_zero_mamba3_state
 from yam.nn_ops import RMSNorm, block_attn_res
 from yam.tn_gram import TNGramGate, TNGramMemory
 from yam.tpa_kv import TPAGlobalKVWriter, expand_tpa_factors_to_gqa
@@ -38,36 +43,39 @@ from yam.tpa_kv import TPAGlobalKVWriter, expand_tpa_factors_to_gqa
 class TrunkBoundaryState(NamedTuple):
   """Fixed-size boundary state carried between consecutive W-token chunks."""
 
-  prev_loc_k: jax.Array  # [B, n_write_layers, H_kv, W, d_h]
-  prev_loc_v: jax.Array  # [B, n_write_layers, H_kv, W, d_h]
-  prev_conv_k: jax.Array  # [B, n_write_layers, K-1, H_kv, d_h]
-  prev_conv_v: jax.Array  # [B, n_write_layers, K-1, H_kv, d_h]
+  prev_loc_k: jax.Array  # [B, n_write_attn_layers, H_kv, W, d_h]
+  prev_loc_v: jax.Array  # [B, n_write_attn_layers, H_kv, W, d_h]
+  prev_conv_k: jax.Array  # [B, n_write_attn_layers, K-1, H_kv, d_h]
+  prev_conv_v: jax.Array  # [B, n_write_attn_layers, K-1, H_kv, d_h]
   prev_glob_conv_bk: jax.Array  # [B, K-1, R_K, d_h]
   prev_glob_conv_bv: jax.Array  # [B, K-1, R_V, d_h]
   prev_tn_conv: jax.Array  # [B, n_tn_trunk, K-1, d_model]
+  prev_mamba: Mamba3State  # [B, n_write_mamba_layers, ...] Mamba-3 recurrent states
 
 
 class DecodeCache(NamedTuple):
-  """Compact autoregressive decode state using factorized TPA global KV + SWA ring."""
+  """Compact autoregressive decode state using factorized TPA global KV + SWA ring + Mamba-3."""
 
   cur_pos: jax.Array  # scalar int32
-  # Compact global TPA KV factors (shared across all layers!)
-  a_k_cache: jax.Array  # [B, max_len, R_K, L, H_kv]
+  # Compact global TPA KV factors (attention layers only!)
+  a_k_cache: jax.Array  # [B, max_len, R_K, n_attn_layers, H_kv]
   b_k_cache: jax.Array  # [B, max_len, R_K, d_h]
-  a_v_cache: jax.Array  # [B, max_len, R_V, L, H_kv]
+  a_v_cache: jax.Array  # [B, max_len, R_V, n_attn_layers, H_kv]
   b_v_cache: jax.Array  # [B, max_len, R_V, d_h]
-  # Fixed-size SWA-W local ring buffer for all L layers
-  k_loc_ring: jax.Array  # [B, L, H_kv, W, d_h]
-  v_loc_ring: jax.Array  # [B, L, H_kv, W, d_h]
+  # Fixed-size SWA-W local ring buffer for attention layers
+  k_loc_ring: jax.Array  # [B, n_attn_layers, H_kv, W, d_h]
+  v_loc_ring: jax.Array  # [B, n_attn_layers, H_kv, W, d_h]
   loc_ring_pos: jax.Array  # [W] int32 (-1 = empty)
   # 3-token Inkling causal conv states
-  conv_k_loc: jax.Array  # [B, L, K-1, H_kv, d_h]
-  conv_v_loc: jax.Array  # [B, L, K-1, H_kv, d_h]
+  conv_k_loc: jax.Array  # [B, n_attn_layers, K-1, H_kv, d_h]
+  conv_v_loc: jax.Array  # [B, n_attn_layers, K-1, H_kv, d_h]
   conv_bk: jax.Array  # [B, K-1, R_K, d_h]
   conv_bv: jax.Array  # [B, K-1, R_V, d_h]
   # TN-gram sliding token history & 3-token conv state
   tn_token_hist: jax.Array  # [B, N-1] int32
   tn_conv: jax.Array  # [B, n_tn_total, K-1, d_model]
+  # Fixed O(1) Mamba-3 SSM states for first-layer-of-each-block Mamba-3 layers
+  mamba_state: Mamba3State  # [B, n_mamba_layers, ...]
 
 
 class SwiGLUFFN(nn.Module):
@@ -106,6 +114,12 @@ def _make_tn_schedule(
   has_tn = [((layer_start + i) in tn_map) for i in range(n_layers_group)]
   tn_slot = [tn_map.get(layer_start + i, 0) for i in range(n_layers_group)]
   return jnp.asarray(has_tn, dtype=jnp.bool_), jnp.asarray(tn_slot, dtype=jnp.int32)
+
+
+def _reshape_attn_by_block(arr: jax.Array, n_blocks: int, attn_lpb: int) -> jax.Array:
+  """Move attention-layer axis 1 to front and group by block: `[B, n_attn, ...] -> [n_blocks, attn_lpb, B, ...]`."""
+  swapped = jnp.swapaxes(arr, 0, 1)
+  return swapped.reshape((n_blocks, attn_lpb) + swapped.shape[1:])
 
 
 def _block_slot_and_masks(
@@ -396,12 +410,178 @@ class YAMLayer(nn.Module):
     return self.forward_chunk_buf(*args, **kwargs)
 
 
+class YAMMamba3Layer(nn.Module):
+  """Single homogeneous hybrid Mamba-3 layer (Block AttnRes + Mamba-3 MIMO + SwiGLU).
+
+  Replaces layer 0 of each AttnRes block when `cfg.use_mamba3_first_layer=True`.
+  Uses the exact same uniform padded `blocks_buf` Block AttnRes contract as `YAMLayer`
+  so XLA compiles ONE reusable Mamba-3 body + ONE reusable Attention body across all
+  blocks (O(1)-depth StableHLO).
+  """
+
+  cfg: YAMConfig
+
+  def setup(self) -> None:
+    d_model = self.cfg.d_model
+    self.attn_res_q = self.param("attn_res_q", nn.initializers.zeros, (d_model,), jnp.float32)
+    self.mlp_res_q = self.param("mlp_res_q", nn.initializers.zeros, (d_model,), jnp.float32)
+    self.attn_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
+    self.mixer = Mamba3Mixer(self.cfg)
+    self.mlp_norm = RMSNorm(eps=self.cfg.rms_norm_eps)
+    self.mlp = SwiGLUFFN(self.cfg)
+
+  def init_layer_params(self, x_dummy: jax.Array) -> jax.Array:
+    """Lightweight 1-token parameter initializer for `nn.vmap` layer stacking."""
+    h = self.attn_norm(x_dummy)
+    y = self.mixer.init_mixer_params(h)
+    m = self.mlp(self.mlp_norm(y))
+    return m + self.attn_res_q.astype(m.dtype) + self.mlp_res_q.astype(m.dtype)
+
+  def _pre_mixer_buf(
+      self,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+      tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None]:
+    cur_slot, is_block_start, pre_mask, mlp_mask = _block_slot_and_masks(
+        l_global, self.cfg.layers_per_block, blocks_buf.shape[0]
+    )
+    h_mixer = block_attn_res(
+        blocks_buf, self.attn_res_q, eps=self.cfg.rms_norm_eps, valid_mask=pre_mask
+    )
+    partial = jnp.where(is_block_start, jnp.zeros_like(h_mixer), blocks_buf[cur_slot])
+    h_mixer, partial, tn_conv = _apply_optional_tn_gate(
+        self.cfg,
+        h_mixer,
+        partial,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        tn_conv,
+    )
+    return h_mixer, partial, cur_slot, mlp_mask, tn_conv
+
+  def _post_mixer_mlp_buf(
+      self,
+      blocks_buf: jax.Array,
+      partial: jax.Array,
+      mixer_out: jax.Array,
+      cur_slot: jax.Array,
+      mlp_mask: jax.Array,
+  ) -> jax.Array:
+    partial = partial + mixer_out
+    blocks_buf = blocks_buf.at[cur_slot].set(partial)
+    h_mlp = block_attn_res(
+        blocks_buf, self.mlp_res_q, eps=self.cfg.rms_norm_eps, valid_mask=mlp_mask
+    )
+    mlp_out = self.mlp(self.mlp_norm(h_mlp))
+    partial = partial + mlp_out
+    return blocks_buf.at[cur_slot].set(partial)
+
+  def forward_chunk_buf(
+      self,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
+      prev_mamba_state: Mamba3State,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+      tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array | None, Mamba3State]:
+    h_mixer, partial, cur_slot, mlp_mask, next_tn_conv = self._pre_mixer_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        tn_conv,
+    )
+    mixer_out, next_mamba = self.mixer.forward_chunk(self.attn_norm(h_mixer), prev_mamba_state)
+    blocks_buf = self._post_mixer_mlp_buf(blocks_buf, partial, mixer_out, cur_slot, mlp_mask)
+    return blocks_buf, next_tn_conv, next_mamba
+
+  def forward_full_seq_buf(
+      self,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+  ) -> jax.Array:
+    h_mixer, partial, cur_slot, mlp_mask, _ = self._pre_mixer_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        None,
+    )
+    mixer_out = self.mixer.forward_full_seq(self.attn_norm(h_mixer))
+    return self._post_mixer_mlp_buf(blocks_buf, partial, mixer_out, cur_slot, mlp_mask)
+
+  def forward_decode_step_buf(
+      self,
+      blocks_buf: jax.Array,
+      l_global: jax.Array,
+      prev_mamba_state: Mamba3State,
+      has_tn_l: jax.Array | None = None,
+      tn_slot_l: jax.Array | None = None,
+      tn_gates_params: Any = None,
+      tn_k_group: jax.Array | None = None,
+      tn_v_group: jax.Array | None = None,
+      tn_conv: jax.Array | None = None,
+  ) -> tuple[jax.Array, jax.Array | None, Mamba3State]:
+    h_mixer, partial, cur_slot, mlp_mask, next_tn_conv = self._pre_mixer_buf(
+        blocks_buf,
+        l_global,
+        has_tn_l,
+        tn_slot_l,
+        tn_gates_params,
+        tn_k_group,
+        tn_v_group,
+        tn_conv,
+    )
+    mixer_out, next_mamba = self.mixer.forward_decode_step(
+        self.attn_norm(h_mixer), prev_mamba_state
+    )
+    blocks_buf = self._post_mixer_mlp_buf(blocks_buf, partial, mixer_out, cur_slot, mlp_mask)
+    return blocks_buf, next_tn_conv, next_mamba
+
+  def __call__(self, *args, **kwargs):
+    return self.forward_chunk_buf(*args, **kwargs)
+
+
 class RecurrentTrunkStep(nn.Module):
   """Executes blocks `0 .. n_write_blocks-1` via `jax.lax.scan` and writes global TPA KV."""
 
   cfg: YAMConfig
 
   def setup(self) -> None:
+    if self.cfg.use_mamba3_first_layer:
+      vmap_mamba_cls = nn.vmap(
+          YAMMamba3Layer,
+          variable_axes={"params": 0},
+          split_rngs={"params": True},
+          in_axes=0,
+          out_axes=0,
+          methods=["init_layer_params"],
+      )
+      self.mamba_layers_vmap = vmap_mamba_cls(self.cfg, name="mamba_layers")
     vmap_layer_cls = nn.vmap(
         YAMLayer,
         variable_axes={"params": 0},
@@ -438,23 +618,29 @@ class RecurrentTrunkStep(nn.Module):
       tok_emb_c: `[B, W, d_model]`
       tn_k_c, tn_v_c: `[n_tn_trunk, B, W, d_model]`
       boundary: `TrunkBoundaryState` from chunk `c - 1` (zeros for chunk 0)
-      k_glob_buf, v_glob_buf: `[B, L, H_kv, T, d_h]`
+      k_glob_buf, v_glob_buf: `[B, n_attn_layers, H_kv, T, d_h]`
       chunk_idx: Scalar int32 `c`
 
     Returns:
       `(write_block_states, new_k_glob, new_v_glob, next_boundary)` where:
         - `write_block_states`: `[n_kv_sources, B, W, d_model]`
-        - `new_k_glob, new_v_glob`: `[B, L, H_kv, W, d_h]`
+        - `new_k_glob, new_v_glob`: `[B, n_attn_layers, H_kv, W, d_h]`
         - `next_boundary`: `TrunkBoundaryState` for chunk `c + 1`
     """
     n_wl = self.cfg.n_write_layers
+    n_wa = self.cfg.n_write_attn_layers
+    n_wm = self.cfg.n_write_mamba_layers
     trunk_tn_idx = _trunk_tn_indices(self.cfg)
     n_tn_trunk = len(trunk_tn_idx)
     dtype = self.cfg.dtype
 
     if self.is_initializing():
+      if self.cfg.use_mamba3_first_layer:
+        _ = self.mamba_layers_vmap.init_layer_params(
+            jnp.zeros((n_wm, 1, 1, self.cfg.d_model), dtype=dtype)
+        )
       _ = self.layers_vmap.init_layer_params(
-          jnp.zeros((n_wl, 1, 1, self.cfg.d_model), dtype=dtype)
+          jnp.zeros((n_wa, 1, 1, self.cfg.d_model), dtype=dtype)
       )
       if n_tn_trunk > 0:
         z_tn = jnp.zeros((n_tn_trunk, 1, 1, self.cfg.d_model), dtype=dtype)
@@ -471,20 +657,11 @@ class RecurrentTrunkStep(nn.Module):
         .set(tok_emb_c)
     )
 
-    l_indices = jnp.arange(n_wl, dtype=jnp.int32)
-    kl_prev_xs = jnp.swapaxes(boundary.prev_loc_k, 0, 1)
-    vl_prev_xs = jnp.swapaxes(boundary.prev_loc_v, 0, 1)
-    ck_prev_xs = jnp.swapaxes(boundary.prev_conv_k, 0, 1)
-    cv_prev_xs = jnp.swapaxes(boundary.prev_conv_v, 0, 1)
-    kg_xs = jnp.swapaxes(k_glob_buf[:, :n_wl], 0, 1)
-    vg_xs = jnp.swapaxes(v_glob_buf[:, :n_wl], 0, 1)
-    has_tn_xs, tn_slot_xs = (
-        _make_tn_schedule(0, n_wl, trunk_tn_idx) if n_tn_trunk > 0 else (None, None)
-    )
-
+    tn_k_arg = tn_k_c if n_tn_trunk > 0 else None
+    tn_v_arg = tn_v_c if n_tn_trunk > 0 else None
     layer_eval = YAMLayer(self.cfg, parent=None)
 
-    def _trunk_layer_body(carry, xs):
+    def _trunk_attn_body(carry, xs):
       blocks_buf, tn_conv = carry
       l_idx, lp, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l, has_tn_l, tn_slot_l = xs
       blocks_buf, tn_conv, kl_c, vl_c, n_ck, n_cv = layer_eval.apply(
@@ -502,30 +679,137 @@ class RecurrentTrunkStep(nn.Module):
           has_tn_l,
           tn_slot_l,
           tn_gates_params,
-          tn_k_c if n_tn_trunk > 0 else None,
-          tn_v_c if n_tn_trunk > 0 else None,
+          tn_k_arg,
+          tn_v_arg,
           tn_conv,
           method=YAMLayer.forward_chunk_buf,
       )
       return (blocks_buf, tn_conv), (kl_c, vl_c, n_ck, n_cv)
 
-    scan_xs = (
-        l_indices,
-        layer_params,
-        kl_prev_xs,
-        vl_prev_xs,
-        ck_prev_xs,
-        cv_prev_xs,
-        kg_xs,
-        vg_xs,
-        has_tn_xs,
-        tn_slot_xs,
-    )
-    (write_block_states, next_tn_conv), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
-        _trunk_layer_body, (blocks_buf0, boundary.prev_tn_conv), scan_xs
-    )
+    if self.cfg.use_mamba3_first_layer:
+      n_wb = self.cfg.n_write_blocks
+      lpb = self.cfg.layers_per_block
+      attn_lpb = self.cfg.attn_layers_per_block
+      mamba_params = self.variables["params"]["mamba_layers"]
+      mamba_eval = YAMMamba3Layer(self.cfg, parent=None)
 
-    # Compose unified TPA KV factors from completed block states and expand to per-layer GQA
+      l_all = jnp.arange(n_wl, dtype=jnp.int32).reshape(n_wb, lpb)
+      l_mamba_xs = l_all[:, 0]
+      l_attn_xs = l_all[:, 1:]
+
+      if n_tn_trunk > 0:
+        has_tn_all, tn_slot_all = _make_tn_schedule(0, n_wl, trunk_tn_idx)
+        has_tn_all = has_tn_all.reshape(n_wb, lpb)
+        tn_slot_all = tn_slot_all.reshape(n_wb, lpb)
+        has_tn_mamba, tn_slot_mamba = has_tn_all[:, 0], tn_slot_all[:, 0]
+        has_tn_attn, tn_slot_attn = has_tn_all[:, 1:], tn_slot_all[:, 1:]
+      else:
+        has_tn_mamba = tn_slot_mamba = has_tn_attn = tn_slot_attn = None
+
+      layer_params_blk = jax.tree.map(
+          lambda arr: arr.reshape((n_wb, attn_lpb) + arr.shape[1:]), layer_params
+      )
+      kl_prev_blk = _reshape_attn_by_block(boundary.prev_loc_k, n_wb, attn_lpb)
+      vl_prev_blk = _reshape_attn_by_block(boundary.prev_loc_v, n_wb, attn_lpb)
+      ck_prev_blk = _reshape_attn_by_block(boundary.prev_conv_k, n_wb, attn_lpb)
+      cv_prev_blk = _reshape_attn_by_block(boundary.prev_conv_v, n_wb, attn_lpb)
+      kg_blk = _reshape_attn_by_block(k_glob_buf[:, :n_wa], n_wb, attn_lpb)
+      vg_blk = _reshape_attn_by_block(v_glob_buf[:, :n_wa], n_wb, attn_lpb)
+      mamba_prev_xs = jax.tree.map(lambda arr: jnp.swapaxes(arr, 0, 1), boundary.prev_mamba)
+
+      def _trunk_block_body(carry, block_xs):
+        blocks_buf, tn_conv = carry
+        (
+            l_m,
+            mp,
+            m_prev,
+            ht_m,
+            ts_m,
+            l_a,
+            lp_a,
+            kl_a,
+            vl_a,
+            ck_a,
+            cv_a,
+            kg_a,
+            vg_a,
+            ht_a,
+            ts_a,
+        ) = block_xs
+        blocks_buf, tn_conv, m_next = mamba_eval.apply(
+            {"params": mp},
+            blocks_buf,
+            l_m,
+            m_prev,
+            ht_m,
+            ts_m,
+            tn_gates_params,
+            tn_k_arg,
+            tn_v_arg,
+            tn_conv,
+            method=YAMMamba3Layer.forward_chunk_buf,
+        )
+        (blocks_buf, tn_conv), attn_outs = jax.lax.scan(
+            _trunk_attn_body,
+            (blocks_buf, tn_conv),
+            (l_a, lp_a, kl_a, vl_a, ck_a, cv_a, kg_a, vg_a, ht_a, ts_a),
+        )
+        return (blocks_buf, tn_conv), (m_next, attn_outs)
+
+      block_scan_xs = (
+          l_mamba_xs,
+          mamba_params,
+          mamba_prev_xs,
+          has_tn_mamba,
+          tn_slot_mamba,
+          l_attn_xs,
+          layer_params_blk,
+          kl_prev_blk,
+          vl_prev_blk,
+          ck_prev_blk,
+          cv_prev_blk,
+          kg_blk,
+          vg_blk,
+          has_tn_attn,
+          tn_slot_attn,
+      )
+      (write_block_states, next_tn_conv), (mamba_out_xs, (kl_b, vl_b, ck_b, cv_b)) = jax.lax.scan(
+          _trunk_block_body, (blocks_buf0, boundary.prev_tn_conv), block_scan_xs
+      )
+      kl_out = kl_b.reshape((n_wa,) + kl_b.shape[2:])
+      vl_out = vl_b.reshape((n_wa,) + vl_b.shape[2:])
+      ck_out = ck_b.reshape((n_wa,) + ck_b.shape[2:])
+      cv_out = cv_b.reshape((n_wa,) + cv_b.shape[2:])
+      next_mamba = jax.tree.map(lambda arr: jnp.swapaxes(arr, 0, 1), mamba_out_xs)
+    else:
+      l_indices = jnp.arange(n_wl, dtype=jnp.int32)
+      kl_prev_xs = jnp.swapaxes(boundary.prev_loc_k, 0, 1)
+      vl_prev_xs = jnp.swapaxes(boundary.prev_loc_v, 0, 1)
+      ck_prev_xs = jnp.swapaxes(boundary.prev_conv_k, 0, 1)
+      cv_prev_xs = jnp.swapaxes(boundary.prev_conv_v, 0, 1)
+      kg_xs = jnp.swapaxes(k_glob_buf[:, :n_wa], 0, 1)
+      vg_xs = jnp.swapaxes(v_glob_buf[:, :n_wa], 0, 1)
+      has_tn_xs, tn_slot_xs = (
+          _make_tn_schedule(0, n_wl, trunk_tn_idx) if n_tn_trunk > 0 else (None, None)
+      )
+      scan_xs = (
+          l_indices,
+          layer_params,
+          kl_prev_xs,
+          vl_prev_xs,
+          ck_prev_xs,
+          cv_prev_xs,
+          kg_xs,
+          vg_xs,
+          has_tn_xs,
+          tn_slot_xs,
+      )
+      (write_block_states, next_tn_conv), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
+          _trunk_attn_body, (blocks_buf0, boundary.prev_tn_conv), scan_xs
+      )
+      next_mamba = boundary.prev_mamba
+
+    # Compose unified TPA KV factors from completed block states and expand to per-attention-layer GQA
     (a_k, b_k, a_v, b_v), (next_glob_conv_bk, next_glob_conv_bv) = self.tpa_kv(
         write_block_states,
         positions=positions,
@@ -548,6 +832,7 @@ class RecurrentTrunkStep(nn.Module):
         prev_glob_conv_bk=next_glob_conv_bk,
         prev_glob_conv_bv=next_glob_conv_bv,
         prev_tn_conv=next_tn_conv,
+        prev_mamba=next_mamba,
     )
     return write_block_states, new_k_glob, new_v_glob, next_boundary
 
@@ -555,18 +840,20 @@ class RecurrentTrunkStep(nn.Module):
 def make_zero_trunk_boundary(bsz: int, cfg: YAMConfig) -> TrunkBoundaryState:
   """Allocate zero-initialized boundary state entering chunk 0."""
   dtype = cfg.dtype
-  n_wl = cfg.n_write_layers
+  n_wa = cfg.n_write_attn_layers
+  n_wm = cfg.n_write_mamba_layers
   n_tn_trunk = len(_trunk_tn_indices(cfg))
   conv_pad = cfg.kv_conv_kernel - 1
   tn_conv_pad = cfg.tn_gram_conv_kernel - 1
   return TrunkBoundaryState(
-      prev_loc_k=jnp.zeros((bsz, n_wl, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
-      prev_loc_v=jnp.zeros((bsz, n_wl, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
-      prev_conv_k=jnp.zeros((bsz, n_wl, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
-      prev_conv_v=jnp.zeros((bsz, n_wl, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      prev_loc_k=jnp.zeros((bsz, n_wa, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
+      prev_loc_v=jnp.zeros((bsz, n_wa, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
+      prev_conv_k=jnp.zeros((bsz, n_wa, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      prev_conv_v=jnp.zeros((bsz, n_wa, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
       prev_glob_conv_bk=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_k, cfg.head_dim), dtype=dtype),
       prev_glob_conv_bv=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_v, cfg.head_dim), dtype=dtype),
       prev_tn_conv=jnp.zeros((bsz, n_tn_trunk, tn_conv_pad, cfg.d_model), dtype=dtype),
+      prev_mamba=make_zero_mamba3_state(bsz, n_wm, cfg),
   )
 
 
@@ -584,8 +871,8 @@ def _run_trunk_reference(
   seq_len = m_chunks * w
   dtype = cfg.dtype
 
-  k_buf = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
-  v_buf = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  k_buf = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
   boundary = make_zero_trunk_boundary(bsz, cfg)
 
   all_block_states = []
@@ -617,7 +904,7 @@ def _trunk_scan_fwd_impl(
 ):
   """Forward pass of the memory-safe custom VJP chunk-128 scan.
 
-  Stores ONLY ONE `[B, L, H_kv, T, d_h]` global KV buffer (never M copies!) plus
+  Stores ONLY ONE `[B, n_attn_layers, H_kv, T, d_h]` global KV buffer (never M copies!) plus
   per-chunk entry boundary states.
   """
   trunk_step = RecurrentTrunkStep(cfg, parent=None)
@@ -626,8 +913,8 @@ def _trunk_scan_fwd_impl(
   seq_len = m_chunks * w
   dtype = cfg.dtype
 
-  k_buf0 = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
-  v_buf0 = jnp.zeros((bsz, cfg.n_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  k_buf0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
   boundary0 = make_zero_trunk_boundary(bsz, cfg)
 
   def scan_body(carry, xs):
@@ -692,10 +979,10 @@ def _trunk_scan_bwd_impl(
     c, tok_c, tnk_c, tnv_c, boundary_c, d_bs_c = xs
 
     d_new_k_c_f32 = jax.lax.dynamic_slice(
-        d_k_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_layers, cfg.n_kv_heads, w, cfg.head_dim)
+        d_k_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_attn_layers, cfg.n_kv_heads, w, cfg.head_dim)
     )
     d_new_v_c_f32 = jax.lax.dynamic_slice(
-        d_v_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_layers, cfg.n_kv_heads, w, cfg.head_dim)
+        d_v_acc, (0, 0, 0, c * w, 0), (bsz, cfg.n_attn_layers, cfg.n_kv_heads, w, cfg.head_dim)
     )
 
     kv_gsq_c = jnp.sum(jnp.square(d_new_k_c_f32)) + jnp.sum(jnp.square(d_new_v_c_f32))
@@ -886,6 +1173,16 @@ class CodaAndHead(nn.Module):
 
   def setup(self) -> None:
     if self.cfg.n_coda_layers > 0:
+      if self.cfg.use_mamba3_first_layer:
+        vmap_mamba_cls = nn.vmap(
+            YAMMamba3Layer,
+            variable_axes={"params": 0},
+            split_rngs={"params": True},
+            in_axes=0,
+            out_axes=0,
+            methods=["init_layer_params"],
+        )
+        self.mamba_layers_vmap = vmap_mamba_cls(self.cfg, name="mamba_layers")
       vmap_layer_cls = nn.vmap(
           YAMLayer,
           variable_axes={"params": 0},
@@ -931,13 +1228,19 @@ class CodaAndHead(nn.Module):
       h_final = block_attn_res(block_states_full, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
       return self.final_norm(h_final), None, None
 
+    n_coda_attn = self.cfg.n_coda_attn_layers
+    n_coda_mamba = self.cfg.n_coda_mamba_layers
     coda_tn_idx = _coda_tn_indices(self.cfg)
     n_tn_coda = len(coda_tn_idx)
     dtype = self.cfg.dtype
 
     if self.is_initializing():
+      if self.cfg.use_mamba3_first_layer:
+        _ = self.mamba_layers_vmap.init_layer_params(
+            jnp.zeros((n_coda_mamba, 1, 1, self.cfg.d_model), dtype=dtype)
+        )
       _ = self.layers_vmap.init_layer_params(
-          jnp.zeros((n_coda, 1, 1, self.cfg.d_model), dtype=dtype)
+          jnp.zeros((n_coda_attn, 1, 1, self.cfg.d_model), dtype=dtype)
       )
       if n_tn_coda > 0:
         z_tn = jnp.zeros((n_tn_coda, 1, 1, self.cfg.d_model), dtype=dtype)
@@ -947,26 +1250,17 @@ class CodaAndHead(nn.Module):
     tn_gates_params = self.variables["params"]["tn_gates"] if n_tn_coda > 0 else None
 
     lpb = self.cfg.layers_per_block
-    n_coda_blocks = (n_coda + lpb - 1) // lpb
+    n_coda_blocks = self.cfg.n_coda_blocks
     _, bsz, seq_len, d_model = block_states_full.shape
     pad_blocks = jnp.zeros((n_coda_blocks, bsz, seq_len, d_model), dtype=block_states_full.dtype)
     coda_blocks_buf = jnp.concatenate([block_states_full, pad_blocks], axis=0)
 
     positions = jnp.arange(seq_len, dtype=jnp.int32)
-    l_globals = self.cfg.n_write_layers + jnp.arange(n_coda, dtype=jnp.int32)
-    kg_xs = jnp.swapaxes(k_glob_coda, 0, 1)
-    vg_xs = jnp.swapaxes(v_glob_coda, 0, 1)
-    has_tn_xs, tn_slot_xs = (
-        _make_tn_schedule(self.cfg.n_write_layers, n_coda, coda_tn_idx)
-        if n_tn_coda > 0
-        else (None, None)
-    )
-
     layer_eval = YAMLayer(self.cfg, parent=None)
     tn_k_arg = tn_k_coda if n_tn_coda > 0 else None
     tn_v_arg = tn_v_coda if n_tn_coda > 0 else None
 
-    def _coda_scan_step(blocks_buf, xs):
+    def _coda_attn_step(blocks_buf, xs):
       l_glob, lp, kg_l, vg_l, has_tn_l, tn_slot_l = xs
       blocks_buf = layer_eval.apply(
           {"params": lp},
@@ -984,44 +1278,134 @@ class CodaAndHead(nn.Module):
       )
       return blocks_buf, None
 
+    def _coda_attn_step_with_kv(carry, xs):
+      blocks_buf, _, _ = carry
+      l_glob, lp, kg_l, vg_l, has_tn_l, tn_slot_l = xs
+      blocks_buf, k_loc, v_loc = layer_eval.apply(
+          {"params": lp},
+          blocks_buf,
+          l_glob,
+          positions,
+          kg_l,
+          vg_l,
+          has_tn_l,
+          tn_slot_l,
+          tn_gates_params,
+          tn_k_arg,
+          tn_v_arg,
+          method=YAMLayer.forward_full_seq_with_kv_buf,
+      )
+      return (blocks_buf, k_loc, v_loc), None
+
     if self.cfg.remat_coda_layers:
-      _coda_scan_step = jax.checkpoint(_coda_scan_step, prevent_cse=False)
+      _coda_attn_step = jax.checkpoint(_coda_attn_step, prevent_cse=False)
+      _coda_attn_step_with_kv = jax.checkpoint(_coda_attn_step_with_kv, prevent_cse=False)
 
     k_loc_last: jax.Array | None = None
     v_loc_last: jax.Array | None = None
-    scan_xs = (l_globals, layer_params, kg_xs, vg_xs, has_tn_xs, tn_slot_xs)
 
-    if not capture_last_kv:
-      coda_blocks_buf, _ = jax.lax.scan(_coda_scan_step, coda_blocks_buf, scan_xs)
-    else:
-      def _coda_scan_step_with_kv(carry, xs):
-        blocks_buf, _, _ = carry
-        l_glob, lp, kg_l, vg_l, has_tn_l, tn_slot_l = xs
-        blocks_buf, k_loc, v_loc = layer_eval.apply(
-            {"params": lp},
+    if self.cfg.use_mamba3_first_layer:
+      attn_lpb = self.cfg.attn_layers_per_block
+      mamba_params = self.variables["params"]["mamba_layers"]
+      mamba_eval = YAMMamba3Layer(self.cfg, parent=None)
+
+      l_all = (self.cfg.n_write_layers + jnp.arange(n_coda, dtype=jnp.int32)).reshape(
+          n_coda_blocks, lpb
+      )
+      l_mamba_xs = l_all[:, 0]
+      l_attn_xs = l_all[:, 1:]
+
+      if n_tn_coda > 0:
+        has_tn_all, tn_slot_all = _make_tn_schedule(self.cfg.n_write_layers, n_coda, coda_tn_idx)
+        has_tn_all = has_tn_all.reshape(n_coda_blocks, lpb)
+        tn_slot_all = tn_slot_all.reshape(n_coda_blocks, lpb)
+        has_tn_mamba, tn_slot_mamba = has_tn_all[:, 0], tn_slot_all[:, 0]
+        has_tn_attn, tn_slot_attn = has_tn_all[:, 1:], tn_slot_all[:, 1:]
+      else:
+        has_tn_mamba = tn_slot_mamba = has_tn_attn = tn_slot_attn = None
+
+      layer_params_blk = jax.tree.map(
+          lambda arr: arr.reshape((n_coda_blocks, attn_lpb) + arr.shape[1:]), layer_params
+      )
+      kg_blk = _reshape_attn_by_block(k_glob_coda, n_coda_blocks, attn_lpb)
+      vg_blk = _reshape_attn_by_block(v_glob_coda, n_coda_blocks, attn_lpb)
+
+      def _coda_mamba_step(blocks_buf, m_xs):
+        l_m, mp, ht_m, ts_m = m_xs
+        return mamba_eval.apply(
+            {"params": mp},
             blocks_buf,
-            l_glob,
-            positions,
-            kg_l,
-            vg_l,
-            has_tn_l,
-            tn_slot_l,
+            l_m,
+            ht_m,
+            ts_m,
             tn_gates_params,
             tn_k_arg,
             tn_v_arg,
-            method=YAMLayer.forward_full_seq_with_kv_buf,
+            method=YAMMamba3Layer.forward_full_seq_buf,
         )
-        return (blocks_buf, k_loc, v_loc), None
 
       if self.cfg.remat_coda_layers:
-        _coda_scan_step_with_kv = jax.checkpoint(_coda_scan_step_with_kv, prevent_cse=False)
+        _coda_mamba_step = jax.checkpoint(_coda_mamba_step, prevent_cse=False)
 
-      kv_zero = jnp.zeros(
-          (bsz, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim), dtype=block_states_full.dtype
+      block_xs = (
+          l_mamba_xs,
+          mamba_params,
+          has_tn_mamba,
+          tn_slot_mamba,
+          l_attn_xs,
+          layer_params_blk,
+          kg_blk,
+          vg_blk,
+          has_tn_attn,
+          tn_slot_attn,
       )
-      (coda_blocks_buf, k_loc_last, v_loc_last), _ = jax.lax.scan(
-          _coda_scan_step_with_kv, (coda_blocks_buf, kv_zero, kv_zero), scan_xs
+      if not capture_last_kv:
+        def _coda_block_step(blocks_buf, b_xs):
+          l_m, mp, ht_m, ts_m, l_a, lp_a, kg_a, vg_a, ht_a, ts_a = b_xs
+          blocks_buf = _coda_mamba_step(blocks_buf, (l_m, mp, ht_m, ts_m))
+          blocks_buf, _ = jax.lax.scan(
+              _coda_attn_step, blocks_buf, (l_a, lp_a, kg_a, vg_a, ht_a, ts_a)
+          )
+          return blocks_buf, None
+
+        coda_blocks_buf, _ = jax.lax.scan(_coda_block_step, coda_blocks_buf, block_xs)
+      else:
+        def _coda_block_step_with_kv(carry, b_xs):
+          blocks_buf, k_loc_prev, v_loc_prev = carry
+          l_m, mp, ht_m, ts_m, l_a, lp_a, kg_a, vg_a, ht_a, ts_a = b_xs
+          blocks_buf = _coda_mamba_step(blocks_buf, (l_m, mp, ht_m, ts_m))
+          (blocks_buf, k_loc_c, v_loc_c), _ = jax.lax.scan(
+              _coda_attn_step_with_kv,
+              (blocks_buf, k_loc_prev, v_loc_prev),
+              (l_a, lp_a, kg_a, vg_a, ht_a, ts_a),
+          )
+          return (blocks_buf, k_loc_c, v_loc_c), None
+
+        kv_zero = jnp.zeros(
+            (bsz, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim), dtype=block_states_full.dtype
+        )
+        (coda_blocks_buf, k_loc_last, v_loc_last), _ = jax.lax.scan(
+            _coda_block_step_with_kv, (coda_blocks_buf, kv_zero, kv_zero), block_xs
+        )
+    else:
+      l_globals = self.cfg.n_write_layers + jnp.arange(n_coda, dtype=jnp.int32)
+      kg_xs = jnp.swapaxes(k_glob_coda, 0, 1)
+      vg_xs = jnp.swapaxes(v_glob_coda, 0, 1)
+      has_tn_xs, tn_slot_xs = (
+          _make_tn_schedule(self.cfg.n_write_layers, n_coda, coda_tn_idx)
+          if n_tn_coda > 0
+          else (None, None)
       )
+      scan_xs = (l_globals, layer_params, kg_xs, vg_xs, has_tn_xs, tn_slot_xs)
+      if not capture_last_kv:
+        coda_blocks_buf, _ = jax.lax.scan(_coda_attn_step, coda_blocks_buf, scan_xs)
+      else:
+        kv_zero = jnp.zeros(
+            (bsz, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim), dtype=block_states_full.dtype
+        )
+        (coda_blocks_buf, k_loc_last, v_loc_last), _ = jax.lax.scan(
+            _coda_attn_step_with_kv, (coda_blocks_buf, kv_zero, kv_zero), scan_xs
+        )
 
     h_final = block_attn_res(coda_blocks_buf, self.final_attn_res_q, eps=self.cfg.rms_norm_eps)
     return self.final_norm(h_final), k_loc_last, v_loc_last
@@ -1181,7 +1565,7 @@ class MTPHead(nn.Module):
     assert self.cfg.mtp_kv_share, "forward_decode_step requires mtp_kv_share=True"
     fused = jnp.concatenate([self.h_norm(h_final_t), self.emb_norm(next_tok_emb_t)], axis=-1)
     x = self.proj_fuse(fused)
-    last_l = self.cfg.n_layers - 1
+    last_l = self.cfg.n_attn_layers - 1
     attn_out = self.attn.forward_decode_step(
         self.attn_norm(x),
         q_pos=cur_pos + 1,
@@ -1291,7 +1675,7 @@ class YAMModel(nn.Module):
     if self.is_initializing():
       # Initialize trunk parameters in a single lightweight chunk pass (0 scan overhead!).
       k_buf0 = jnp.zeros(
-          (bsz, self.cfg.n_layers, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim),
+          (bsz, self.cfg.n_attn_layers, self.cfg.n_kv_heads, seq_len, self.cfg.head_dim),
           dtype=self.cfg.dtype,
       )
       v_buf0 = jnp.zeros_like(k_buf0)
@@ -1322,8 +1706,8 @@ class YAMModel(nn.Module):
           self.cfg.n_kv_sources, bsz, seq_len, self.cfg.d_model
       )
 
-    k_glob_coda = k_buf[:, self.cfg.n_write_layers :]
-    v_glob_coda = v_buf[:, self.cfg.n_write_layers :]
+    k_glob_coda = k_buf[:, self.cfg.n_write_attn_layers :]
+    v_glob_coda = v_buf[:, self.cfg.n_write_attn_layers :]
     embed_table = self.variables["params"]["embed"]["embedding"]
 
     logits = self.coda(
@@ -1442,8 +1826,8 @@ def eval_loss_chunked(
   h_final = coda_mod.apply(
       {"params": params["coda"]},
       block_states_full,
-      k_buf[:, cfg.n_write_layers :],
-      v_buf[:, cfg.n_write_layers :],
+      k_buf[:, cfg.n_write_attn_layers :],
+      v_buf[:, cfg.n_write_attn_layers :],
       tn_k_coda,
       tn_v_coda,
       method=CodaAndHead.forward_hidden,
@@ -1500,8 +1884,8 @@ def value_and_grad_with_kv_diag(
     block_states_full = all_bs_in.transpose(1, 2, 0, 3, 4).reshape(
         cfg.n_kv_sources, bsz, seq_len, cfg.d_model
     )
-    k_glob_coda = k_in[:, cfg.n_write_layers :]
-    v_glob_coda = v_in[:, cfg.n_write_layers :]
+    k_glob_coda = k_in[:, cfg.n_write_attn_layers :]
+    v_glob_coda = v_in[:, cfg.n_write_attn_layers :]
     if mtp_mod is not None and cfg.mtp_kv_share:
       h_final, k_loc_last, v_loc_last = coda_mod.apply(
           {"params": p_c},
@@ -1625,39 +2009,44 @@ def value_and_grad_with_kv_diag(
 
 
 def init_decode_cache(bsz: int, max_len: int, cfg: YAMConfig) -> DecodeCache:
-  """Initialize compact FlashTPA autoregressive decode cache."""
+  """Initialize compact FlashTPA + Mamba-3 autoregressive decode cache."""
   dtype = cfg.dtype
+  n_al = cfg.n_attn_layers
+  n_ml = cfg.n_mamba_layers
   conv_pad = cfg.kv_conv_kernel - 1
   tn_conv_pad = cfg.tn_gram_conv_kernel - 1
   n_tn_total = len(cfg.tn_gram_layers) if cfg.use_tn_gram else 0
   return DecodeCache(
       cur_pos=jnp.array(0, dtype=jnp.int32),
-      a_k_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_k, cfg.n_layers, cfg.n_kv_heads), dtype=dtype),
+      a_k_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_k, n_al, cfg.n_kv_heads), dtype=dtype),
       b_k_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_k, cfg.head_dim), dtype=dtype),
-      a_v_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_v, cfg.n_layers, cfg.n_kv_heads), dtype=dtype),
+      a_v_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_v, n_al, cfg.n_kv_heads), dtype=dtype),
       b_v_cache=jnp.zeros((bsz, max_len, cfg.tpa_rank_v, cfg.head_dim), dtype=dtype),
       k_loc_ring=jnp.zeros(
-          (bsz, cfg.n_layers, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype
+          (bsz, n_al, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype
       ),
       v_loc_ring=jnp.zeros(
-          (bsz, cfg.n_layers, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype
+          (bsz, n_al, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype
       ),
       loc_ring_pos=jnp.full((cfg.chunk_size,), -1, dtype=jnp.int32),
-      conv_k_loc=jnp.zeros((bsz, cfg.n_layers, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
-      conv_v_loc=jnp.zeros((bsz, cfg.n_layers, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      conv_k_loc=jnp.zeros((bsz, n_al, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      conv_v_loc=jnp.zeros((bsz, n_al, conv_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
       conv_bk=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_k, cfg.head_dim), dtype=dtype),
       conv_bv=jnp.zeros((bsz, conv_pad, cfg.tpa_rank_v, cfg.head_dim), dtype=dtype),
       tn_token_hist=jnp.full((bsz, cfg.tn_gram_max_order - 1), cfg.vocab_size, dtype=jnp.int32),
       tn_conv=jnp.zeros((bsz, n_tn_total, tn_conv_pad, cfg.d_model), dtype=dtype),
+      mamba_state=make_zero_mamba3_state(bsz, n_ml, cfg),
   )
 
 
 def _scan_decode_layer_group(
     cfg: YAMConfig,
     layer_params: Any,
+    mamba_layer_params: Any,
     tn_gates_params: Any,
     layer_start: int,
     n_group: int,
+    n_blocks_grp: int,
     tn_indices: tuple[int, ...],
     blocks_buf: jax.Array,
     cur_pos: jax.Array,
@@ -1670,19 +2059,19 @@ def _scan_decode_layer_group(
     b_k_cache: jax.Array,
     a_v_grp: jax.Array,
     b_v_cache: jax.Array,
+    mamba_state_grp: Mamba3State,
     tn_k_grp: jax.Array | None,
     tn_v_grp: jax.Array | None,
     tn_conv_grp: jax.Array | None,
 ):
-  """Scan single-token FlashTPA decode over a homogeneous layer group (`trunk` or `coda`)."""
+  """Scan single-token FlashTPA + Mamba-3 decode over a layer group (`trunk` or `coda`)."""
   n_tn = len(tn_indices)
-  l_globals = layer_start + jnp.arange(n_group, dtype=jnp.int32)
-  has_tn_xs, tn_slot_xs = (
-      _make_tn_schedule(layer_start, n_group, tn_indices) if n_tn > 0 else (None, None)
-  )
   layer_eval = YAMLayer(cfg, parent=None)
+  tn_gates_arg = tn_gates_params if n_tn > 0 else None
+  tn_k_arg = tn_k_grp if n_tn > 0 else None
+  tn_v_arg = tn_v_grp if n_tn > 0 else None
 
-  def _body(carry, xs):
+  def _attn_body(carry, xs):
     b_buf, tnc = carry
     l_glob, lp, kl_r, vl_r, ck_p, cv_p, ak_l, av_l, has_tn_l, tn_slot_l = xs
     b_buf, tnc, kl_r_out, vl_r_out, ck_out, cv_out = layer_eval.apply(
@@ -1701,29 +2090,133 @@ def _scan_decode_layer_group(
         b_v_cache,
         has_tn_l,
         tn_slot_l,
-        tn_gates_params if n_tn > 0 else None,
-        tn_k_grp if n_tn > 0 else None,
-        tn_v_grp if n_tn > 0 else None,
+        tn_gates_arg,
+        tn_k_arg,
+        tn_v_arg,
         tnc,
         method=YAMLayer.forward_decode_step_buf,
     )
     return (b_buf, tnc), (kl_r_out, vl_r_out, ck_out, cv_out)
 
-  scan_xs = (
-      l_globals,
-      layer_params,
-      jnp.swapaxes(k_loc_ring_grp, 0, 1),
-      jnp.swapaxes(v_loc_ring_grp, 0, 1),
-      jnp.swapaxes(conv_k_grp, 0, 1),
-      jnp.swapaxes(conv_v_grp, 0, 1),
-      jnp.moveaxis(a_k_grp, 3, 0),
-      jnp.moveaxis(a_v_grp, 3, 0),
-      has_tn_xs,
-      tn_slot_xs,
-  )
-  (blocks_out, tn_conv_out), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
-      _body, (blocks_buf, tn_conv_grp), scan_xs
-  )
+  if cfg.use_mamba3_first_layer:
+    n_b = n_blocks_grp
+    lpb = cfg.layers_per_block
+    attn_lpb = cfg.attn_layers_per_block
+    n_a = n_b * attn_lpb
+    mamba_eval = YAMMamba3Layer(cfg, parent=None)
+
+    l_all = (layer_start + jnp.arange(n_group, dtype=jnp.int32)).reshape(n_b, lpb)
+    l_mamba_xs = l_all[:, 0]
+    l_attn_xs = l_all[:, 1:]
+
+    if n_tn > 0:
+      has_tn_all, tn_slot_all = _make_tn_schedule(layer_start, n_group, tn_indices)
+      has_tn_all = has_tn_all.reshape(n_b, lpb)
+      tn_slot_all = tn_slot_all.reshape(n_b, lpb)
+      has_tn_mamba, tn_slot_mamba = has_tn_all[:, 0], tn_slot_all[:, 0]
+      has_tn_attn, tn_slot_attn = has_tn_all[:, 1:], tn_slot_all[:, 1:]
+    else:
+      has_tn_mamba = tn_slot_mamba = has_tn_attn = tn_slot_attn = None
+
+    layer_params_blk = jax.tree.map(
+        lambda arr: arr.reshape((n_b, attn_lpb) + arr.shape[1:]), layer_params
+    )
+    kl_r_blk = _reshape_attn_by_block(k_loc_ring_grp, n_b, attn_lpb)
+    vl_r_blk = _reshape_attn_by_block(v_loc_ring_grp, n_b, attn_lpb)
+    ck_blk = _reshape_attn_by_block(conv_k_grp, n_b, attn_lpb)
+    cv_blk = _reshape_attn_by_block(conv_v_grp, n_b, attn_lpb)
+    ak_moved = jnp.moveaxis(a_k_grp, 3, 0)
+    av_moved = jnp.moveaxis(a_v_grp, 3, 0)
+    ak_blk = ak_moved.reshape((n_b, attn_lpb) + ak_moved.shape[1:])
+    av_blk = av_moved.reshape((n_b, attn_lpb) + av_moved.shape[1:])
+    mamba_prev_xs = jax.tree.map(lambda arr: jnp.swapaxes(arr, 0, 1), mamba_state_grp)
+
+    def _block_body(carry, b_xs):
+      b_buf, tnc = carry
+      (
+          l_m,
+          mp,
+          m_prev,
+          ht_m,
+          ts_m,
+          l_a,
+          lp_a,
+          kl_a,
+          vl_a,
+          ck_a,
+          cv_a,
+          ak_a,
+          av_a,
+          ht_a,
+          ts_a,
+      ) = b_xs
+      b_buf, tnc, m_next = mamba_eval.apply(
+          {"params": mp},
+          b_buf,
+          l_m,
+          m_prev,
+          ht_m,
+          ts_m,
+          tn_gates_arg,
+          tn_k_arg,
+          tn_v_arg,
+          tnc,
+          method=YAMMamba3Layer.forward_decode_step_buf,
+      )
+      (b_buf, tnc), attn_outs = jax.lax.scan(
+          _attn_body,
+          (b_buf, tnc),
+          (l_a, lp_a, kl_a, vl_a, ck_a, cv_a, ak_a, av_a, ht_a, ts_a),
+      )
+      return (b_buf, tnc), (m_next, attn_outs)
+
+    block_scan_xs = (
+        l_mamba_xs,
+        mamba_layer_params,
+        mamba_prev_xs,
+        has_tn_mamba,
+        tn_slot_mamba,
+        l_attn_xs,
+        layer_params_blk,
+        kl_r_blk,
+        vl_r_blk,
+        ck_blk,
+        cv_blk,
+        ak_blk,
+        av_blk,
+        has_tn_attn,
+        tn_slot_attn,
+    )
+    (blocks_out, tn_conv_out), (mamba_out_xs, (kl_b, vl_b, ck_b, cv_b)) = jax.lax.scan(
+        _block_body, (blocks_buf, tn_conv_grp), block_scan_xs
+    )
+    kl_out = kl_b.reshape((n_a,) + kl_b.shape[2:])
+    vl_out = vl_b.reshape((n_a,) + vl_b.shape[2:])
+    ck_out = ck_b.reshape((n_a,) + ck_b.shape[2:])
+    cv_out = cv_b.reshape((n_a,) + cv_b.shape[2:])
+    mamba_out = jax.tree.map(lambda arr: jnp.swapaxes(arr, 0, 1), mamba_out_xs)
+  else:
+    l_globals = layer_start + jnp.arange(n_group, dtype=jnp.int32)
+    has_tn_xs, tn_slot_xs = (
+        _make_tn_schedule(layer_start, n_group, tn_indices) if n_tn > 0 else (None, None)
+    )
+    scan_xs = (
+        l_globals,
+        layer_params,
+        jnp.swapaxes(k_loc_ring_grp, 0, 1),
+        jnp.swapaxes(v_loc_ring_grp, 0, 1),
+        jnp.swapaxes(conv_k_grp, 0, 1),
+        jnp.swapaxes(conv_v_grp, 0, 1),
+        jnp.moveaxis(a_k_grp, 3, 0),
+        jnp.moveaxis(a_v_grp, 3, 0),
+        has_tn_xs,
+        tn_slot_xs,
+    )
+    (blocks_out, tn_conv_out), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
+        _attn_body, (blocks_buf, tn_conv_grp), scan_xs
+    )
+    mamba_out = mamba_state_grp
+
   return (
       blocks_out,
       tn_conv_out,
@@ -1731,6 +2224,7 @@ def _scan_decode_layer_group(
       jnp.swapaxes(vl_out, 0, 1),
       jnp.swapaxes(ck_out, 0, 1),
       jnp.swapaxes(cv_out, 0, 1),
+      mamba_out,
   )
 
 
@@ -1741,7 +2235,7 @@ def decode_step(
     cfg: YAMConfig,
     return_hidden: bool = False,
 ):
-  """Single-token autoregressive forward pass with compact FlashTPA KV cache.
+  """Single-token autoregressive forward pass with compact FlashTPA + Mamba-3 cache.
 
   Mathematically identical to the chunk-128 training forward pass at every token `t`.
 
@@ -1789,11 +2283,13 @@ def decode_step(
     next_tn_hist = cache.tn_token_hist
 
   n_wl = cfg.n_write_layers
+  n_wa = cfg.n_write_attn_layers
+  n_wm = cfg.n_write_mamba_layers
   n_coda = cfg.n_coda_layers
-  lpb = cfg.layers_per_block
   blocks_buf0 = (
       jnp.zeros((cfg.n_kv_sources, bsz, 1, cfg.d_model), dtype=cfg.dtype).at[0].set(tok_emb)
   )
+  mamba_trunk_in = jax.tree.map(lambda arr: arr[:, :n_wm], cache.mamba_state)
 
   # 2. Recurrent trunk layers (blocks 0 .. n_write_blocks - 1) via lax.scan
   (
@@ -1803,30 +2299,34 @@ def decode_step(
       vl_trunk,
       ck_trunk,
       cv_trunk,
+      mamba_trunk_out,
   ) = _scan_decode_layer_group(
       cfg=cfg,
       layer_params=params["trunk"]["layers"],
+      mamba_layer_params=params["trunk"].get("mamba_layers"),
       tn_gates_params=params["trunk"].get("tn_gates"),
       layer_start=0,
       n_group=n_wl,
+      n_blocks_grp=cfg.n_write_blocks,
       tn_indices=trunk_tn_idx,
       blocks_buf=blocks_buf0,
       cur_pos=cur_pos,
-      k_loc_ring_grp=cache.k_loc_ring[:, :n_wl],
-      v_loc_ring_grp=cache.v_loc_ring[:, :n_wl],
+      k_loc_ring_grp=cache.k_loc_ring[:, :n_wa],
+      v_loc_ring_grp=cache.v_loc_ring[:, :n_wa],
       loc_ring_pos_in=cache.loc_ring_pos,
-      conv_k_grp=cache.conv_k_loc[:, :n_wl],
-      conv_v_grp=cache.conv_v_loc[:, :n_wl],
-      a_k_grp=cache.a_k_cache[:, :, :, :n_wl, :],
+      conv_k_grp=cache.conv_k_loc[:, :n_wa],
+      conv_v_grp=cache.conv_v_loc[:, :n_wa],
+      a_k_grp=cache.a_k_cache[:, :, :, :n_wa, :],
       b_k_cache=cache.b_k_cache,
-      a_v_grp=cache.a_v_cache[:, :, :, :n_wl, :],
+      a_v_grp=cache.a_v_cache[:, :, :, :n_wa, :],
       b_v_cache=cache.b_v_cache,
+      mamba_state_grp=mamba_trunk_in,
       tn_k_grp=tn_k_trunk,
       tn_v_grp=tn_v_trunk,
       tn_conv_grp=tn_conv_trunk,
   )
 
-  # 3. Write compact TPA global KV factors for token `cur_pos`
+  # 3. Write compact TPA global KV factors for token `cur_pos` (Attention layers only)
   (a_k_t, b_k_t, a_v_t, b_v_t), (next_conv_bk, next_conv_bv) = TPAGlobalKVWriter(
       cfg, parent=None
   ).apply(
@@ -1844,9 +2344,10 @@ def decode_step(
   # 4. Coda layers (block N-1; global attention masks `s <= cur_pos - W`, so writing
   #    `cur_pos` above cannot leak into token `cur_pos`.)
   if n_coda > 0:
-    n_coda_blocks = (n_coda + lpb - 1) // lpb
+    n_coda_blocks = cfg.n_coda_blocks
     pad_blocks = jnp.zeros((n_coda_blocks, bsz, 1, cfg.d_model), dtype=cfg.dtype)
     coda_blocks_in = jnp.concatenate([write_block_states, pad_blocks], axis=0)
+    mamba_coda_in = jax.tree.map(lambda arr: arr[:, n_wm:], cache.mamba_state)
     (
         all_blocks_buf,
         tn_conv_coda_out,
@@ -1854,24 +2355,28 @@ def decode_step(
         vl_coda,
         ck_coda,
         cv_coda,
+        mamba_coda_out,
     ) = _scan_decode_layer_group(
         cfg=cfg,
         layer_params=params["coda"]["layers"],
+        mamba_layer_params=params["coda"].get("mamba_layers"),
         tn_gates_params=params["coda"].get("tn_gates"),
         layer_start=n_wl,
         n_group=n_coda,
+        n_blocks_grp=n_coda_blocks,
         tn_indices=coda_tn_idx,
         blocks_buf=coda_blocks_in,
         cur_pos=cur_pos,
-        k_loc_ring_grp=cache.k_loc_ring[:, n_wl:],
-        v_loc_ring_grp=cache.v_loc_ring[:, n_wl:],
+        k_loc_ring_grp=cache.k_loc_ring[:, n_wa:],
+        v_loc_ring_grp=cache.v_loc_ring[:, n_wa:],
         loc_ring_pos_in=cache.loc_ring_pos,
-        conv_k_grp=cache.conv_k_loc[:, n_wl:],
-        conv_v_grp=cache.conv_v_loc[:, n_wl:],
-        a_k_grp=a_k_cache[:, :, :, n_wl:, :],
+        conv_k_grp=cache.conv_k_loc[:, n_wa:],
+        conv_v_grp=cache.conv_v_loc[:, n_wa:],
+        a_k_grp=a_k_cache[:, :, :, n_wa:, :],
         b_k_cache=b_k_cache,
-        a_v_grp=a_v_cache[:, :, :, n_wl:, :],
+        a_v_grp=a_v_cache[:, :, :, n_wa:, :],
         b_v_cache=b_v_cache,
+        mamba_state_grp=mamba_coda_in,
         tn_k_grp=tn_k_coda,
         tn_v_grp=tn_v_coda,
         tn_conv_grp=tn_conv_coda,
@@ -1880,6 +2385,9 @@ def decode_step(
     v_loc_ring = jnp.concatenate([vl_trunk, vl_coda], axis=1)
     conv_k_loc = jnp.concatenate([ck_trunk, ck_coda], axis=1)
     conv_v_loc = jnp.concatenate([cv_trunk, cv_coda], axis=1)
+    mamba_state_out = jax.tree.map(
+        lambda a, b: jnp.concatenate([a, b], axis=1), mamba_trunk_out, mamba_coda_out
+    )
   else:
     all_blocks_buf = write_block_states
     tn_conv_coda_out = None
@@ -1887,6 +2395,7 @@ def decode_step(
     v_loc_ring = vl_trunk
     conv_k_loc = ck_trunk
     conv_v_loc = cv_trunk
+    mamba_state_out = mamba_trunk_out
 
   loc_ring_pos_out = cache.loc_ring_pos.at[cur_pos % cfg.chunk_size].set(cur_pos)
 
@@ -1930,6 +2439,7 @@ def decode_step(
       conv_bv=next_conv_bv,
       tn_token_hist=next_tn_hist,
       tn_conv=tn_conv,
+      mamba_state=mamba_state_out,
   )
   if return_hidden:
     return logits, next_cache, h_final
@@ -2046,25 +2556,45 @@ def estimate_hbm_bytes(
   # FP32 trunk reverse-scan gradient accumulator (only trunk params, ~312M at 800M scale)
   trunk_scan_grad_fp32 = trunk_p * 4
 
-  # Single materialized global KV buffer: fwd BF16 (2 B) + bwd FP32 accumulator (4 B)
+  # Single materialized global KV buffer (Attention layers only): fwd BF16 (2 B) + bwd FP32 (4 B)
   glob_kv_elems = (
-      batch_size_per_device * cfg.n_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2
+      batch_size_per_device * cfg.n_attn_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2
   )
   glob_kv_fwd_bwd = glob_kv_elems * (2 + 4)
 
-  # Saved per-chunk entry boundary states (K_loc/V_loc across all chunks, BF16)
-  boundary_buf = (
-      batch_size_per_device * cfg.n_write_layers * cfg.n_kv_heads * cfg.seq_len * cfg.head_dim * 2 * 2
+  # Saved per-chunk entry boundary states (Attention K_loc/V_loc BF16 + Mamba-3 SSM FP32 states)
+  attn_boundary_buf = (
+      batch_size_per_device
+      * cfg.n_write_attn_layers
+      * cfg.n_kv_heads
+      * cfg.seq_len
+      * cfg.head_dim
+      * 2
+      * 2
   )
+  if cfg.use_mamba3_first_layer:
+    mamba_bytes_per_layer = (
+        cfg.mamba3_nheads * cfg.mamba3_d_state * cfg.mamba3_headdim * 4
+        + cfg.mamba3_nheads * cfg.mamba3_num_rope_angles * 4
+        + cfg.mamba3_mimo_rank * cfg.mamba3_nheads * cfg.mamba3_d_state * 2
+        + cfg.mamba3_nheads * cfg.mamba3_headdim * 2
+    )
+  else:
+    mamba_bytes_per_layer = 0
+  mamba_boundary_buf = (
+      batch_size_per_device * cfg.n_chunks * cfg.n_write_mamba_layers * mamba_bytes_per_layer
+  )
+  boundary_buf = attn_boundary_buf + mamba_boundary_buf
 
   # Chunked linear cross-entropy peak (~2x chunk logits FP32: logits + softmax probs)
   chunked_ce_peak = 2 * batch_size_per_device * cfg.chunk_size * cfg.vocab_size * 4
 
-  # Compact inference TPA KV cache per token (floats) vs standard GQA-4
+  # Compact inference TPA KV cache per token (Attention layers only) vs full-attention GQA-4
   tpa_kv_floats = (cfg.tpa_rank_k + cfg.tpa_rank_v) * (
-      cfg.n_layers * cfg.n_kv_heads + cfg.head_dim
+      cfg.n_attn_layers * cfg.n_kv_heads + cfg.head_dim
   )
   std_gqa_floats = 2 * cfg.n_layers * cfg.n_kv_heads * cfg.head_dim
+  mamba_decode_state_mb = (cfg.n_mamba_layers * mamba_bytes_per_layer) / (1024**2)
 
   static_total = replicated_compute + sharded_master_fp32 + sharded_opt_fp32
   total_before_chunk_acts = (
@@ -2091,4 +2621,5 @@ def estimate_hbm_bytes(
       "tpa_kv_floats_per_tok": float(tpa_kv_floats),
       "std_gqa_floats_per_tok": float(std_gqa_floats),
       "kv_compression_ratio": float(std_gqa_floats / tpa_kv_floats),
+      "mamba3_ssm_state_mb_per_seq": float(mamba_decode_state_mb),
   }

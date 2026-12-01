@@ -130,7 +130,22 @@ def _prepare_compute_params(
         or leaf_name.startswith("norm_")
         or leaf_name.endswith("_norm_scale")
         or leaf_name
-        in ("w_ak", "w_bk", "w_av", "w_bv", "ak_head_gain", "order_absorb", "log_scales")
+        in (
+            "w_ak",
+            "w_bk",
+            "w_av",
+            "w_bv",
+            "ak_head_gain",
+            "order_absorb",
+            "log_scales",
+            "dt_bias",
+            "d_skip",
+            "b_bias",
+            "c_bias",
+            "mimo_x",
+            "mimo_z",
+            "mimo_o",
+        )
     )
     if tn_rank_sharded and is_tn_factors:
       return jax.lax.with_sharding_constraint(x.astype(jnp.float32), tn_factor_sharding)

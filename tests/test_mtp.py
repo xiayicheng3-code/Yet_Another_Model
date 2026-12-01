@@ -140,8 +140,8 @@ def test_kvshare_mtp_decode_matches_training_exact():
   h_final, k_loc_last, v_loc_last = CodaAndHead(cfg, parent=None).apply(
       {"params": params["coda"]},
       bs_full,
-      k_buf[:, cfg.n_write_layers :],
-      v_buf[:, cfg.n_write_layers :],
+      k_buf[:, cfg.n_write_attn_layers :],
+      v_buf[:, cfg.n_write_attn_layers :],
       tnk_cd,
       tnv_cd,
       method=CodaAndHead.forward_hidden_with_last_kv,
@@ -181,6 +181,7 @@ def test_kvshare_mtp_splash_matches_einsum():
       d_model=128,
       n_layers=2,
       n_blocks=2,
+      use_mamba3_first_layer=False,  # Minimal 1L/block Splash check
       n_heads=4,
       n_kv_heads=1,
       head_dim=128,
@@ -270,8 +271,8 @@ def test_soft_mtp_exact_kl_gradient_recovery():
     h_final, k_loc_last, v_loc_last = coda_mod.apply(
         {"params": p["coda"]},
         bs_full,
-        k_buf[:, cfg_soft.n_write_layers :],
-        v_buf[:, cfg_soft.n_write_layers :],
+        k_buf[:, cfg_soft.n_write_attn_layers :],
+        v_buf[:, cfg_soft.n_write_attn_layers :],
         tnk_cd,
         tnv_cd,
         method=CodaAndHead.forward_hidden_with_last_kv,
@@ -387,8 +388,8 @@ def test_mtp_matches_naive_autodiff_and_arm_init_parity():
     h_final, k_loc_last, v_loc_last = coda_mod.apply(
         {"params": p["coda"]},
         bs_full,
-        k_buf[:, cfg_b.n_write_layers :],
-        v_buf[:, cfg_b.n_write_layers :],
+        k_buf[:, cfg_b.n_write_attn_layers :],
+        v_buf[:, cfg_b.n_write_attn_layers :],
         tnk_cd,
         tnv_cd,
         method=CodaAndHead.forward_hidden_with_last_kv,

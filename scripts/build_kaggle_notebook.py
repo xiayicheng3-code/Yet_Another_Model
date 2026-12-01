@@ -78,9 +78,10 @@ CELL_0_HYPERPARAMS = '''\
 # =============================================================================
 # CELL 1: ALL HYPERPARAMETERS & RUN CONFIGURATION (Edit ONLY this cell!)
 # =============================================================================
-# Yet Another Model (YAM): Chunk-128 Recurrent Unified TPA-KV Transformer
+# Yet Another Model (YAM): Chunk-128 Recurrent Hybrid Mamba-3 + Unified TPA-KV Transformer
 #   - Block Attention Residuals (Kimi AttnRes, arXiv:2603.15031)
-#   - Unified per-token TPA KV Writer (arXiv:2501.06425; R_K=R_V=8 -> GQA 16/4, d_h=128)
+#   - Hybrid Mamba-3 MIMO first-layer-per-block (arXiv:2603.15569; R=4, N=64, O(1) SSM state)
+#   - Unified per-token TPA KV Writer (arXiv:2501.06425; R_K=R_V=8 -> 16 Attn layers, 8.00x KV compression)
 #   - Recurrent Transformer (arXiv:2604.21215) + HySparse2 (arXiv:2609.26368) Coda Block
 #   - Joint Softmax (Local SWA-128 + Global <= t-128) + Partial RoPE 0.25 + Output Gate
 #   - Inkling 4-tap Causal KV Conv + Tensorized Engram (TN-gram, arXiv:2606.08347)
@@ -88,22 +89,32 @@ CELL_0_HYPERPARAMS = '''\
 
 # Scaling ladder preset (or set QUICK_TINY_TEST = True for a ~15s smoke check):
 #   "tiny"        -> ~0.7M   (~15s CPU/TPU sanity check)
-#   "small_150m"  -> ~136M   (~1.5-2h ablations on Kaggle TPU v5e-8)
-#   "medium_400m" -> ~391M   (~4-6h single-session run on Kaggle TPU v5e-8)
-#   "full_800m"   -> ~807M   (full target; 1-2 sessions via MAX_SESSION_MINUTES + resume)
+#   "small_150m"  -> ~138M   (~1.5-2h ablations on Kaggle TPU v5e-8)
+#   "medium_400m" -> ~396M   (~4-6h single-session run on Kaggle TPU v5e-8)
+#   "full_800m"   -> ~820M   (full target; 1-2 sessions via MAX_SESSION_MINUTES + resume)
 #   "custom"      -> uses the raw values below untouched
 MODEL_PRESET = "full_800m"
 QUICK_TINY_TEST = False
 
-# --- 1. Architecture (~408M dense backbone + ~399M TN-gram = ~807M total) ---
+# --- 1. Architecture (~421M dense hybrid backbone + ~399M TN-gram = ~820M total) ---
 VOCAB_SIZE = 50_304             # GPT-2 (50,257) padded to multiple of 128
 SEQ_LEN = 2048                  # 16 chunks of CHUNK_SIZE=128
 CHUNK_SIZE = 128                # Exact sliding-window size W and parallel chunk size
 
 D_MODEL = 1024
 N_LAYERS = 24
-N_BLOCKS = 8                    # 8 AttnRes blocks x 3 layers/block
+N_BLOCKS = 8                    # 8 AttnRes blocks x 3 layers/block (1 Mamba-3 + 2 Attn per block)
 DROP_LAST_BLOCK_FROM_KV = True  # Blocks 0..6 (21L) write global KV; Block 7 (3L) is parallel coda
+
+USE_MAMBA3_FIRST_LAYER = True   # Layer 0 of each AttnRes block = Mamba-3 MIMO (arXiv:2603.15569)
+MAMBA3_D_STATE = 64             # SSM state dim N (MIMO N=64 matches Mamba-2 N=128 at 2x smaller state)
+MAMBA3_EXPAND = 2               # d_inner = expand * d_model
+MAMBA3_HEADDIM = 64             # Per-head feature dim P (nheads = d_inner // headdim)
+MAMBA3_NGROUPS = 1              # Shared B/C groups (MVA head structure)
+MAMBA3_MIMO_RANK = 4            # R=4 MIMO (set 1 for SISO; same O(1) state, 4x decode arithmetic intensity)
+MAMBA3_ROPE_FRACTION = 0.5      # Complex-valued state transition via data-dependent RoPE
+MAMBA3_CHUNK_SIZE = 32          # SSD sub-chunk C (32 * R=4 = 128 TPU v5e MXU tile)
+MAMBA3_OUTPROJ_NORM = True      # Pre-gate headwise RMSNorm (Paper Sec. 3.4 for hybrid long-context)
 
 N_HEADS = 16                    # Query heads (GQA 4:1 -> 512 FLOPs/byte > 240 v5e ridge)
 N_KV_HEADS = 4                  # Per-layer GQA KV heads
@@ -249,6 +260,9 @@ if _active_preset == "tiny":
   D_MODEL = 64
   N_LAYERS = 6
   N_BLOCKS = 3
+  MAMBA3_D_STATE = 16
+  MAMBA3_HEADDIM = 16
+  MAMBA3_CHUNK_SIZE = 4
   N_HEADS = 4
   N_KV_HEADS = 2
   HEAD_DIM = 16
@@ -399,6 +413,15 @@ model_cfg = YAMConfig(
     n_layers=N_LAYERS,
     n_blocks=N_BLOCKS,
     drop_last_block_from_kv=DROP_LAST_BLOCK_FROM_KV,
+    use_mamba3_first_layer=USE_MAMBA3_FIRST_LAYER,
+    mamba3_d_state=MAMBA3_D_STATE,
+    mamba3_expand=MAMBA3_EXPAND,
+    mamba3_headdim=MAMBA3_HEADDIM,
+    mamba3_ngroups=MAMBA3_NGROUPS,
+    mamba3_mimo_rank=MAMBA3_MIMO_RANK,
+    mamba3_rope_fraction=MAMBA3_ROPE_FRACTION,
+    mamba3_chunk_size=MAMBA3_CHUNK_SIZE,
+    mamba3_outproj_norm=MAMBA3_OUTPROJ_NORM,
     n_heads=N_HEADS,
     n_kv_heads=N_KV_HEADS,
     head_dim=HEAD_DIM,
@@ -474,6 +497,11 @@ print(f"\\n=== KV Cache & HBM Estimate ({jax.device_count()} device(s), B/dev={t
 print(f"  Standard GQA KV cache     : {_hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
 print(f"  Compact TPA KV cache      : {_hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
 print(f"  KV compression ratio      : {_hbm['kv_compression_ratio']:.2f}x")
+if model_cfg.use_mamba3_first_layer:
+  print(
+      f"  Mamba-3 SSM state (O(1))  : {_hbm['mamba3_ssm_state_mb_per_seq']:.2f} MiB / seq "
+      f"({model_cfg.n_mamba_layers} Mamba-3 + {model_cfg.n_attn_layers} Attn layers)"
+  )
 print(f"  Replicated compute weights: {_hbm['replicated_bf16_gib']:.2f} GiB / chip")
 print(f"  Sharded FP32 master       : {_hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
 print(f"  Sharded FP32 opt state    : {_hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")
@@ -731,6 +759,7 @@ def build_notebook() -> dict:
   tn_gram_body = _strip_yam_imports((YAM_DIR / "tn_gram.py").read_text())
   tpa_kv_body = _strip_yam_imports((YAM_DIR / "tpa_kv.py").read_text())
   attention_body = _strip_yam_imports((YAM_DIR / "attention.py").read_text())
+  mamba3_body = _strip_yam_imports((YAM_DIR / "mamba3.py").read_text())
   model_body = _strip_yam_imports((YAM_DIR / "model.py").read_text())
   optim_body = _strip_yam_imports((YAM_DIR / "optim.py").read_text())
   train_body = _strip_yam_imports((YAM_DIR / "train.py").read_text())
@@ -745,11 +774,12 @@ def build_notebook() -> dict:
           "1. Environment, TPU check & `YAMConfig` / `TrainConfig`\n"
           "2. Core ops (`RMSNorm`, Partial RoPE `0.25`, XLA 4-tap causal conv, `block_attn_res`)\n"
           "3. Tensorized Engram (`TN-gram`, order 5)\n"
-          "4. Unified Global TPA KV Writer (`R_K = R_V = 8` → per-layer GQA)\n"
+          "4. Unified Global TPA KV Writer (`R_K = R_V = 8` → Attention layers GQA)\n"
           "5. Joint-Softmax GQA Attention (`online_einsum` + TPU Pallas `splash`) & FlashTPA Decode\n"
-          "6. `YAMModel`, memory-safe custom VJP chunk-128 scan, parallel Coda block & `decode_step`\n"
-          "7. Optimizer (`Muon` + `AdamW` + high-LR `TN-gram`) & ZeRO-1 TPU sharding + Orbax checkpointing\n"
-          "8. Zero-RAM parameter & HBM audit, Unified HF Hub + Kaggle Hub `DATA_MODE = \"mix\"` streaming "
+          "6. **Mamba-3 MIMO** (`arXiv:2603.15569`) Sequence Mixer for Layer 0 of each AttnRes block\n"
+          "7. `YAMModel`, memory-safe custom VJP chunk-128 scan, parallel Coda block & `decode_step`\n"
+          "8. Optimizer (`Muon` + `AdamW` + high-LR `TN-gram`) & ZeRO-1 TPU sharding + Orbax checkpointing\n"
+          "9. Zero-RAM parameter & HBM audit, Unified HF Hub + Kaggle Hub `DATA_MODE = \"mix\"` streaming "
           "pipeline (with WSD Stage-2 annealing & background prefetching), Training loop, and Decode sanity check",
           "cell-01b-overview",
       ),
@@ -784,6 +814,13 @@ def build_notebook() -> dict:
           "# =============================================================================\n"
           + attention_body,
           "cell-06-attention",
+      ),
+      _code_cell(
+          "# =============================================================================\n"
+          "# CELL 6b: Mamba-3 MIMO Sequence Mixer (arXiv:2603.15569, Layer 0 per Block)\n"
+          "# =============================================================================\n"
+          + mamba3_body,
+          "cell-06b-mamba3",
       ),
       _code_cell(
           "# =============================================================================\n"
