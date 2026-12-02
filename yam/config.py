@@ -86,7 +86,7 @@ class YAMConfig:
   dtype_str: Literal["bfloat16", "float32"] = "bfloat16"
 
   # Execution backend knobs
-  attn_backend: Literal["online_einsum", "splash"] = "online_einsum"
+  attn_backend: Literal["online_einsum", "splash", "coda_splash"] = "online_einsum"
   splash_interpret: bool = False
   use_custom_vjp_scan: bool = True
   remat_coda_layers: bool = True
@@ -358,8 +358,8 @@ class YAMConfig:
 class TrainConfig:
   """Training hyperparameters tuned for Kaggle TPU v5e-8 (8 x 16 GB HBM, ZeRO-1)."""
 
-  batch_size_per_device: int = 8  # Global batch = 64 seqs * 2048 = 131,072 tok/microstep
-  grad_accum_steps: int = 2  # Effective batch = 262,144 tokens/step
+  batch_size_per_device: int = 16  # Global batch = 128 seqs * 2048 = 262,144 tok/step (no accum)
+  grad_accum_steps: int = 1  # Effective batch = 262,144 tokens/step (halves ICI collectives & scan weight reads)
   total_steps: int = 20_000
   warmup_steps: int = 500
   decay_steps: int = 2_000  # WSD cooldown phase

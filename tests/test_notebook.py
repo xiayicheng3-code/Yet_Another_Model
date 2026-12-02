@@ -74,3 +74,50 @@ def test_kaggle_notebook_structure_and_end_to_end_execution():
   assert all(v == v and v > 0 for v in ns["history"]["loss"])
   assert all(v > 0 for v in ns["history"]["kv_grad_ratio"])
   assert len(ns["_generated"]) == 16
+
+
+def test_smoke2_backend_bench_notebook_end_to_end(tmp_path):
+  """Execute Smoke Run #2 benchmark notebook standalone (einsum 1x2, einsum 2x1, splash, coda_splash)."""
+  smoke2_path = REPO_ROOT / "notebooks" / "yam_smoke2_backend_bench_tpu_v5e8.ipynb"
+  assert smoke2_path.exists(), f"Missing Smoke Run #2 notebook at {smoke2_path}"
+  nb = json.loads(smoke2_path.read_text(encoding="utf-8"))
+  cells = nb["cells"]
+  assert cells[0]["cell_type"] == "code"
+
+  first_src = "".join(cells[0]["source"])
+  for key in ("BENCH_CASES", "splash", "coda_splash", "online_einsum", "MAMBA3_MIMO_RANK"):
+    assert key in first_src, f"Expected {key!r} in Smoke Run #2 Cell 1"
+
+  for idx, cell in enumerate(cells):
+    if cell["cell_type"] == "code":
+      src = "".join(cell["source"])
+      assert "from yam" not in src and "import yam" not in src, (
+          f"Smoke2 cell {idx} still imports local `yam` package!"
+      )
+
+  ns: dict = {"__name__": "__main__"}
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != REPO_ROOT.resolve()]
+  try:
+    for idx, cell in enumerate(cells):
+      if cell["cell_type"] != "code":
+        continue
+      src = "".join(cell["source"])
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace('OUT_DIR = "/kaggle/working/yam_smoke2_bench"', f'OUT_DIR = "{tmp_path}"')
+      exec(compile(src, f"{smoke2_path.name}#cell_{idx}", "exec"), ns, ns)
+  finally:
+    sys.path = old_sys_path
+
+  results = ns["bench_results"]
+  assert len(results) == 4
+  assert {r["attn_backend"] for r in results} == {"online_einsum", "splash", "coda_splash"}
+  base_l1 = results[0]["step1_loss"]
+  base_lf = results[0]["final_loss"]
+  for r in results:
+    assert r["steady_tok_s"] > 0.0
+    assert abs(r["step1_loss"] - base_l1) < 1e-3, f"Step-1 loss mismatch on {r['name']}: {r['step1_loss']} vs {base_l1}"
+    assert abs(r["final_loss"] - base_lf) < 1e-3, f"Final loss mismatch on {r['name']}: {r['final_loss']} vs {base_lf}"
+  assert ns["decode_summary"]["decode_tok_s"] > 0.0
+  assert (tmp_path / "smoke2_bench_results.json").exists()

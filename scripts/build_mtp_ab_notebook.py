@@ -149,13 +149,13 @@ TN_GRAM_CONV_KERNEL = 4
 
 TIE_EMBEDDINGS = True
 DTYPE = "bfloat16"              # "bfloat16" on TPU v5e-8 ("float32" for CPU debugging)
-ATTN_BACKEND = "online_einsum"  # "online_einsum" or "splash" (TPU Pallas Splash)
+ATTN_BACKEND = "online_einsum"  # "online_einsum", "splash" (TPU Pallas), or "coda_splash" (hybrid)
 USE_CUSTOM_VJP_SCAN = True
 REMAT_CODA_LAYERS = True
 
 # --- 3. Training & Optimizer (identical schedule & LRs for both arms) ---
-BATCH_SIZE_PER_DEVICE = 8       # 8 chips x 8 = 64 seqs/microstep = 131,072 tok/microstep
-GRAD_ACCUM_STEPS = 2            # Effective batch = 262,144 tokens/step
+BATCH_SIZE_PER_DEVICE = 16      # 8 chips x 16 = 128 seqs/step = 262,144 tok/step (no accum!)
+GRAD_ACCUM_STEPS = 1            # Halves chunk-128 weight reads & ZeRO-1 ICI collectives per step
 TOTAL_STEPS = 4_000             # ~1.05B tokens per arm (set 8_000 for ~2.1B tok/arm)
 WARMUP_STEPS = 200
 DECAY_STEPS = 400               # WSD cosine cooldown

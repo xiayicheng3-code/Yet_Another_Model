@@ -68,10 +68,12 @@ def main() -> None:
   )
   parser.add_argument("--data-bin", type=str, default=None, help="Path to memmapped token .bin file")
   parser.add_argument("--token-dtype", choices=["uint16", "uint32"], default="uint16")
-  parser.add_argument("--attn-backend", choices=["online_einsum", "splash"], default="online_einsum")
+  parser.add_argument(
+      "--attn-backend", choices=["online_einsum", "splash", "coda_splash"], default="online_einsum"
+  )
   parser.add_argument("--steps", type=int, default=100)
-  parser.add_argument("--batch-per-device", type=int, default=8)
-  parser.add_argument("--grad-accum", type=int, default=2)
+  parser.add_argument("--batch-per-device", type=int, default=16)
+  parser.add_argument("--grad-accum", type=int, default=1)
   parser.add_argument("--kv-hop-gamma", type=float, default=1.0)
   parser.add_argument("--log-every", type=int, default=10)
   parser.add_argument("--ckpt-dir", type=str, default=None)

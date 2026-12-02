@@ -143,13 +143,13 @@ MTP_KV_SHARE = True             # GLM-5.2 KVShare (reuses Layer L-1 local+global
 
 TIE_EMBEDDINGS = True
 DTYPE = "bfloat16"              # "bfloat16" on TPU v5e-8 ("float32" for CPU debugging)
-ATTN_BACKEND = "online_einsum"  # "online_einsum" (zero KV copy) or "splash" (TPU Pallas Splash)
+ATTN_BACKEND = "online_einsum"  # "online_einsum", "splash" (TPU Pallas), or "coda_splash" (hybrid)
 USE_CUSTOM_VJP_SCAN = True      # Memory-safe O(1)-KV-buffer reverse scan (FP32 grad accum)
 REMAT_CODA_LAYERS = True        # Activation checkpointing on parallel coda block
 
 # --- 2. Training & Optimizer (Muon + AdamW + High-LR TN-gram AdamW) ---
-BATCH_SIZE_PER_DEVICE = 8       # 8 chips x 8 = 64 seqs/microstep = 131,072 tok/microstep
-GRAD_ACCUM_STEPS = 2            # Effective batch = 262,144 tokens/step
+BATCH_SIZE_PER_DEVICE = 16      # 8 chips x 16 = 128 seqs/step = 262,144 tok/step (no accum!)
+GRAD_ACCUM_STEPS = 1            # Halves chunk-128 weight reads & ZeRO-1 ICI collectives per step
 TOTAL_STEPS = 20_000            # ~5.24B tokens at 262k tok/step
 WARMUP_STEPS = 500
 DECAY_STEPS = 2_000             # WSD cosine cooldown length

@@ -55,7 +55,7 @@ Full preset (`YAMConfig.default_800m()`): **~421M dense hybrid backbone + ~399M 
 - `yam/nn_ops.py` — `RMSNorm`, Partial RoPE (`0.25`), XLA-unrolled 4-tap causal conv, `block_attn_res`
 - `yam/tn_gram.py` — `TNGramMemory` (pre-scan CP lookup + rank-sharded FP32 mode + absorbed K/V) and `TNGramGate`
 - `yam/tpa_kv.py` — `TPAGlobalKVWriter` and `expand_tpa_factors_to_gqa`
-- `yam/attention.py` — Joint-Softmax GQA (`online_einsum` and TPU Pallas static-mask + `SegmentIds` `splash` backends), `KVShareQueryAttention` (MTP-1 KV reuse), and factor-space FlashTPA `decode_step_tpa_joint_attention`
+- `yam/attention.py` — Joint-Softmax GQA (`online_einsum`, TPU Pallas static-mask + `SegmentIds` `splash`, and hybrid `coda_splash` backends), `KVShareQueryAttention` (MTP-1 KV reuse), and factor-space FlashTPA `decode_step_tpa_joint_attention`
 - `yam/mamba3.py` — `Mamba3Mixer`, `Mamba3State`, exact TPU-MXU sub-chunked exponential-trapezoidal SSD (`_mamba3_ssd_subchunk`), data-dependent complex RoPE, MIMO rank-`R` updates, and single-token O(1) decode
 - `yam/model.py` — `YAMModel`, `YAMMamba3Layer`, `YAMLayer`, `chunked_linear_cross_entropy`, FP32-accumulating `jax.custom_vjp` chunk-128 reverse scan, parallel Coda block, parallel `MTPHead` (`KVShare` + `Soft-MTP`), `value_and_grad_with_kv_diag`, `eval_loss_chunked`, and exact `init_decode_cache` / `decode_step` / `draft_mtp_step`
 - `yam/optim.py` — `optax.multi_transform`: Muon (2D & batched-3D matrices) + AdamW + high-LR zero-WD AdamW for TN-gram tables with WSD schedule
@@ -63,12 +63,14 @@ Full preset (`YAMConfig.default_800m()`): **~421M dense hybrid backbone + ~399M 
 - `yam/data.py` — Unified HF Hub + Kaggle Hub streaming mixer (`MixedDataPipeline`, `DEFAULT_DATA_MIX`, `PrefetchDataLoader`, `compute_stage2_start_step`) mixing `"hf"`, `"kaggle_files"`, `"kaggle_bin"`, `"local_files"`, `"local_bin"`, and `"synthetic"` with WSD Stage-2 cooldown annealing and deterministic 1-thread background prefetching
 - `notebooks/yam_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 training notebook** (Cell 1 configures all hyperparameters & `DATA_MIX`; zero external repo imports required)
 - `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 Soft-MTP + KVShare A/B Test notebook** (runs Arm A Baseline NTP vs. Arm B NTP + parallel Soft-MTP / KVShare MTP-1 back-to-back in one session with identical init/data/eval)
+- `notebooks/yam_smoke2_backend_bench_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 Smoke Run #2 Backend & Batch Benchmark notebook** (compares `online_einsum` at `B/dev=8×2` vs. `B/dev=16×1`, `splash`, and `coda_splash` on the updated hybrid Mamba-3 MIMO architecture, plus FlashTPA+Mamba-3 decode speed)
 - `scripts/build_kaggle_notebook.py` — Rebuilds `notebooks/yam_kaggle_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/build_mtp_ab_notebook.py` — Rebuilds `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` directly from `yam/`
+- `scripts/build_smoke2_bench_notebook.py` — Rebuilds `notebooks/yam_smoke2_backend_bench_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/inspect_model.py` — Zero-RAM parameter breakdown & TPU v5e-8 HBM estimator across the full scaling ladder
 - `scripts/train_kaggle_tpu.py` — Ready-to-run Kaggle TPU v5e-8 CLI training script with resume & session-limit checkpointing
 - `scripts/generate_demo.py` — JIT-compiled FlashTPA single-token autoregressive decoding demo
-- `tests/` — Mamba-3 MIMO/SISO SSD vs. single-token decode & autodiff (`test_mamba3.py`), causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, unified HF/Kaggle streaming mixer & WSD Stage-2 prefetching (`test_data.py`), and standalone notebook execution tests
+- `tests/` — Mamba-3 MIMO/SISO SSD vs. single-token decode & autodiff (`test_mamba3.py`), causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, unified HF/Kaggle streaming mixer & WSD Stage-2 prefetching (`test_data.py`), and standalone execution tests for all three Kaggle notebooks
 - `experiments/` — Logged Kaggle TPU v5e-8 ablation runs & analysis reports (starting with [`mtp_ab_small_150m_20261201/`](experiments/mtp_ab_small_150m_20261201/README.md))
 
 ---
@@ -77,19 +79,21 @@ Full preset (`YAMConfig.default_800m()`): **~421M dense hybrid backbone + ~399M 
 
 ### 1. Run directly on Kaggle TPU v5e-8 (Single-Notebook Workflows)
 - **Main pretraining notebook:** Upload `notebooks/yam_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, and edit only **Cell 1** to choose `MODEL_PRESET` (`"tiny"`, `"small_150m"`, `"medium_400m"`, or `"full_800m"`), Mamba-3 hybrid controls (`USE_MAMBA3_FIRST_LAYER`, `MAMBA3_MIMO_RANK`, `MAMBA3_D_STATE`), optional `USE_MTP` (`USE_SOFT_MTP`, `MTP_KV_SHARE`), optimizer, data (`DATA_MODE = "mix"` by default, or `"hf_stream"`, `"bin"`, `"synthetic"`), and Orbax checkpointing settings.
-- **Unified HF Hub + Kaggle Hub `DATA_MODE = "mix"` streaming:** Both notebooks default to `DATA_MODE = "mix"` with `PREFETCH_BATCHES = 4` (deterministic 1-thread background prefetch queue overlapping HTTP + `tiktoken` with TPU execution) and `ENABLE_WSD_STAGE2_MIX = True` (automatically shifts sampling weights from Stage-1 broad pretraining to Stage-2 math/code/synthetic annealing during the final `DECAY_STEPS` WSD cooldown). Edit `DATA_MIX` in Cell 1 to combine any mix of ungated HuggingFace Hub streams (`"hf"` — default: `karpathy/climbmix-400b-shuffle`, `HuggingFaceFW/dclm_100BT-shuffled`, `codeparrot/codeparrot-clean`, `HuggingFaceTB/finemath/finemath-3plus`, `HuggingFaceTB/smollm-corpus/cosmopedia-v2`) with Kaggle Hub datasets (`"kaggle_bin"` zero-copy `np.memmap` or `"kaggle_files"` lazy Parquet/JSONL/TXT streaming via `kagglehub.dataset_download`).
+- **Smoke Run #2 backend & batch benchmark notebook:** Upload `notebooks/yam_smoke2_backend_bench_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, and hit **Run All** to benchmark `online_einsum` (`B/dev=8×2` vs. `16×1`), `splash`, and `coda_splash` on the hybrid Mamba-3 MIMO architecture with exact step-1 loss parity, cold compile time, steady `tok/s`, XLA peak HBM, and single-token decode speed.
+- **Unified HF Hub + Kaggle Hub `DATA_MODE = "mix"` streaming:** Both training notebooks default to `DATA_MODE = "mix"` with `PREFETCH_BATCHES = 4` (deterministic 1-thread background prefetch queue overlapping HTTP + `tiktoken` with TPU execution) and `ENABLE_WSD_STAGE2_MIX = True` (automatically shifts sampling weights from Stage-1 broad pretraining to Stage-2 math/code/synthetic annealing during the final `DECAY_STEPS` WSD cooldown). Edit `DATA_MIX` in Cell 1 to combine any mix of ungated HuggingFace Hub streams (`"hf"` — default: `karpathy/climbmix-400b-shuffle`, `HuggingFaceFW/dclm_100BT-shuffled`, `codeparrot/codeparrot-clean`, `HuggingFaceTB/finemath/finemath-3plus`, `HuggingFaceTB/smollm-corpus/cosmopedia-v2`) with Kaggle Hub datasets (`"kaggle_bin"` zero-copy `np.memmap` or `"kaggle_files"` lazy Parquet/JSONL/TXT streaming via `kagglehub.dataset_download`).
 - **Single-run Soft-MTP + KVShare A/B test notebook:** Upload `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, edit **Cell 1** (`MODEL_PRESET = "small_150m"`, `MTP_LOSS_WEIGHT = 0.3`, `USE_SOFT_MTP = True`, `MTP_KV_SHARE = True`, `DATA_MODE = "mix"` / `"hf_stream"` / `"bin"`), and hit **Run All**. Both Arm A (Baseline NTP) and Arm B (NTP + parallel MTP-1 reusing Layer `L-1`'s local+global KV with Soft-MTP KL gradient-recovery routing) run sequentially on identical initial shared weights, identical token batches, and identical zero-leakage held-out NTP validation batches, ending with a matched-step & matched-wall-clock verdict table, 2×2 plot dashboard, and `ab_results.json`.
 - Set `QUICK_TINY_TEST = True` in Cell 1 for a fast (~15–25s) sanity check before scaling up.
 - `MAX_SESSION_MINUTES = 480` (or `MAX_ARM_MINUTES = 240` in the A/B notebook) automatically saves Orbax checkpoints and exits cleanly before Kaggle's 9-hour TPU session cutoff.
-- If you modify anything inside `yam/`, regenerate both standalone notebooks with:
+- If you modify anything inside `yam/`, regenerate all three standalone notebooks with:
 ```bash
 python scripts/build_kaggle_notebook.py
 python scripts/build_mtp_ab_notebook.py
+python scripts/build_smoke2_bench_notebook.py
 ```
 
 ### 2. Inspect scaling ladder & TPU v5e-8 HBM budget (CLI)
 ```bash
-PYTHONPATH=. python scripts/inspect_model.py --all --batch-per-chip 8
+PYTHONPATH=. python scripts/inspect_model.py --all --batch-per-chip 16
 ```
 
 ### 3. Run verification test suite
@@ -99,12 +103,12 @@ pytest -v
 
 ### 4. Launch training via CLI script
 ```bash
-# Fast ablation ladder rung (small_150m)
+# Fast ablation ladder rung (small_150m, B/dev=16 x grad_accum=1 = 262,144 tok/step)
 PYTHONPATH=. python scripts/train_kaggle_tpu.py \
   --preset small_150m \
   --steps 200 \
-  --batch-per-device 8 \
-  --grad-accum 2 \
+  --batch-per-device 16 \
+  --grad-accum 1 \
   --attn-backend online_einsum
 
 # Full 800M on memmapped uint16 token stream (e.g., FineWeb GPT-2 .bin)

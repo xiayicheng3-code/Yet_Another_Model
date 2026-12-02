@@ -310,7 +310,7 @@ def full_seq_joint_attention(
   w = cfg.chunk_size
   scale = head_dim ** -0.5
 
-  if cfg.attn_backend == "splash":
+  if cfg.attn_backend in ("splash", "coda_splash"):
     k_all = jnp.concatenate([k_glob, k_loc], axis=2)  # [B, H_kv, 2T, d_h]
     v_all = jnp.concatenate([v_glob, v_loc], axis=2)
     kern = _make_coda_splash_kernel(n_heads, seq_len, w, cfg.splash_interpret)

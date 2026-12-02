@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-01
 - **Raw Kaggle Log:** [kaggle_tpu_v5e8.log](./kaggle_tpu_v5e8.log)
-- **Notebook:** [notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb](../../notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb)
+- **Archived Notebook Snapshot (frozen @ `2e2cc10`):** [yam_mtp_ab_kaggle_tpu_v5e8.ipynb](./yam_mtp_ab_kaggle_tpu_v5e8.ipynb) *(exact pre-`lax.scan` / pre-Mamba-3 notebook that produced this run & its Orbax checkpoints; will not be modified by future rebuilds)*
 - **Hardware & Stack:** Kaggle Cloud TPU **v5e-8** (`8 × 15.75 GiB` HBM), `JAX 0.11.0 | Flax 0.12.8 | Optax 0.2.9`, `bfloat16` compute + `shard_map` ZeRO-1 + rank-sharded FP32 `TN-gram`
 - **Model Preset:** `small_150m` (`12` layers = `4` blocks × `3` layers, `d_model = 512`, `n_heads = 8`, `n_kv_heads = 2`, `head_dim = 128`, `d_ff = 1536`, `R_K = R_V = 4`, `TN-gram` order `5` / `R_TN = 256` at layer `1`, `seq_len = 2048`, `chunk_size = 128`)
   - **Arm A (Baseline Pure NTP):** `70.54M` backbone + `65.44M` TN-gram = **`135.98M` total** (`use_mtp = False`)
