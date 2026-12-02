@@ -379,4 +379,8 @@ class TrainConfig:
   log_every: int = 10
   ckpt_every: int = 1000
   ckpt_dir: str = "checkpoints/yam_800m"
+  keep_last_n_ckpts: int = 2  # Prune older checkpoints in ckpt_dir to stay under Kaggle's 20 GiB disk cap
   max_session_minutes: float | None = 480.0  # Auto-checkpoint & stop cleanly before Kaggle's 9h cap
+  remaining_quota_hours: float | None = None  # Remaining weekly Kaggle TPU quota (hours); None = ignore
+  quota_safety_margin_hours: float = 1.0  # Stop this many hours before remaining weekly quota hits 0
+

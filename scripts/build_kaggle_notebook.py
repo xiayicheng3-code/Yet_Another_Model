@@ -245,8 +245,22 @@ EVAL_STEPS = 10
 
 CKPT_DIR = "/kaggle/working/checkpoints/yam_800m"
 CKPT_EVERY = 1000               # Set 0 to disable periodic checkpointing
-RESUME_CKPT_PATH = None         # Set to checkpoint dir (e.g. ".../step_010000") to resume
-MAX_SESSION_MINUTES = 480.0     # Auto-checkpoint & exit at 8h (before Kaggle's 9h TPU cap; None=off)
+KEEP_LAST_N_CKPTS = 2           # Prune older checkpoints in CKPT_DIR (keeps /kaggle/working < 20 GiB)
+SAVE_FINAL_CKPT = True          # Save final checkpoint at loop end if unsaved steps remain
+
+# Safe checkpoint import & resume (works with mounted previous-run Kaggle datasets!):
+RESUME_CKPT_PATH = None         # Optional explicit path (step dir or parent dir); overrides auto-discovery
+AUTO_RESUME_LATEST = True       # Auto-select newest valid, arch-compatible checkpoint across CKPT_SEARCH_DIRS
+CKPT_SEARCH_DIRS = [            # Mount prior run outputs as Kaggle Datasets under /kaggle/input/
+    "/kaggle/working/checkpoints",
+    "/kaggle/input",
+]
+LOAD_WEIGHTS_ONLY = False       # False = full Stage-1 resume; True = fresh optimizer & step=0 (Stage 2 / SFT)
+
+# Per-session 9h guard + weekly Kaggle TPU quota guard:
+MAX_SESSION_MINUTES = 480.0     # Per-session cutoff (8h before Kaggle's 9h TPU cap; None=off)
+REMAINING_QUOTA_HOURS = None    # Enter remaining weekly Kaggle TPU quota in hours (e.g. 4.5 on 3rd run); None=ignore
+QUOTA_SAFETY_MARGIN_HOURS = 1.0 # Stop & save this many hours before REMAINING_QUOTA_HOURS reaches 0
 
 RUN_DECODE_SANITY_CHECK = True  # Run compact FlashTPA single-token decode check at end
 AUTO_INSTALL_DEPS = True        # Auto-install missing tiktoken/datasets/kagglehub on Kaggle TPU VMs
@@ -282,7 +296,10 @@ if _active_preset == "tiny":
   PREFETCH_BATCHES = 2
   LOG_EVERY = 1
   CKPT_EVERY = 0
+  SAVE_FINAL_CKPT = False
+  AUTO_RESUME_LATEST = False
   MAX_SESSION_MINUTES = None
+  REMAINING_QUOTA_HOURS = None
 elif _active_preset == "small_150m":
   D_MODEL = 512
   N_LAYERS = 12
@@ -334,9 +351,14 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Callable, Literal, NamedTuple
+import re
+import shutil
+from typing import Any, Callable, Literal, NamedTuple, Sequence
+
+_SESSION_START_T0 = time.perf_counter()
 
 import numpy as np
 import jax
@@ -468,7 +490,10 @@ train_cfg = TrainConfig(
     log_every=LOG_EVERY,
     ckpt_every=CKPT_EVERY,
     ckpt_dir=CKPT_DIR,
+    keep_last_n_ckpts=KEEP_LAST_N_CKPTS,
     max_session_minutes=MAX_SESSION_MINUTES,
+    remaining_quota_hours=REMAINING_QUOTA_HOURS,
+    quota_safety_margin_hours=QUOTA_SAFETY_MARGIN_HOURS,
 )
 
 print("Config validated:", model_cfg)
@@ -511,33 +536,6 @@ print(f"  Global KV (fwd BF16+bwd32): {_hbm['global_kv_fwd_bwd_gib']:.2f} GiB / 
 print(f"  Chunk boundary states     : {_hbm['boundary_states_gib']:.2f} GiB / chip")
 print(f"  Chunked CE peak (W={model_cfg.chunk_size:<3d})   : {_hbm['chunked_ce_peak_gib']:.2f} GiB / chip")
 print(f"  Total before chunk acts   : {_hbm['estimated_total_before_chunk_acts_gib']:.2f} GiB / 15.75 GiB")
-'''
-
-
-CELL_EVAL_AND_CKPT = '''\
-# =============================================================================
-# Orbax Sharded Checkpoint Save / Restore Helpers (make_eval_step inlined above)
-# =============================================================================
-def save_checkpoint(ckpt_dir: str, step: int, params: Any, opt_state: Any) -> Path:
-  """Save ZeRO-1 sharded params & optimizer state with Orbax."""
-  import orbax.checkpoint as ocp
-
-  out_dir = (Path(ckpt_dir) / f"step_{step:06d}").resolve()
-  out_dir.parent.mkdir(parents=True, exist_ok=True)
-  ckptr = ocp.StandardCheckpointer()
-  ckptr.save(out_dir, {"step": jnp.array(step, dtype=jnp.int32), "params": params, "opt_state": opt_state})
-  ckptr.wait_until_finished()
-  return out_dir
-
-
-def restore_checkpoint(ckpt_path: str, step: jax.Array, params: Any, opt_state: Any):
-  """Restore ZeRO-1 sharded checkpoint directly into target shardings via Orbax."""
-  import orbax.checkpoint as ocp
-
-  ckptr = ocp.StandardCheckpointer()
-  target = {"step": step, "params": params, "opt_state": opt_state}
-  restored = ckptr.restore(Path(ckpt_path).resolve(), target=target)
-  return restored["step"], restored["params"], restored["opt_state"]
 '''
 
 
@@ -589,6 +587,21 @@ CELL_TRAIN_LOOP = '''\
 # =============================================================================
 # CELL 11: Initialize ZeRO-1 State & Run Training Loop on TPU v5e-8
 # =============================================================================
+session_t0 = globals().get("_SESSION_START_T0", time.perf_counter())
+effective_session_minutes, session_limit_reason = compute_effective_session_minutes(
+    max_session_minutes=train_cfg.max_session_minutes,
+    remaining_quota_hours=train_cfg.remaining_quota_hours,
+    quota_safety_margin_hours=train_cfg.quota_safety_margin_hours,
+)
+if effective_session_minutes is not None:
+  print(
+      f"[session guard] stopping cleanly after {effective_session_minutes:.1f} min "
+      f"({effective_session_minutes / 60.0:.2f} h) — {session_limit_reason}",
+      flush=True,
+  )
+else:
+  print("[session guard] disabled (no per-session or weekly quota cutoff).", flush=True)
+
 mesh = make_data_mesh()
 n_devices = mesh.size
 global_batch = train_cfg.batch_size_per_device * n_devices
@@ -599,97 +612,172 @@ eval_batch_sharding = NamedSharding(mesh, P("data", None))
 state, optimizer, state_shardings = init_train_state(model_cfg, train_cfg, mesh)
 step, params, opt_state = state.step, state.params, state.opt_state
 
-if RESUME_CKPT_PATH is not None:
-  step, params, opt_state = restore_checkpoint(RESUME_CKPT_PATH, step, params, opt_state)
-  print(f"Resumed from {RESUME_CKPT_PATH} at step {int(step)}")
+selected_ckpt = resolve_resume_checkpoint(
+    resume_ckpt_path=RESUME_CKPT_PATH,
+    auto_resume_latest=AUTO_RESUME_LATEST,
+    search_dirs=CKPT_SEARCH_DIRS,
+    ckpt_dir=train_cfg.ckpt_dir,
+    model_cfg=model_cfg,
+    verbose=True,
+)
+if selected_ckpt is not None:
+  step, params, opt_state = restore_checkpoint(
+      selected_ckpt.path,
+      step,
+      params,
+      opt_state,
+      load_weights_only=LOAD_WEIGHTS_ONLY,
+  )
+  _mode_tag = (
+      "weights-only (fresh optimizer, step=0)"
+      if LOAD_WEIGHTS_ONLY
+      else f"full state @ step {int(step)}"
+  )
+  print(f"Resumed {_mode_tag} from {selected_ckpt.path}", flush=True)
 
 print_tpu_hbm("after init")
-train_step = make_train_step(model_cfg, train_cfg, optimizer, mesh, state_shardings)
-eval_step = make_eval_step(model_cfg, mesh, state_shardings[1]) if val_stream is not None else None
-
 history = {"step": [], "loss": [], "grad_norm": [], "kv_grad_ratio": [], "val_step": [], "val_loss": []}
 
 start_step = int(step)
-session_t0 = time.perf_counter()
-t0 = session_t0
-steps_since_t0 = 0
 last_saved_step = start_step
+last_loss_val: float | None = None
 
-with PrefetchDataLoader(
-    train_stream,
-    train_cfg.grad_accum_steps,
-    global_batch,
-    start_step=start_step,
-    total_steps=train_cfg.total_steps,
-    prefetch_batches=PREFETCH_BATCHES,
-) as train_loader:
-  for step_i in range(start_step + 1, train_cfg.total_steps + 1):
-    x_np, y_np = train_loader.next_batch(step=step_i)
-    x = jax.device_put(x_np, batch_sharding)
-    y = jax.device_put(y_np, batch_sharding)
+if effective_session_minutes is not None and effective_session_minutes <= 0.0:
+  print(
+      "[session guard] Effective budget is 0.0 min (remaining weekly quota <= safety margin); "
+      "skipping training loop to preserve TPU quota.",
+      flush=True,
+  )
+else:
+  train_step = make_train_step(model_cfg, train_cfg, optimizer, mesh, state_shardings)
+  eval_step = make_eval_step(model_cfg, mesh, state_shardings[1]) if val_stream is not None else None
 
-    step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
-    steps_since_t0 += 1
+  t0 = time.perf_counter()
+  steps_since_t0 = 0
+  stopped_by_quota = False
 
-    is_first = step_i == start_step + 1
-    if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
-      jax.block_until_ready(metrics["loss"])
-      dt = time.perf_counter() - t0
-      n_win = max(steps_since_t0, 1)
-      tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
-      loss_val = float(metrics["loss"])
-      gnorm_val = float(metrics["grad_norm"])
-      kv_ratio = float(metrics["kv_grad_ratio"])
-      kv_e = float(metrics["kv_grad_early"])
-      kv_l = float(metrics["kv_grad_late"])
+  with PrefetchDataLoader(
+      train_stream,
+      train_cfg.grad_accum_steps,
+      global_batch,
+      start_step=start_step,
+      total_steps=train_cfg.total_steps,
+      prefetch_batches=PREFETCH_BATCHES,
+  ) as train_loader:
+    for step_i in range(start_step + 1, train_cfg.total_steps + 1):
+      x_np, y_np = train_loader.next_batch(step=step_i)
+      x = jax.device_put(x_np, batch_sharding)
+      y = jax.device_put(y_np, batch_sharding)
 
-      history["step"].append(step_i)
-      history["loss"].append(loss_val)
-      history["grad_norm"].append(gnorm_val)
-      history["kv_grad_ratio"].append(kv_ratio)
+      step, params, opt_state, metrics = train_step(step, params, opt_state, x, y)
+      steps_since_t0 += 1
 
-      suffix = " (incl. JIT)" if is_first else ""
-      print(
-          f"step {step_i:6d}/{train_cfg.total_steps} | loss {loss_val:.4f} | "
-          f"gnorm {gnorm_val:.3f} | kv_g0/gL {kv_ratio:.3f} ({kv_e:.2e}/{kv_l:.2e}) | "
-          f"{tok_s:,.0f} tok/s{suffix}",
-          flush=True,
-      )
-      if is_first:
-        print_tpu_hbm("after step 1")
-      t0 = time.perf_counter()
-      steps_since_t0 = 0
+      is_first = step_i == start_step + 1
+      if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
+        jax.block_until_ready(metrics["loss"])
+        dt = time.perf_counter() - t0
+        n_win = max(steps_since_t0, 1)
+        tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
+        loss_val = float(metrics["loss"])
+        last_loss_val = loss_val
+        gnorm_val = float(metrics["grad_norm"])
+        kv_ratio = float(metrics["kv_grad_ratio"])
+        kv_e = float(metrics["kv_grad_early"])
+        kv_l = float(metrics["kv_grad_late"])
 
-    if eval_step is not None and EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
-      val_losses = []
-      for _ in range(EVAL_STEPS):
-        vx_np, vy_np = val_stream.sample_batch(1, global_batch)
-        vx = jax.device_put(vx_np[0], eval_batch_sharding)
-        vy = jax.device_put(vy_np[0], eval_batch_sharding)
-        val_losses.append(float(eval_step(params, vx, vy)))
-      vloss = float(np.mean(val_losses))
-      history["val_step"].append(step_i)
-      history["val_loss"].append(vloss)
-      print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
-      t0 = time.perf_counter()
-      steps_since_t0 = 0
+        history["step"].append(step_i)
+        history["loss"].append(loss_val)
+        history["grad_norm"].append(gnorm_val)
+        history["kv_grad_ratio"].append(kv_ratio)
 
-    if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
-      saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
-      last_saved_step = step_i
-      print(f"  [ckpt] saved -> {saved}", flush=True)
-      t0 = time.perf_counter()
-      steps_since_t0 = 0
+        suffix = " (incl. JIT)" if is_first else ""
+        left_tag = ""
+        if effective_session_minutes is not None:
+          _, _elapsed_now = should_stop_for_session_limit(session_t0, effective_session_minutes)
+          left_tag = f" | left {max(0.0, effective_session_minutes - _elapsed_now):.0f}m"
+        print(
+            f"step {step_i:6d}/{train_cfg.total_steps} | loss {loss_val:.4f} | "
+            f"gnorm {gnorm_val:.3f} | kv_g0/gL {kv_ratio:.3f} ({kv_e:.2e}/{kv_l:.2e}) | "
+            f"{tok_s:,.0f} tok/s{left_tag}{suffix}",
+            flush=True,
+        )
+        if is_first:
+          print_tpu_hbm("after step 1")
+        t0 = time.perf_counter()
+        steps_since_t0 = 0
 
-    if train_cfg.max_session_minutes is not None:
-      elapsed_min = (time.perf_counter() - session_t0) / 60.0
-      if elapsed_min >= train_cfg.max_session_minutes:
-        if last_saved_step != step_i:
-          saved = save_checkpoint(train_cfg.ckpt_dir, step_i, params, opt_state)
+      if eval_step is not None and EVAL_EVERY > 0 and step_i % EVAL_EVERY == 0:
+        val_losses = []
+        for _ in range(EVAL_STEPS):
+          vx_np, vy_np = val_stream.sample_batch(1, global_batch)
+          vx = jax.device_put(vx_np[0], eval_batch_sharding)
+          vy = jax.device_put(vy_np[0], eval_batch_sharding)
+          val_losses.append(float(eval_step(params, vx, vy)))
+        vloss = float(np.mean(val_losses))
+        history["val_step"].append(step_i)
+        history["val_loss"].append(vloss)
+        print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
+        t0 = time.perf_counter()
+        steps_since_t0 = 0
+
+      if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
+        saved = save_checkpoint(
+            train_cfg.ckpt_dir,
+            step_i,
+            params,
+            opt_state,
+            model_cfg=model_cfg,
+            extra_meta={"preset": _active_preset, "loss": last_loss_val, "tokens_seen": step_i * tokens_per_step},
+            keep_last_n=train_cfg.keep_last_n_ckpts,
+        )
+        last_saved_step = step_i
+        print(f"  [ckpt] saved -> {saved}", flush=True)
+        t0 = time.perf_counter()
+        steps_since_t0 = 0
+
+      hit_limit, elapsed_min = should_stop_for_session_limit(session_t0, effective_session_minutes)
+      if hit_limit:
+        stopped_by_quota = True
+        if train_cfg.ckpt_dir and last_saved_step != step_i:
+          saved = save_checkpoint(
+              train_cfg.ckpt_dir,
+              step_i,
+              params,
+              opt_state,
+              model_cfg=model_cfg,
+              extra_meta={"preset": _active_preset, "loss": last_loss_val, "tokens_seen": step_i * tokens_per_step},
+              keep_last_n=train_cfg.keep_last_n_ckpts,
+          )
           last_saved_step = step_i
-          print(f"  [session cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
-        print("Exiting loop cleanly before Kaggle's 9-hour limit; resume with RESUME_CKPT_PATH.", flush=True)
+          print(
+              f"  [session/quota cap @ {elapsed_min:.1f} min >= {effective_session_minutes:.1f} min] "
+              f"auto-saved -> {saved}",
+              flush=True,
+          )
+        print(
+            f"Exiting loop cleanly ({session_limit_reason}); mount this output as a Kaggle Dataset "
+            "and AUTO_RESUME_LATEST=True will pick it up automatically.",
+            flush=True,
+        )
         break
+
+  if (
+      not stopped_by_quota
+      and SAVE_FINAL_CKPT
+      and train_cfg.ckpt_dir
+      and int(step) > last_saved_step
+  ):
+    saved = save_checkpoint(
+        train_cfg.ckpt_dir,
+        int(step),
+        params,
+        opt_state,
+        model_cfg=model_cfg,
+        extra_meta={"preset": _active_preset, "loss": last_loss_val, "tokens_seen": int(step) * tokens_per_step},
+        keep_last_n=train_cfg.keep_last_n_ckpts,
+    )
+    last_saved_step = int(step)
+    print(f"  [final ckpt] saved -> {saved}", flush=True)
 
 if val_stream is not None:
   val_stream.close()
@@ -763,6 +851,7 @@ def build_notebook() -> dict:
   model_body = _strip_yam_imports((YAM_DIR / "model.py").read_text())
   optim_body = _strip_yam_imports((YAM_DIR / "optim.py").read_text())
   train_body = _strip_yam_imports((YAM_DIR / "train.py").read_text())
+  checkpoint_body = _strip_yam_imports((YAM_DIR / "checkpoint.py").read_text())
   data_body = _strip_yam_imports((YAM_DIR / "data.py").read_text())
 
   cells = [
@@ -778,7 +867,7 @@ def build_notebook() -> dict:
           "5. Joint-Softmax GQA Attention (`online_einsum` + TPU Pallas `splash`) & FlashTPA Decode\n"
           "6. **Mamba-3 MIMO** (`arXiv:2603.15569`) Sequence Mixer for Layer 0 of each AttnRes block\n"
           "7. `YAMModel`, memory-safe custom VJP chunk-128 scan, parallel Coda block & `decode_step`\n"
-          "8. Optimizer (`Muon` + `AdamW` + high-LR `TN-gram`) & ZeRO-1 TPU sharding + Orbax checkpointing\n"
+          "8. Optimizer (`Muon` + `AdamW` + high-LR `TN-gram`), ZeRO-1 TPU sharding, Quota-aware stop & Safe Orbax checkpointing\n"
           "9. Zero-RAM parameter & HBM audit, Unified HF Hub + Kaggle Hub `DATA_MODE = \"mix\"` streaming "
           "pipeline (with WSD Stage-2 annealing & background prefetching), Training loop, and Decode sanity check",
           "cell-01b-overview",
@@ -831,13 +920,13 @@ def build_notebook() -> dict:
       ),
       _code_cell(
           "# =============================================================================\n"
-          "# CELL 8: Muon+AdamW Optimizer, ZeRO-1 TPU Sharding, Eval & Orbax Checkpointing\n"
+          "# CELL 8: Muon+AdamW Optimizer, ZeRO-1 TPU Sharding, Quota Guard & Orbax Checkpointing\n"
           "# =============================================================================\n"
           + optim_body
           + "\n\n"
           + train_body
           + "\n\n"
-          + CELL_EVAL_AND_CKPT,
+          + checkpoint_body,
           "cell-08-optim-train",
       ),
       _code_cell(CELL_INSPECT, "cell-09-inspect"),

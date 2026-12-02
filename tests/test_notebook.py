@@ -41,6 +41,12 @@ def test_kaggle_notebook_structure_and_end_to_end_execution():
       "PREFETCH_BATCHES",
       "ENABLE_WSD_STAGE2_MIX",
       "MAX_SESSION_MINUTES",
+      "REMAINING_QUOTA_HOURS",
+      "QUOTA_SAFETY_MARGIN_HOURS",
+      "AUTO_RESUME_LATEST",
+      "CKPT_SEARCH_DIRS",
+      "KEEP_LAST_N_CKPTS",
+      "LOAD_WEIGHTS_ONLY",
   ):
     assert key in first_src, f"Expected {key!r} in Cell 1 hyperparameter block"
 
