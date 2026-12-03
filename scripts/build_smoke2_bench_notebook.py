@@ -581,6 +581,7 @@ def run_bench_case(case: dict[str, Any]) -> dict[str, Any]:
 
   return {
       "name": name,
+      "status": "ok",
       "attn_backend": mcfg.attn_backend,
       "batch_per_dev": b_dev,
       "grad_accum": g_acc,
@@ -602,7 +603,41 @@ def run_bench_case(case: dict[str, Any]) -> dict[str, Any]:
   }
 
 
-bench_results = [run_bench_case(c) for c in BENCH_CASES]
+def run_bench_case_safe(case: dict[str, Any]) -> dict[str, Any]:
+  """Run a single benchmark case without letting an OOM abort remaining backend cases."""
+  try:
+    return run_bench_case(case)
+  except Exception as exc:
+    msg = str(exc).splitlines()[0][:200]
+    print(f"  [FAILED] {case['name']}: {type(exc).__name__}: {msg}", flush=True)
+    gc.collect()
+    jax.clear_caches()
+    return {
+        "name": case["name"],
+        "status": "error",
+        "error": f"{type(exc).__name__}: {msg}",
+        "attn_backend": case["attn_backend"],
+        "batch_per_dev": int(case["batch_per_dev"]),
+        "grad_accum": int(case["grad_accum"]),
+        "use_mamba3": bool(case.get("use_mamba3", USE_MAMBA3_FIRST_LAYER)),
+        "tok_per_step": 0,
+        "hlo_lines": 0,
+        "compile_s": 0.0,
+        "median_step_ms": 0.0,
+        "p90_step_ms": 0.0,
+        "steady_tok_s": 0.0,
+        "step1_loss": float("nan"),
+        "final_loss": float("nan"),
+        "final_gnorm": float("nan"),
+        "kv_ratio_last": float("nan"),
+        "xla_peak_gib": 0.0,
+        "xla_temp_gib": 0.0,
+        "live_in_use_gib": 0.0,
+        "live_peak_gib": 0.0,
+    }
+
+
+bench_results = [run_bench_case_safe(c) for c in BENCH_CASES]
 '''
 
 
@@ -661,7 +696,8 @@ if RUN_DECODE_BENCH:
   gc.collect()
 
 # --- Summary Table ---
-base = bench_results[0]
+ok_results = [r for r in bench_results if r.get("status") == "ok"]
+base = ok_results[0] if ok_results else None
 print("\\n" + "#" * 102)
 print(f"  SMOKE RUN #2 — YAM HYBRID MAMBA-3 BACKEND & BATCH BENCHMARK ({_active_preset}, {n_devices} dev)")
 print("#" * 102)
@@ -671,6 +707,12 @@ print(
 )
 print("-" * 102)
 for r in bench_results:
+  if r.get("status") != "ok":
+    print(
+        f"  {r['name']:20s} | {r['attn_backend']:13s} | {r['batch_per_dev']:>2d} x {r['grad_accum']:<2d} | "
+        f"FAILED ({r.get('error', 'error')[:50]})"
+    )
+    continue
   sp = r["steady_tok_s"] / max(base["steady_tok_s"], 1e-6)
   dl1 = abs(r["step1_loss"] - base["step1_loss"])
   hbm_str = f"{r['xla_peak_gib']:5.2f} GiB" if r["xla_peak_gib"] > 0 else "   n/a  "
@@ -680,11 +722,14 @@ for r in bench_results:
       f"{sp:>7.2f}x | {hbm_str:>8s} | {dl1:>8.2e}"
   )
 print("-" * 102)
-best = max(bench_results, key=lambda r: r["steady_tok_s"])
-print(
-    f"  WINNER: {best['name']} ({best['attn_backend']}, B/dev={best['batch_per_dev']} x {best['grad_accum']}) -> "
-    f"{best['steady_tok_s']:,.0f} tok/s ({best['steady_tok_s'] / max(base['steady_tok_s'], 1e-6):.2f}x vs {base['name']})"
-)
+if ok_results:
+  best = max(ok_results, key=lambda r: r["steady_tok_s"])
+  print(
+      f"  WINNER: {best['name']} ({best['attn_backend']}, B/dev={best['batch_per_dev']} x {best['grad_accum']}) -> "
+      f"{best['steady_tok_s']:,.0f} tok/s ({best['steady_tok_s'] / max(base['steady_tok_s'], 1e-6):.2f}x vs {base['name']})"
+  )
+else:
+  print("  NO CASES SUCCEEDED — inspect errors above.")
 print("#" * 102)
 
 smoke2_report = {
@@ -705,10 +750,10 @@ except Exception as _e:
 try:
   import matplotlib.pyplot as plt
 
-  names = [r["name"] for r in bench_results]
-  toks = [r["steady_tok_s"] / 1e3 for r in bench_results]
-  comps = [r["compile_s"] for r in bench_results]
-  hbms = [r["xla_peak_gib"] for r in bench_results]
+  names = [r["name"] for r in ok_results]
+  toks = [r["steady_tok_s"] / 1e3 for r in ok_results]
+  comps = [r["compile_s"] for r in ok_results]
+  hbms = [r["xla_peak_gib"] for r in ok_results]
 
   fig, axes = plt.subplots(1, 3, figsize=(15, 4))
   axes[0].bar(names, toks, color="tab:blue")

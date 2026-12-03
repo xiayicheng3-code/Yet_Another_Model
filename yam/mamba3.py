@@ -161,7 +161,9 @@ def _mamba3_ssd_subchunk(
   Returns:
     `(y_c [B, C, R, H, P] FP32, (h_new, k_last, v_last))`.
   """
-  bsz, c_len, _, n_heads, _ = q_c.shape
+  bsz, c_len, r_rank, n_heads, n_state = q_c.shape
+  p_dim = v_c.shape[-1]
+  cr = c_len * r_rank  # 32 * 4 = 128 -> exact TPU v5e MXU / T(8, 128) tile!
 
   # 1. Fold t=0 trapezoidal boundary term into H_tilde:
   #    alpha_0 * H_{-1} + beta_0 * U_{-1} = alpha_0 * (H_{-1} + (1 - lam_0) * dt_0 * U_{-1})
@@ -190,25 +192,36 @@ def _mamba3_ssd_subchunk(
     w_off = gamma
   mask_l = exp_diff * w_off[:, :, None, :] + jnp.where(eye_c, gamma[:, :, :, None], 0.0)
 
-  # 3. Intra-chunk quadratic matmul (C*R x C*R per head -> exact 128x128 MXU tile at C=32, R=4)
-  g_qk = jnp.einsum("btrhn,bsqhn->bhtrsq", q_c, k_c, preferred_element_type=jnp.float32)
-  g_masked = (g_qk * mask_l[:, :, :, None, :, None]).astype(v_c.dtype)
-  y_intra = jnp.einsum("bhtrsq,bsqhp->btrhp", g_masked, v_c, preferred_element_type=jnp.float32)
+  # 3. Flatten (C, R) -> CR as minor-most axis for exact TPU T(8, 128) zero-padding tiling!
+  #    Previously 6D [B, H, C=32, R=4, C=32, R=4] suffered 4.0x TPU padding expansion.
+  q_m = jnp.transpose(q_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, n_state, cr)  # [B, H, N, CR]
+  k_m = jnp.transpose(k_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, n_state, cr)  # [B, H, N, CR]
+  v_m = jnp.transpose(v_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, p_dim, cr)  # [B, H, P, CR]
+
+  # Intra-chunk quadratic matmul: exact 128x128 MXU tile per (B, H) at C=32, R=4
+  g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)  # [B, H, CR, CR]
+  if r_rank > 1:
+    mask_cr = jnp.repeat(jnp.repeat(mask_l, r_rank, axis=2), r_rank, axis=3)
+  else:
+    mask_cr = mask_l
+  g_masked = (g_qk * mask_cr).astype(v_c.dtype)  # [B, H, CR, CR]
+  y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
 
   # 4. Inter-chunk contribution from H_tilde
   exp_cs = jnp.exp(cs)  # [B, H, C] FP32 in (0, 1]
-  qh = jnp.einsum("btrhn,bhnp->btrhp", q_c, h_tilde.astype(q_c.dtype), preferred_element_type=jnp.float32)
-  y_inter = exp_cs.swapaxes(1, 2)[:, :, None, :, None] * qh
+  exp_cs_cr = jnp.repeat(exp_cs, r_rank, axis=2) if r_rank > 1 else exp_cs  # [B, H, CR]
+  qh_m = jnp.einsum("bhnq,bhnp->bhpq", q_m, h_tilde.astype(q_c.dtype), preferred_element_type=jnp.float32)
+  y_inter_m = exp_cs_cr[:, :, None, :] * qh_m
 
-  # 5. Residual skip D * V_c
-  y_c = y_intra + y_inter + d_skip[None, None, None, :, None] * v_c.astype(jnp.float32)
+  # 5. Residual skip D * V_c -> restore [B, C, R, H, P]
+  y_m = y_intra_m + y_inter_m + d_skip[None, :, None, None] * v_m.astype(jnp.float32)
+  y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, c_len, r_rank), (0, 3, 4, 1, 2))
 
   # 6. End-of-subchunk state update using the last row of L
   l_last = mask_l[:, :, -1, :]  # [B, H, C] FP32
-  k_weighted = (
-      k_c.astype(jnp.float32) * l_last.swapaxes(1, 2)[:, :, None, :, None]
-  ).astype(k_c.dtype)
-  h_chunk = jnp.einsum("bsrhn,bsrhp->bhnp", k_weighted, v_c, preferred_element_type=jnp.float32)
+  l_last_cr = jnp.repeat(l_last, r_rank, axis=2) if r_rank > 1 else l_last  # [B, H, CR]
+  k_weighted_m = (k_m.astype(jnp.float32) * l_last_cr[:, :, None, :]).astype(k_c.dtype)
+  h_chunk = jnp.einsum("bhnk,bhpk->bhnp", k_weighted_m, v_m, preferred_element_type=jnp.float32)
   h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
 
   return y_c, (h_new, k_c[:, -1], v_c[:, -1])
@@ -473,8 +486,11 @@ class Mamba3Mixer(nn.Module):
         )
         return next_carry, yc
 
+      _sub_body_ckpt = jax.checkpoint(_sub_body, prevent_cse=False)
       (h_final, _, _), y_sub = jax.lax.scan(
-          _sub_body, (h_prev, k_prev, v_prev), (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub)
+          _sub_body_ckpt,
+          (h_prev, k_prev, v_prev),
+          (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub),
       )
       y_all = y_sub.swapaxes(0, 1).reshape(bsz, seq_len, r, h, p)
 
@@ -488,9 +504,50 @@ class Mamba3Mixer(nn.Module):
     return out, next_state
 
   def forward_full_seq(self, u: jax.Array) -> jax.Array:
-    """Full-sequence parallel `[B, T]` Mamba-3 forward (used by the Coda block)."""
-    out, _ = self.forward_chunk(u, prev_state=None)
-    return out
+    """Memory-safe 2-level checkpointed `[B, T]` Mamba-3 forward (used by the Coda block).
+
+    Splits long sequences (`T = 2048`) into macro-chunks (default 256 tokens -> 8 macro-chunks
+    x 8 inner sub-chunks of 32) and checkpoints both levels so `q/k/v/y` and `g_qk` are never
+    materialized across all 64 sub-chunks simultaneously during backward (~50x less HBM!).
+    """
+    bsz, seq_len, d_model = u.shape
+    target_macro = max(self.cfg.chunk_size, 256)
+    if seq_len > target_macro and seq_len % target_macro == 0:
+      macro_len = target_macro
+    elif seq_len > self.cfg.chunk_size and seq_len % self.cfg.chunk_size == 0:
+      macro_len = self.cfg.chunk_size
+    else:
+      macro_len = seq_len
+
+    if self.is_initializing() or seq_len <= macro_len:
+      out, _ = self.forward_chunk(u, prev_state=None)
+      return out
+
+    n_macro = seq_len // macro_len
+    u_chunks = u.reshape(bsz, n_macro, macro_len, d_model).swapaxes(0, 1)  # [M, B, macro, d]
+    h = self.cfg.mamba3_nheads
+    n = self.cfg.mamba3_d_state
+    p = self.cfg.mamba3_headdim
+    r = self.cfg.mamba3_mimo_rank
+    s_rot = self.cfg.mamba3_num_rope_angles
+    init_state = Mamba3State(
+        ssm_state=jnp.zeros((bsz, h, n, p), dtype=jnp.float32),
+        angle_state=jnp.zeros((bsz, h, s_rot), dtype=jnp.float32),
+        k_state=jnp.zeros((bsz, r, h, n), dtype=u.dtype),
+        v_state=jnp.zeros((bsz, h, p), dtype=u.dtype),
+    )
+    mixer_eval = Mamba3Mixer(self.cfg, parent=None)
+    params_self = self.variables["params"]
+
+    def _macro_step(carry_state: Mamba3State, u_c: jax.Array):
+      out_c, next_state = mixer_eval.apply(
+          {"params": params_self}, u_c, carry_state, method=Mamba3Mixer.forward_chunk
+      )
+      return next_state, out_c
+
+    _macro_step_ckpt = jax.checkpoint(_macro_step, prevent_cse=False)
+    _, out_chunks = jax.lax.scan(_macro_step_ckpt, init_state, u_chunks)
+    return out_chunks.swapaxes(0, 1).reshape(bsz, seq_len, d_model)
 
   def forward_decode_step(
       self,

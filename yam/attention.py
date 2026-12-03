@@ -318,6 +318,52 @@ def full_seq_joint_attention(
     out = jax.vmap(kern)(q_scaled, k_all, v_all)
     return out.astype(q.dtype)
 
+  # Memory-safe O(W * T) chunk-W checkpointed online_einsum (avoids [B, H, T, T] FP32 logits!)
+  if seq_len > w and seq_len % w == 0:
+    m_chunks = seq_len // w
+    q_chunks = q.reshape(bsz, n_kv, g, m_chunks, w, head_dim).transpose(3, 0, 1, 2, 4, 5)
+    k_loc_chunks = k_loc.reshape(bsz, n_kv, m_chunks, w, head_dim).transpose(2, 0, 1, 3, 4)
+    v_loc_chunks = v_loc.reshape(bsz, n_kv, m_chunks, w, head_dim).transpose(2, 0, 1, 3, 4)
+
+    z_k = jnp.zeros((1, bsz, n_kv, w, head_dim), dtype=k_loc.dtype)
+    z_v = jnp.zeros((1, bsz, n_kv, w, head_dim), dtype=v_loc.dtype)
+    k_loc_prev = jnp.concatenate([z_k, k_loc_chunks[:-1]], axis=0)
+    v_loc_prev = jnp.concatenate([z_v, v_loc_chunks[:-1]], axis=0)
+    glob_pos = jnp.arange(seq_len, dtype=jnp.int32)[None, :]  # [1, T]
+
+    def _coda_q_chunk_body(_carry, xs):
+      c, q_c, kp_c, kc_c, vp_c, vc_c = xs
+      k_pair = jnp.concatenate([kp_c, kc_c], axis=2)  # [B, H_kv, 2W, d_h]
+      v_pair = jnp.concatenate([vp_c, vc_c], axis=2)
+      q_pos = c * w + jnp.arange(w, dtype=jnp.int32)[:, None]  # [W, 1]
+      loc_pos = (c - 1) * w + jnp.arange(2 * w, dtype=jnp.int32)[None, :]  # [1, 2W]
+      loc_mask = (loc_pos >= 0) & (loc_pos <= q_pos) & (loc_pos >= (q_pos - w + 1))
+      out_loc, lse_loc = _masked_sdpa_with_lse(
+          q_c, k_pair, v_pair, loc_mask[None, None, None, :, :], scale
+      )
+      glob_mask = glob_pos <= (q_pos - w)  # [W, T]
+      has_glob = jnp.any(glob_mask, axis=-1)[None, None, None, :]
+      out_glob, lse_glob = _masked_sdpa_with_lse(
+          q_c, k_glob, v_glob, glob_mask[None, None, None, :, :], scale
+      )
+      out_c = _online_softmax_merge(out_loc, lse_loc, out_glob, lse_glob, has_glob)
+      return None, out_c.astype(q.dtype)
+
+    _coda_q_chunk_ckpt = jax.checkpoint(_coda_q_chunk_body, prevent_cse=False)
+    _, out_chunks = jax.lax.scan(
+        _coda_q_chunk_ckpt,
+        None,
+        (
+            jnp.arange(m_chunks, dtype=jnp.int32),
+            q_chunks,
+            k_loc_prev,
+            k_loc_chunks,
+            v_loc_prev,
+            v_loc_chunks,
+        ),
+    )
+    return out_chunks.transpose(1, 2, 3, 0, 4, 5).reshape(bsz, n_heads, seq_len, head_dim)
+
   q_g = q.reshape(bsz, n_kv, g, seq_len, head_dim)
   t_idx = jnp.arange(seq_len, dtype=jnp.int32)[:, None]
   s_idx = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
