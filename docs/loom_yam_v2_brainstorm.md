@@ -76,8 +76,31 @@ Mamba-3’s SSM state primarily injects *previous-token* (`0..t-1`) context, so 
 
 ---
 
-## 5. Recommended Next Step (Post-Finals)
+## 5. Stolen Qwen4-35B-A3B Engram (20B) + Pruned Unembedding
 
-Rather than an apples-to-oranges full ablation with `TN-gram` changing simultaneously, start with a **2-hour Kaggle TPU v5e-8 kernel + throughput smoke bench** (like Smoke Run #2):
-1. Benchmark pure-XLA fused `MRead`/`MWrite` + shared `D_r=256` control bottleneck at `d_k = 32` vs. `d_k = 64` inside `RecurrentTrunkStep` (`W = 128`) to measure exact compile time, XLA peak HBM, and `tok/s` tax vs. YAM v1.
-2. Run a short matched-compute `small_150m` (no `TN-gram`) needle-in-a-haystack / long-context loss check comparing Block AttnRes vs. Loom-YAM (`M → TPAGlobalKVWriter`).
+`Qwen/Qwen4-35B-A3B` (Apache 2.0, released Dec 4, 2026) ships an ideal frozen donor bank for v2:
+- **Hidden dim:** `2048`
+- **Vocab (`embed_tokens` / `lm_head`):** `248,320` (padded) × `2048` (`~508M` params)
+- **N-gram Embedding (PLE / Engram at Layer 2):** **`10,000,000` bigram/trigram entries × `2048` = `~20.48B` params** (`~10.2 GB` in INT4 / `~20.5 GB` in FP8)
+
+### How to Transplant It on Kaggle (Zero Accelerator VRAM for the 20B Table!)
+1. **CPU / NVMe-mmapped Frozen Engram Lookup:**
+   - Quantize the `10M × 2048` table once to **INT4 (`~10.2 GB`)** or **INT8 (`~20.5 GB`)** and mount it as a Kaggle Dataset (Kaggle TPU VMs have ~330 GB host RAM; T4×2 VMs have ~30 GB host RAM + NVMe mmap).
+   - Inside the background **CPU prefetcher thread**, compute Qwen-4’s exact Layer-2 bigram/trigram hash IDs, gather `[B, T, 2048]` on CPU, and stream it alongside `input_ids`.
+   - On GPU/TPU: **zero Engram VRAM, zero gradients, zero optimizer state** — only a tiny trainable projection (`2048 → d_model` or `2048 → M` write slots) + gate!
+2. **Stolen Input Embedding + Clean Subset Output Unembedding:**
+   - **Input:** Keep Qwen-4’s full `248,320` tokenizer + frozen `embed_tokens [248320, 2048]` (CPU-gathered or INT8 `~508 MB` on device) + trainable `[2048 → d_model]` linear adapter.
+   - **Output (`V_out = 32,768` or `65,536`):** Slice Qwen-4’s `lm_head` to a clean subset (top English + Code + Math + Chat + all 256 raw UTF-8 byte tokens + special tokens), dropping ~180K+ dirty/rare multilingual tokens.
+   - **Handling out-of-subset targets cleanly:** During pretraining, mask out targets outside `V_out` via `chunked_linear_cross_entropy(..., token_mask=...)` (already supported in YAM!), or re-encode with a pruned BPE merge table that falls back to the 256 byte tokens in `V_out`.
+
+---
+
+## 6. Fast Prototyping Workflow (Kaggle T4×2 vs. TPU v5e-8)
+
+- **While YAM v1 runs on TPU v5e-8** (background queue, 3–4 weeks through finals), use Kaggle’s separate **T4×2 GPU quota (30h/week, minimal queue)** for fast `50M–120M` Loom-YAM v2 + stolen-Qwen4-Engram toy experiments:
+  - **T4 gotcha:** Turing (`sm_75`) lacks native BF16 Tensor Cores — use **`float16`** compute (with FP32 norms/softmax/Mamba-3 scalars/grad accum) to get full `65 TFLOPS` Tensor Core speed.
+- **Suggested v2 validation order (intuition + smoke runs over painful apples-to-apples):**
+  1. **T4×2 toy run (`~80M`):** Verify frozen Qwen-4 `embed` + INT4-mmapped Engram adapter + pruned `V_out = 32,768` `lm_head` loss convergence and generation quality.
+  2. **TPU v5e-8 kernel smoke bench:** Benchmark pure-XLA fused `MRead`/`MWrite` + shared `D_r=256` control bottleneck (`d_k = 32` vs. `64`) inside `RecurrentTrunkStep` (`W = 128`) for exact compile time, XLA peak HBM, and `tok/s`.
+  3. **Long-context probe:** Short `small_150m` NIAH / retrieval check comparing Block AttnRes vs. Loom-YAM (`M → TPAGlobalKVWriter`).
+
