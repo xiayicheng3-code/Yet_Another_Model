@@ -63,6 +63,10 @@ class LoomYAMConfig:
   n_layers: int = 24
   n_blocks: int = 8  # 8 blocks x 3 layers (1 Mamba-3 + 2 Loom-Attn per block)
   drop_last_block_from_kv: bool = True
+  # Optional weight-shared vertical loop schedule over physical trunk blocks (0..n_write_blocks-1).
+  # Empty = standard 1x pass `(0, 1, ..., n_write_blocks - 1)`.
+  # Example (small_150m 4-block 2-pass loop): `(0, 1, 2, 1, 2)` -> 12 physical / 18 effective layers!
+  trunk_block_schedule: tuple[int, ...] = ()
 
   # Loom dual-stream parameters (all 128-aligned for TPU MXU!)
   loom_d_k: int = 32  # Matrix memory slots (32 or 64 -> [B, W, d_k, 128] = 0% padding)
@@ -126,6 +130,11 @@ class LoomYAMConfig:
       )
     if self.ffn_m_mode == "kronecker" and self.d_ff % self.head_dim != 0:
       raise ValueError(f"Kronecker FFN requires d_ff ({self.d_ff}) % head_dim ({self.head_dim}) == 0")
+    for blk in self.trunk_block_schedule:
+      if not (0 <= blk < self.n_write_blocks):
+        raise ValueError(
+            f"trunk_block_schedule entry {blk} out of range [0, {self.n_write_blocks})"
+        )
 
   @property
   def dtype(self) -> jnp.dtype:
@@ -152,6 +161,15 @@ class LoomYAMConfig:
     return self.n_blocks - 1 if self.drop_last_block_from_kv else self.n_blocks
 
   @property
+  def resolved_trunk_schedule(self) -> tuple[int, ...]:
+    """Execution order of physical trunk blocks (supports weight-shared vertical looping)."""
+    return self.trunk_block_schedule if self.trunk_block_schedule else tuple(range(self.n_write_blocks))
+
+  @property
+  def n_exec_write_blocks(self) -> int:
+    return len(self.resolved_trunk_schedule)
+
+  @property
   def n_coda_blocks(self) -> int:
     return self.n_blocks - self.n_write_blocks
 
@@ -160,12 +178,24 @@ class LoomYAMConfig:
     return self.n_write_blocks * self.layers_per_block
 
   @property
+  def n_exec_write_layers(self) -> int:
+    return self.n_exec_write_blocks * self.layers_per_block
+
+  @property
   def n_coda_layers(self) -> int:
     return self.n_layers - self.n_write_layers
 
   @property
+  def n_exec_layers(self) -> int:
+    return self.n_exec_write_layers + self.n_coda_layers
+
+  @property
   def n_write_mamba_layers(self) -> int:
     return self.n_write_blocks if self.use_mamba3_first_layer else 0
+
+  @property
+  def n_exec_write_mamba_layers(self) -> int:
+    return self.n_exec_write_blocks if self.use_mamba3_first_layer else 0
 
   @property
   def n_coda_mamba_layers(self) -> int:
@@ -176,12 +206,20 @@ class LoomYAMConfig:
     return self.n_write_layers - self.n_write_mamba_layers
 
   @property
+  def n_exec_write_attn_layers(self) -> int:
+    return self.n_exec_write_layers - self.n_exec_write_mamba_layers
+
+  @property
   def n_coda_attn_layers(self) -> int:
     return self.n_coda_layers - self.n_coda_mamba_layers
 
   @property
   def n_attn_layers(self) -> int:
     return self.n_write_attn_layers + self.n_coda_attn_layers
+
+  @property
+  def n_exec_attn_layers(self) -> int:
+    return self.n_exec_write_attn_layers + self.n_coda_attn_layers
 
   @property
   def attn_layers_per_block(self) -> int:
@@ -890,7 +928,7 @@ class LoomTPAGlobalKVWriter(nn.Module):
     cfg = self.cfg
     bsz, t_len, _ = x.shape
     r_k, r_v = cfg.tpa_rank_k, cfg.tpa_rank_v
-    n_layers = cfg.n_attn_layers
+    n_layers = cfg.n_exec_attn_layers
     n_kv = cfg.n_kv_heads
     d_h = cfg.head_dim
     dtype = cfg.dtype
@@ -961,9 +999,9 @@ class LoomTrunkBoundary(NamedTuple):
 
 def make_zero_loom_boundary(bsz: int, cfg: LoomYAMConfig) -> LoomTrunkBoundary:
   dtype = cfg.dtype
-  n_wa = cfg.n_write_attn_layers
-  n_wm = cfg.n_write_mamba_layers
-  n_wb = cfg.n_write_blocks
+  n_wa = cfg.n_exec_write_attn_layers
+  n_wm = cfg.n_exec_write_mamba_layers
+  n_wb = cfg.n_exec_write_blocks
   cp = cfg.kv_conv_kernel - 1
   ep = cfg.external_engram_conv_kernel - 1
   return LoomTrunkBoundary(
@@ -1093,9 +1131,13 @@ class LoomRecurrentTrunkStep(nn.Module):
 
     def _group_blk(arr):
       sw = jnp.swapaxes(arr, 0, 1)
-      return sw.reshape((n_wb, attn_lpb) + sw.shape[1:])
+      return sw.reshape((n_eb, attn_lpb) + sw.shape[1:])
 
-    l_all = jnp.arange(cfg.n_write_layers, dtype=jnp.int32).reshape(n_wb, lpb)
+    sched = cfg.resolved_trunk_schedule
+    n_eb = cfg.n_exec_write_blocks
+    n_ea = cfg.n_exec_write_attn_layers
+    phys_blk_xs = jnp.array(sched, dtype=jnp.int32)
+    l_all = jnp.arange(cfg.n_exec_write_layers, dtype=jnp.int32).reshape(n_eb, lpb)
     layer_params_blk = jax.tree.map(
         lambda a: a.reshape((n_wb, attn_lpb) + a.shape[1:]), attn_params
     )
@@ -1103,8 +1145,8 @@ class LoomRecurrentTrunkStep(nn.Module):
     vl_blk = _group_blk(boundary.prev_loc_v)
     ck_blk = _group_blk(boundary.prev_conv_k)
     cv_blk = _group_blk(boundary.prev_conv_v)
-    kg_blk = _group_blk(k_glob_buf[:, :n_wa])
-    vg_blk = _group_blk(v_glob_buf[:, :n_wa])
+    kg_blk = _group_blk(k_glob_buf[:, :n_ea])
+    vg_blk = _group_blk(v_glob_buf[:, :n_ea])
 
     if cfg.use_mamba3_first_layer:
       l_m_xs = l_all[:, 0]
@@ -1114,7 +1156,9 @@ class LoomRecurrentTrunkStep(nn.Module):
 
       def _block_body(carry, bxs):
         x_c, m_c, ec_c = carry
-        l_m, mp, m_prev, ms_prev, l_a, lp_a, kl_a, vl_a, ck_a, cv_a, kg_a, vg_a = bxs
+        phys_b, l_m, m_prev, ms_prev, l_a, kl_a, vl_a, ck_a, cv_a, kg_a, vg_a = bxs
+        mp = jax.tree.map(lambda a: a[phys_b], mamba_params)
+        lp_a = jax.tree.map(lambda a: a[phys_b], layer_params_blk)
         x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_m)
         x_c, m_c, m_next, ms_next = mamba_eval.apply(
             {"params": mp}, x_c, m_c, m_prev, ms_prev, method=LoomMamba3Layer.forward_chunk
@@ -1127,27 +1171,36 @@ class LoomRecurrentTrunkStep(nn.Module):
       (x_out, m_out, next_ec), (mamba_xs, ms_xs, (kl_b, vl_b, ck_b, cv_b)) = jax.lax.scan(
           _block_body,
           (x, m_stream, boundary.prev_engram_conv),
-          (l_m_xs, mamba_params, mamba_prev_xs, mshift_prev_xs, l_a_xs, layer_params_blk, kl_blk, vl_blk, ck_blk, cv_blk, kg_blk, vg_blk),
+          (phys_blk_xs, l_m_xs, mamba_prev_xs, mshift_prev_xs, l_a_xs, kl_blk, vl_blk, ck_blk, cv_blk, kg_blk, vg_blk),
       )
       next_mamba = jax.tree.map(lambda a: jnp.swapaxes(a, 0, 1), mamba_xs)
       next_mshift = jnp.swapaxes(ms_xs, 0, 1)
-      kl_out = kl_b.reshape((n_wa,) + kl_b.shape[2:])
-      vl_out = vl_b.reshape((n_wa,) + vl_b.shape[2:])
-      ck_out = ck_b.reshape((n_wa,) + ck_b.shape[2:])
-      cv_out = cv_b.reshape((n_wa,) + cv_b.shape[2:])
+      kl_out = kl_b.reshape((n_ea,) + kl_b.shape[2:])
+      vl_out = vl_b.reshape((n_ea,) + vl_b.shape[2:])
+      ck_out = ck_b.reshape((n_ea,) + ck_b.shape[2:])
+      cv_out = cv_b.reshape((n_ea,) + cv_b.shape[2:])
     else:
+      phys_attn_idx = jnp.concatenate(
+          [jnp.arange(attn_lpb, dtype=jnp.int32) + b * attn_lpb for b in sched]
+      )
+
+      def _attn_body_indexed(carry, xs):
+        p_idx, l_g, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l = xs
+        lp = jax.tree.map(lambda a: a[p_idx], attn_params)
+        return _attn_body(carry, (l_g, lp, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l))
+
       (x_out, m_out, next_ec), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
-          _attn_body,
+          _attn_body_indexed,
           (x, m_stream, boundary.prev_engram_conv),
           (
-              jnp.arange(n_wa, dtype=jnp.int32),
-              attn_params,
+              phys_attn_idx,
+              jnp.arange(n_ea, dtype=jnp.int32),
               jnp.swapaxes(boundary.prev_loc_k, 0, 1),
               jnp.swapaxes(boundary.prev_loc_v, 0, 1),
               jnp.swapaxes(boundary.prev_conv_k, 0, 1),
               jnp.swapaxes(boundary.prev_conv_v, 0, 1),
-              jnp.swapaxes(k_glob_buf[:, :n_wa], 0, 1),
-              jnp.swapaxes(v_glob_buf[:, :n_wa], 0, 1),
+              jnp.swapaxes(k_glob_buf[:, :n_ea], 0, 1),
+              jnp.swapaxes(v_glob_buf[:, :n_ea], 0, 1),
           ),
       )
       next_mamba = boundary.prev_mamba
@@ -1184,8 +1237,8 @@ def _loom_trunk_fwd(trunk_params, tok_chunks, e23_chunks, e2_chunks, cfg: LoomYA
   seq_len = m_chunks * w
   dtype = cfg.dtype
 
-  k_buf0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
-  v_buf0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  k_buf0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
   bnd0 = make_zero_loom_boundary(bsz, cfg)
 
   def _body(carry, xs):
@@ -1220,8 +1273,8 @@ def _loom_trunk_bwd(cfg: LoomYAMConfig, residuals, cotangents):
   def _rev(carry, xs):
     dp, dka, dva, dbnd_next = carry
     c, tok_c, e23_c, e2_c, bnd_c, dx_c, dm_c = xs
-    dnk_f32 = jax.lax.dynamic_slice(dka, (0, 0, 0, c * w, 0), (bsz, cfg.n_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
-    dnv_f32 = jax.lax.dynamic_slice(dva, (0, 0, 0, c * w, 0), (bsz, cfg.n_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
+    dnk_f32 = jax.lax.dynamic_slice(dka, (0, 0, 0, c * w, 0), (bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
+    dnv_f32 = jax.lax.dynamic_slice(dva, (0, 0, 0, c * w, 0), (bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
 
     def _one(p, tok, e23, e2, bnd, kb, vb):
       return trunk.apply({"params": p}, tok, e23, e2, bnd, kb, vb, c)
@@ -1477,8 +1530,8 @@ class LoomYAMModel(nn.Module):
 
     if self.is_initializing():
       bnd0 = make_zero_loom_boundary(bsz, cfg)
-      kb0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
-      vb0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+      kb0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+      vb0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
       x0, m0, _, _, _ = self.trunk(
           tok_chunks[0], e23_chunks[0], e2_chunks[0], bnd0, kb0, vb0, jnp.array(0, dtype=jnp.int32)
       )
@@ -1491,8 +1544,8 @@ class LoomYAMModel(nn.Module):
           trunk_params, tok_chunks, e23_chunks, e2_chunks, cfg
       )
 
-    k_coda = k_buf[:, cfg.n_write_attn_layers :]
-    v_coda = v_buf[:, cfg.n_write_attn_layers :]
+    k_coda = k_buf[:, cfg.n_exec_write_attn_layers :]
+    v_coda = v_buf[:, cfg.n_exec_write_attn_layers :]
     h_final = self.coda_and_head(x_chunks, m_chunks_out, k_coda, v_coda)
 
     if cfg.tie_embeddings:

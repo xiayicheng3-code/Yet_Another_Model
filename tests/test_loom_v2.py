@@ -226,6 +226,49 @@ def test_full_seq_swa_non_divisible_seq_len():
     assert out.shape == q.shape and bool(jnp.all(jnp.isfinite(out)))
 
 
+def test_loom_v2_weight_shared_vertical_loop():
+  """Verify 2-pass weight-shared loop `(0, 1, 2, 1, 2)`: ~0 extra params, strict causality, finite grads."""
+  # 1. Confirm small_150m physical vs effective depth & zero extra block weights
+  base_150m = LoomYAMConfig.small_150m()
+  loop_150m = LoomYAMConfig.small_150m(trunk_block_schedule=(0, 1, 2, 1, 2))
+  assert loop_150m.n_layers == 12 and loop_150m.n_exec_layers == 18
+  dummy_150 = jnp.zeros((1, base_150m.seq_len), dtype=jnp.int32)
+  p_base = count_loom_parameters(jax.eval_shape(LoomYAMModel(base_150m).init, jax.random.PRNGKey(0), dummy_150)["params"])
+  p_loop = count_loom_parameters(jax.eval_shape(LoomYAMModel(loop_150m).init, jax.random.PRNGKey(0), dummy_150)["params"])
+  # Only extra params are the 4 extra TPA A_K/A_V routing rows (~32k params vs 65.5M!)
+  assert abs(p_loop["non_embed"] - p_base["non_embed"]) < 100_000
+
+  # 2. Tiny 4-block (0=Prelude, 1-2=Shared Core x2, 3=Coda) causality + training step
+  cfg = LoomYAMConfig.tiny_for_test(
+      n_layers=8,
+      n_blocks=4,
+      trunk_block_schedule=(0, 1, 2, 1, 2),
+      ffn_m_mode="fused_full",
+  )
+  assert cfg.n_layers == 8 and cfg.n_exec_layers == 12
+  model = LoomYAMModel(cfg)
+  rng = jax.random.PRNGKey(55)
+  ids_a = jax.random.randint(rng, (2, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  params = model.init(rng, ids_a)["params"]
+
+  cut = cfg.chunk_size + 3
+  ids_b = ids_a.at[:, cut:].set((ids_a[:, cut:] + 11) % cfg.vocab_size)
+  logits_a = model.apply({"params": params}, ids_a)
+  logits_b = model.apply({"params": params}, ids_b)
+  assert float(jnp.max(jnp.abs(logits_a[:, :cut, :] - logits_b[:, :cut, :]))) < 1e-5
+  assert float(jnp.max(jnp.abs(logits_a[:, cut:, :] - logits_b[:, cut:, :]))) > 1e-3
+
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  tcfg = TrainConfig(batch_size_per_device=2, grad_accum_steps=1, total_steps=4, warmup_steps=1)
+  state, opt, sh = init_loom_train_state(cfg, tcfg, mesh)
+  step_fn = make_loom_train_step(cfg, tcfg, opt, mesh, sh)
+  targets = jnp.roll(ids_a, -1, axis=-1)
+  step, params, opt_state, metrics = step_fn(state[0], state[1], state[2], ids_a[None, ...], targets[None, ...])
+  assert int(step) == 1
+  assert np.isfinite(float(metrics["loss"])) and float(metrics["loss"]) > 0.0
+  assert np.isfinite(float(metrics["grad_norm"])) and float(metrics["grad_norm"]) > 0.0
+
+
 def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):
   """Parse and execute the self-contained Loom-YAM v2 benchmark notebook in QUICK_TINY_TEST mode."""
   assert LOOM_V2_NOTEBOOK.exists(), f"Missing generated notebook: {LOOM_V2_NOTEBOOK}"
