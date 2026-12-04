@@ -219,7 +219,7 @@ class LoomYAMConfig:
         head_dim=self.head_dim,
         d_ff=self.d_ff,
         use_tn_gram=False,
-        dtype_str="float32" if self.dtype_str == "float32" else "bfloat16",
+        dtype_str=self.dtype_str,
     )
 
   @classmethod

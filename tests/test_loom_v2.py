@@ -11,7 +11,7 @@ from jax.sharding import Mesh
 import numpy as np
 import pytest
 
-from yam.config import TrainConfig
+from yam.config import TrainConfig, YAMConfig
 from yam.loom_v2 import (
     LoomYAMConfig,
     LoomYAMModel,
@@ -19,6 +19,7 @@ from yam.loom_v2 import (
     init_loom_train_state,
     make_loom_train_step,
 )
+from yam.train import init_train_state, make_train_step
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOOM_V2_NOTEBOOK = REPO_ROOT / "notebooks" / "yam_loom_v2_bench_tpu_v5e8.ipynb"
@@ -142,6 +143,42 @@ def test_loom_v2_zero1_train_steps(ffn_m_mode: str):
     assert np.isfinite(gnorm_v) and gnorm_v > 0.0
     losses.append(loss_v)
   assert int(step) == 2
+
+
+def test_float16_t4_path_loom_and_yam_v1():
+  """Verify native float16 (Turing T4 path) runs without scan-carry dtype promotion on v2 & v1."""
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  train_cfg = TrainConfig(
+      batch_size_per_device=2,
+      grad_accum_steps=1,
+      total_steps=4,
+      warmup_steps=1,
+      muon_lr=1e-3,
+      adamw_lr=1e-3,
+  )
+
+  # 1. Loom-YAM v2 in float16 (previously promoted float16 + bfloat16 -> float32 in Mamba-3!)
+  lcfg = LoomYAMConfig.tiny_for_test(dtype_str="float16", ffn_m_mode="fused_full")
+  assert lcfg.to_mamba_yam_cfg().dtype == jnp.float16
+  lstate, lopt, lsh = init_loom_train_state(lcfg, train_cfg, mesh)
+  lstep_fn = make_loom_train_step(lcfg, train_cfg, lopt, mesh, lsh)
+  ids = jax.random.randint(jax.random.PRNGKey(31), (1, 2, lcfg.seq_len), 0, lcfg.vocab_size, dtype=jnp.int32)
+  targets = jnp.roll(ids, -1, axis=-1)
+  step, params, opt_state = lstate
+  step, params, opt_state, lmetrics = lstep_fn(step, params, opt_state, ids, targets)
+  assert np.isfinite(float(lmetrics["loss"])) and float(lmetrics["loss"]) > 0.0
+  assert np.isfinite(float(lmetrics["grad_norm"])) and float(lmetrics["grad_norm"]) > 0.0
+
+  # 2. YAM v1 baseline in float16
+  vcfg = YAMConfig.tiny_for_test(use_tn_gram=False, dtype_str="float16")
+  assert vcfg.dtype == jnp.float16
+  vstate, vopt, vsh = init_train_state(vcfg, train_cfg, mesh)
+  vstep_fn = make_train_step(vcfg, train_cfg, vopt, mesh, vsh)
+  vstep, vparams, vopt_state, vmetrics = vstep_fn(
+      vstate.step, vstate.params, vstate.opt_state, ids, targets
+  )
+  assert np.isfinite(float(vmetrics["loss"])) and float(vmetrics["loss"]) > 0.0
+  assert np.isfinite(float(vmetrics["grad_norm"])) and float(vmetrics["grad_norm"]) > 0.0
 
 
 def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):

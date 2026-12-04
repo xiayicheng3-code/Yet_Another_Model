@@ -83,7 +83,7 @@ class YAMConfig:
   # Embeddings & numerics
   tie_embeddings: bool = True
   rms_norm_eps: float = 1e-6
-  dtype_str: Literal["bfloat16", "float32"] = "bfloat16"
+  dtype_str: Literal["bfloat16", "float16", "float32"] = "bfloat16"
 
   # Execution backend knobs
   attn_backend: Literal["online_einsum", "splash", "coda_splash"] = "online_einsum"
@@ -150,7 +150,11 @@ class YAMConfig:
 
   @property
   def dtype(self) -> jnp.dtype:
-    return jnp.bfloat16 if self.dtype_str == "bfloat16" else jnp.float32
+    if self.dtype_str == "bfloat16":
+      return jnp.bfloat16
+    if self.dtype_str == "float16":
+      return jnp.float16
+    return jnp.float32
 
   @property
   def layers_per_block(self) -> int:

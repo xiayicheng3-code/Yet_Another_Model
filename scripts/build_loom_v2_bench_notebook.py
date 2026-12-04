@@ -259,7 +259,7 @@ def run_bench_case(case: dict[str, Any]) -> dict[str, Any]:
   print("=" * 82, flush=True)
 
   if arch == "yam_v1":
-    v1_dtype = "float32" if ACTIVE_DTYPE == "float32" else "bfloat16"
+    v1_dtype = ACTIVE_DTYPE
     if _active_preset == "tiny":
       mcfg = YAMConfig.tiny_for_test(use_tn_gram=False, dtype_str=v1_dtype)
     elif _active_preset == "small_150m":
