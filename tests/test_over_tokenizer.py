@@ -1,0 +1,284 @@
+"""Tests for yam/over_tokenizer.py (two-pass word-chunk-aligned Over-Tokenizer + BPE pruner)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from yam.over_tokenizer import (
+    ByteLevelBPE,
+    OverTokenizer,
+    bytes_to_bpe_str,
+    compute_engram_hashes,
+    prune_bpe_vocab,
+)
+
+
+def _make_synthetic_donor_bpe() -> ByteLevelBPE:
+  """Build a small realistic Byte-Level BPE with English, code, and CJK merges."""
+  vocab: dict[str, int] = {}
+  # All 256 base bytes
+  for b in range(256):
+    sym = bytes_to_bpe_str(bytes([b]))
+    vocab[sym] = b
+
+  def _b(s: str) -> str:
+    return bytes_to_bpe_str(s.encode("utf-8"))
+
+  # Ordered merges building multi-level words:
+  # "The", " Trans", "former", " Transformer", " works", " model", "你好"
+  raw_merges = [
+      ("T", "h"),
+      ("Th", "e"),
+      (" ", "T"),
+      (" T", "r"),
+      (" Tr", "a"),
+      (" Tra", "n"),
+      (" Tran", "s"),
+      ("f", "o"),
+      ("fo", "r"),
+      ("for", "m"),
+      ("form", "e"),
+      ("forme", "r"),
+      (" Trans", "former"),  # Full donor word (will be pruned out of small_bpe!)
+      (" ", "w"),
+      (" w", "o"),
+      (" wo", "r"),
+      (" wor", "k"),
+      (" work", "s"),
+      (" ", "m"),
+      (" m", "o"),
+      (" mo", "d"),
+      (" mod", "e"),
+      (" mode", "l"),
+      ("d", "o"),
+      ("do", "n"),
+      ("'", "t"),
+  ]
+  merges: list[tuple[str, str]] = []
+  next_id = 256
+  for a_s, b_s in raw_merges:
+    a, b = _b(a_s), _b(b_s)
+    ab = a + b
+    if ab not in vocab:
+      vocab[ab] = next_id
+      next_id += 1
+    merges.append((a, b))
+
+  # Add a non-ASCII (CJK) merge so we can test `ascii_only=True` pruning
+  cjk_bytes = "你好".encode("utf-8")
+  cur = bytes_to_bpe_str(cjk_bytes[:1])
+  for i in range(1, len(cjk_bytes)):
+    nxt = bytes_to_bpe_str(cjk_bytes[i : i + 1])
+    ab = cur + nxt
+    if ab not in vocab:
+      vocab[ab] = next_id
+      next_id += 1
+    merges.append((cur, nxt))
+    cur = ab
+
+  eos_id = next_id
+  pad_id = next_id + 1
+  specials = {"<|endoftext|>": eos_id, "<|pad|>": pad_id}
+  return ByteLevelBPE(
+      vocab=vocab,
+      merges=merges,
+      special_tokens=specials,
+      eos_token_id=eos_id,
+      pad_token_id=pad_id,
+  )
+
+
+def _make_over_tokenizer(target_vocab_size: int = 281, ascii_only: bool = True) -> OverTokenizer:
+  donor = _make_synthetic_donor_bpe()
+  # Make "The", " Trans", "former", " works", " model" frequent, but NOT " Transformer"
+  # so small_bpe splits " Transformer" -> [" Trans", "former"] while donor keeps it as 1 token!
+  samples = [
+      "The works model The works model The works model don't",
+      " Trans former Trans former Trans former",
+      "你好 你好 你好",
+  ]
+  small_bpe, small_to_donor = prune_bpe_vocab(
+      donor,
+      target_vocab_size=target_vocab_size,
+      sample_texts=samples,
+      ascii_only=ascii_only,
+  )
+  return OverTokenizer(small_bpe=small_bpe, donor_bpe=donor, small_to_donor=small_to_donor)
+
+
+def test_word_chunk_alignment_and_midword_to_fullword_upgrade():
+  """Verify mid-word splits get causal prefix donor tokens and finish on the EXACT merged donor word."""
+  tok = _make_over_tokenizer(target_vocab_size=281, ascii_only=True)
+  donor = tok.donor_bpe
+
+  # Confirm setup: donor encodes " Transformer" as 1 token, small_bpe splits it into 2+ pieces!
+  d_full_transformer = donor.encode_pretoken(" Transformer")
+  assert len(d_full_transformer) == 1
+  s_transformer = tok.small_bpe.encode_pretoken(" Transformer")
+  assert len(s_transformer) >= 2
+
+  text = "The Transformer works."
+  seq = tok.encode(text)
+  assert tok.decode_small(seq.small_ids) == text
+
+  d_the = donor.encode_pretoken("The")[0]
+  d_trans = donor.encode_pretoken(" Trans")[0]
+  d_transformer = d_full_transformer[0]
+  d_works = donor.encode_pretoken(" works")[0]
+  d_dot = donor.encode_pretoken(".")[0]
+  pad = tok.donor_pad_id
+
+  # Find indices of each piece cleanly
+  # Piece 0: "The"
+  assert seq.donor_u0[0] == d_the
+  assert seq.donor_u1[0] == pad
+  assert seq.donor_u2[0] == pad
+
+  # Piece 1: " Trans" (mid-word, strictly causal -> NO peeking at "former"!)
+  assert seq.donor_u0[1] == d_trans
+  assert seq.donor_u1[1] == d_the
+  assert seq.donor_u2[1] == pad
+
+  # End of " Transformer" word chunk: upgrades to FULL merged donor token (" Transformer")!
+  end_tf = len(s_transformer)
+  assert seq.donor_u0[end_tf] == d_transformer
+  assert seq.donor_u1[end_tf] == d_the
+  assert seq.donor_u2[end_tf] == pad
+
+  # Next word chunk " works": exact donor trigram (The, Transformer, works)!
+  assert seq.donor_u0[end_tf + 1] == d_works
+  assert seq.donor_u1[end_tf + 1] == d_transformer
+  assert seq.donor_u2[end_tf + 1] == d_the
+
+  # Final punctuation ".": exact donor trigram (Transformer, works, .)
+  assert seq.donor_u0[end_tf + 2] == d_dot
+  assert seq.donor_u1[end_tf + 2] == d_works
+  assert seq.donor_u2[end_tf + 2] == d_transformer
+
+
+def test_lossless_roundtrip_and_ascii_pruning_fallback():
+  """ascii_only=True drops CJK merges from V_out while keeping 100% lossless UTF-8 byte fallback."""
+  tok = _make_over_tokenizer(target_vocab_size=281, ascii_only=True)
+  # CJK token must not be merged in small_bpe (falls back to 6 raw UTF-8 bytes)
+  assert len(tok.small_bpe.encode_pretoken("你好")) == 6
+  assert len(tok.donor_bpe.encode_pretoken("你好")) == 1
+
+  tricky = "The Transformer don't fail on 你好 🚀 — code:\ndef f(x): return x + 1\n"
+  seq = tok.encode(tricky)
+  assert tok.decode_small(seq.small_ids) == tricky
+  assert seq.small_ids.shape == seq.donor_u0.shape == seq.donor_u1.shape == seq.donor_u2.shape
+  assert int(np.max(seq.small_ids)) < tok.small_bpe.vocab_size
+  assert int(np.max(seq.donor_u0)) < tok.donor_bpe.vocab_size
+
+
+def test_strict_causality_no_future_peeking():
+  """Mutating text after a word chunk must not change any earlier small or donor token IDs."""
+  tok = _make_over_tokenizer()
+  seq_a = tok.encode("The Transformer works on model")
+  seq_b = tok.encode("The Transformer fails completely!!!")
+  # Prefix "The Transformer" has identical length and identical u0/u1/u2!
+  n_pref = len(tok.encode("The Transformer").small_ids)
+  assert np.array_equal(seq_a.small_ids[:n_pref], seq_b.small_ids[:n_pref])
+  assert np.array_equal(seq_a.donor_u0[:n_pref], seq_b.donor_u0[:n_pref])
+  assert np.array_equal(seq_a.donor_u1[:n_pref], seq_b.donor_u1[:n_pref])
+  assert np.array_equal(seq_a.donor_u2[:n_pref], seq_b.donor_u2[:n_pref])
+
+
+def test_streaming_decode_exact_equivalence():
+  """Single-token OverTokenizerStreamState must match full-sequence encode() bit-for-bit."""
+  tok = _make_over_tokenizer()
+  samples = [
+      "The Transformer works.",
+      "The Transformer model don't stop on 你好!",
+      "def f(x):\n  return x + 42\n",
+  ]
+  for text in samples:
+    seq = tok.encode(text, add_eos=True)
+    st = tok.stream_state()
+    got_u2, got_u1, got_u0 = [], [], []
+    for sid in seq.small_ids:
+      u2, u1, u0 = st.push_small_id(int(sid))
+      got_u2.append(u2)
+      got_u1.append(u1)
+      got_u0.append(u0)
+    assert np.array_equal(np.array(got_u0, dtype=np.int32), seq.donor_u0), f"u0 mismatch on {text!r}"
+    assert np.array_equal(np.array(got_u1, dtype=np.int32), seq.donor_u1), f"u1 mismatch on {text!r}"
+    assert np.array_equal(np.array(got_u2, dtype=np.int32), seq.donor_u2), f"u2 mismatch on {text!r}"
+
+
+def test_parallel_batch_and_hf_json_save_load(tmp_path: Path):
+  """Verify HF tokenizer.json loading (string & list merges), save/load subset, and parallel batching."""
+  donor = _make_synthetic_donor_bpe()
+  hf_payload = {
+      "version": "1.0",
+      "added_tokens": [
+          {"id": donor.eos_token_id, "content": "<|endoftext|>", "special": True},
+          {"id": donor.pad_token_id, "content": "<|pad|>", "special": True},
+      ],
+      "pre_tokenizer": {
+          "type": "Sequence",
+          "pretokenizers": [
+              {
+                  "type": "Split",
+                  "pattern": {"Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"},
+              }
+          ],
+      },
+      "model": {
+          "type": "BPE",
+          "vocab": {k: v for k, v in donor.vocab.items() if k not in donor.special_tokens},
+          # Mix both HF v0.20+ list merges and legacy string merges
+          "merges": [
+              [a, b] if idx % 2 == 0 else f"{a} {b}"
+              for idx, (a, b) in enumerate(donor.merges)
+          ],
+      },
+  }
+  hf_path = tmp_path / "tokenizer.json"
+  hf_path.write_text(json.dumps(hf_payload), encoding="utf-8")
+
+  tok = OverTokenizer.from_hf_donor(
+      hf_path,
+      target_vocab_size=281,
+      sample_texts=["The works model don't", " Trans former"],
+      ascii_only=True,
+  )
+  subset_path = tok.save_subset(tmp_path / "small_16k.json")
+  reloaded = OverTokenizer.load_with_donor(subset_path, ByteLevelBPE.from_hf_tokenizer_json(hf_path))
+
+  # Verify small_to_donor maps every small token back to the exact same symbol in donor_bpe
+  for sid in range(reloaded.small_bpe.vocab_size):
+    did = int(reloaded.small_to_donor[sid])
+    assert reloaded.small_bpe.id_to_token[sid] == reloaded.donor_bpe.id_to_token[did]
+
+  texts = [f"The Transformer works on model {i}." for i in range(20)]
+  seq_single = [reloaded.encode(t) for t in texts]
+  tok_fresh = OverTokenizer.load_with_donor(subset_path, ByteLevelBPE.from_hf_tokenizer_json(hf_path))
+  seq_par = tok_fresh.encode_batch(texts, num_workers=4)
+
+  assert len(tok_fresh._chunk_cache) > 0
+  for a, b in zip(seq_single, seq_par):
+    assert np.array_equal(a.small_ids, b.small_ids)
+    assert np.array_equal(a.donor_u0, b.donor_u0)
+    assert np.array_equal(a.donor_u1, b.donor_u1)
+    assert np.array_equal(a.donor_u2, b.donor_u2)
+
+
+def test_compute_engram_hashes_shapes_and_bounds():
+  tok = _make_over_tokenizer()
+  seq = tok.encode("The Transformer works on model.")
+  h2, h3 = compute_engram_hashes(
+      seq.donor_u2, seq.donor_u1, seq.donor_u0, n_heads_2=8, n_heads_3=8, table_size=10_000_000
+  )
+  t_len = len(seq.small_ids)
+  assert h2.shape == (t_len, 8) and h2.dtype == np.int32
+  assert h3.shape == (t_len, 8) and h3.dtype == np.int32
+  assert int(h2.min()) >= 0 and int(h2.max()) < 10_000_000
+  assert int(h3.min()) >= 0 and int(h3.max()) < 10_000_000
+  # Different tokens should produce different hashes
+  assert not np.array_equal(h2[0], h2[1])
+  assert not np.array_equal(h3[1], h3[2])
