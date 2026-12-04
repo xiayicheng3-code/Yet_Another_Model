@@ -118,13 +118,52 @@ def should_stop_for_session_limit(
   return elapsed_min >= effective_limit_minutes, elapsed_min
 
 
-def arch_signature(model_cfg: YAMConfig) -> dict[str, Any]:
+def arch_signature(model_cfg: Any) -> dict[str, Any]:
   """Shape-defining architecture fingerprint for safe checkpoint compatibility checks.
 
+  Supports both YAM v1 (`YAMConfig`) and Loom-YAM v2 (`LoomYAMConfig`).
   Deliberately excludes runtime/stage knobs (`seq_len`, `chunk_size`, `attn_backend`,
   `dtype_str`, `rope_theta`, `kv_hop_gamma`, `remat_coda_layers`) so checkpoints can
   be resumed cleanly across backend changes or long-context extension stages.
   """
+  if hasattr(model_cfg, "loom_d_k"):
+    return {
+        "arch": "loom_yam_v2",
+        "vocab_size": int(model_cfg.vocab_size),
+        "d_model": int(model_cfg.d_model),
+        "n_layers": int(model_cfg.n_layers),
+        "n_blocks": int(model_cfg.n_blocks),
+        "drop_last_block_from_kv": bool(model_cfg.drop_last_block_from_kv),
+        "trunk_block_schedule": [int(x) for x in model_cfg.resolved_trunk_schedule],
+        "loom_d_k": int(model_cfg.loom_d_k),
+        "loom_ctrl_rank": int(model_cfg.loom_ctrl_rank),
+        "loom_mshift_at_block_start": bool(model_cfg.loom_mshift_at_block_start),
+        "use_mamba3_first_layer": bool(model_cfg.use_mamba3_first_layer),
+        "mamba3_d_state": int(model_cfg.mamba3_d_state),
+        "mamba3_expand": int(model_cfg.mamba3_expand),
+        "mamba3_headdim": int(model_cfg.mamba3_headdim),
+        "mamba3_ngroups": int(model_cfg.mamba3_ngroups),
+        "mamba3_mimo_rank": int(model_cfg.mamba3_mimo_rank),
+        "mamba3_outproj_norm": bool(model_cfg.mamba3_outproj_norm),
+        "n_heads": int(model_cfg.n_heads),
+        "n_kv_heads": int(model_cfg.n_kv_heads),
+        "head_dim": int(model_cfg.head_dim),
+        "kv_conv_kernel": int(model_cfg.kv_conv_kernel),
+        "d_ff": int(model_cfg.d_ff),
+        "ffn_m_mode": str(model_cfg.ffn_m_mode),
+        "ffn_m_writes": int(model_cfg.ffn_m_writes),
+        "ffn_kron_rank": int(model_cfg.ffn_kron_rank),
+        "tpa_rank_k": int(model_cfg.tpa_rank_k),
+        "tpa_rank_v": int(model_cfg.tpa_rank_v),
+        "use_external_engram": bool(model_cfg.use_external_engram),
+        "external_engram_layer": int(model_cfg.external_engram_layer),
+        "external_engram_dim_23": int(model_cfg.external_engram_dim_23),
+        "external_engram_dim_2": int(model_cfg.external_engram_dim_2),
+        "external_engram_m_writes": int(model_cfg.external_engram_m_writes),
+        "external_engram_conv_kernel": int(model_cfg.external_engram_conv_kernel),
+        "donor_embed_dim": int(model_cfg.donor_embed_dim),
+        "tie_embeddings": bool(model_cfg.tie_embeddings),
+    }
   return {
       "vocab_size": int(model_cfg.vocab_size),
       "d_model": int(model_cfg.d_model),

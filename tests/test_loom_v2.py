@@ -302,3 +302,136 @@ def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):
   assert report_path.exists()
   report = json.loads(report_path.read_text(encoding="utf-8"))
   assert len(report["cases"]) == 3
+
+
+def test_loom_v2_donor_inputs_train_step():
+  """Verify donor_embed_dim residual adapter, use_donor_inputs=True step, and LoomYAMConfig arch_signature."""
+  from yam.checkpoint import arch_signature, compare_arch_signatures
+
+  cfg = LoomYAMConfig.tiny_for_test(
+      n_layers=8,
+      n_blocks=4,
+      trunk_block_schedule=(0, 1, 2, 1, 2),
+      donor_embed_dim=16,
+      use_external_engram=True,
+      external_engram_dim_23=64,
+      external_engram_dim_2=32,
+      tie_embeddings=False,
+  )
+  # Check checkpoint arch_signature works cleanly for LoomYAMConfig and distinguishes schedules
+  sig_a = arch_signature(cfg)
+  sig_b = arch_signature(LoomYAMConfig.tiny_for_test(n_layers=8, n_blocks=4, trunk_block_schedule=()))
+  assert sig_a["arch"] == "loom_yam_v2"
+  assert sig_a["trunk_block_schedule"] == [0, 1, 2, 1, 2]
+  assert compare_arch_signatures(sig_a, sig_b), "Different trunk schedules must mismatch arch_signature"
+
+  model = LoomYAMModel(cfg)
+  rng = jax.random.PRNGKey(19)
+  ids = jax.random.randint(rng, (2, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  params = model.init(rng, ids)["params"]
+
+  # Zero-init step-0 identity for donor_embed_proj
+  de = jax.random.normal(jax.random.PRNGKey(20), (2, cfg.seq_len, cfg.donor_embed_dim))
+  e23 = jax.random.normal(jax.random.PRNGKey(21), (2, cfg.seq_len, cfg.external_engram_dim_23))
+  e2 = jax.random.normal(jax.random.PRNGKey(22), (2, cfg.seq_len, cfg.external_engram_dim_2))
+  logits_no_donor = model.apply({"params": params}, ids)
+  logits_with_donor = model.apply({"params": params}, ids, engram_23=e23, engram_2=e2, donor_embeds=de)
+  assert float(jnp.max(jnp.abs(logits_no_donor - logits_with_donor))) < 1e-5
+
+  # Full ZeRO-1 donor-input training step updates donor_embed_proj & ext_engram
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  tcfg = TrainConfig(batch_size_per_device=2, grad_accum_steps=1, total_steps=4, warmup_steps=1)
+  state, opt, sh = init_loom_train_state(cfg, tcfg, mesh)
+  step_fn = make_loom_train_step(cfg, tcfg, opt, mesh, sh, use_donor_inputs=True)
+  targets = jnp.roll(ids, -1, axis=-1)
+  step, new_params, _, metrics = step_fn(
+      state[0],
+      state[1],
+      state[2],
+      ids[None, ...],
+      targets[None, ...],
+      de.astype(jnp.float16)[None, ...],
+      e23.astype(jnp.float16)[None, ...],
+      e2.astype(jnp.float16)[None, ...],
+  )
+  assert int(step) == 1
+  assert np.isfinite(float(metrics["loss"])) and float(metrics["loss"]) > 0.0
+  assert float(jnp.max(jnp.abs(new_params["donor_embed_proj"]["kernel"]))) > 0.0
+
+
+def test_loom_v2_cpu_prep_and_train_notebooks_end_to_end(tmp_path: Path):
+  """Full standalone handoff: Notebook 1 (CPU Prep) -> manifest/INT4/.bin -> Notebook 2 (2-pass Looped Train)."""
+  import sys
+
+  repo_root = Path(__file__).resolve().parent.parent
+  prep_nb_path = repo_root / "notebooks" / "yam_loom_v2_cpu_prep_kaggle.ipynb"
+  train_nb_path = repo_root / "notebooks" / "yam_loom_v2_train_kaggle_tpu_v5e8.ipynb"
+  assert prep_nb_path.exists() and train_nb_path.exists()
+
+  donor_out = tmp_path / "qwen4_donor_tiny"
+  tmp_cache = tmp_path / "shard_cache"
+  ckpt_out = tmp_path / "ckpts"
+
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]
+  try:
+    # 1. Execute Notebook 1 (CPU Prep) standalone in QUICK_TINY_TEST mode
+    prep_nb = json.loads(prep_nb_path.read_text(encoding="utf-8"))
+    prep_cells = ["".join(c["source"]) for c in prep_nb["cells"] if c["cell_type"] == "code"]
+    for idx, src in enumerate(prep_cells):
+      assert "from yam" not in src and "import yam" not in src, f"Prep cell {idx} imports yam!"
+
+    ns_prep: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(prep_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src = src.replace('OUT_DIR = "/kaggle/working/qwen4_donor_16k"', f'OUT_DIR = "{donor_out}"')
+        src = src.replace('TEMP_SHARD_DIR = "/tmp/qwen4_shard_cache"', f'TEMP_SHARD_DIR = "{tmp_cache}"')
+      exec(compile(src, f"{prep_nb_path.name}#cell_{idx}", "exec"), ns_prep, ns_prep)
+
+    manifest_path = donor_out / "qwen4_donor_manifest.json"
+    assert manifest_path.exists()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["engram_int4"] is not None
+    assert manifest["donor_embed"] is not None
+    assert manifest["lm_head_init"] is not None
+    assert manifest["pretokenized"]["train"]["n_tokens"] == 8192
+    assert manifest["pretokenized"]["val"]["n_tokens"] == 1024
+
+    # 2. Execute Notebook 2 (2-Pass Looped TPU Training) pointed at Notebook 1's output!
+    train_nb = json.loads(train_nb_path.read_text(encoding="utf-8"))
+    train_cells = ["".join(c["source"]) for c in train_nb["cells"] if c["cell_type"] == "code"]
+    for idx, src in enumerate(train_cells):
+      assert "from yam" not in src and "import yam" not in src, f"Train cell {idx} imports yam!"
+
+    ns_train: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(train_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src = src.replace(
+            'DONOR_SEARCH_DIRS = (\n    "/kaggle/input",\n    "/kaggle/working/qwen4_donor_16k",\n)',
+            f'DONOR_SEARCH_DIRS = ("{donor_out}",)',
+        )
+        src = src.replace(
+            'CKPT_DIR = "/kaggle/working/checkpoints/loom_v2_loop2_16k"',
+            f'CKPT_DIR = "{ckpt_out}"',
+        )
+        src = src.replace("TOTAL_STEPS = 3", "TOTAL_STEPS = 2")
+      exec(compile(src, f"{train_nb_path.name}#cell_{idx}", "exec"), ns_train, ns_train)
+
+    assert ns_train["ACTIVE_DATA_MODE"] == "pretokenized"
+    assert ns_train["_use_donor_inputs"] is True
+    assert ns_train["model_cfg"].resolved_trunk_schedule == (0, 1, 2, 1, 2)
+    assert ns_train["model_cfg"].vocab_size == manifest["small_vocab_size"]
+    assert ns_train["model_cfg"].donor_embed_dim == 32
+    assert len(ns_train["history"]["loss"]) == 2
+    assert all(np.isfinite(v) and v > 0 for v in ns_train["history"]["loss"])
+    assert len(ns_train["history"]["val_loss"]) >= 1
+    assert all(np.isfinite(v) and v > 0 for v in ns_train["history"]["val_loss"])
+    assert len(ns_train["generated_samples"]) == 2
+    assert all(len(s["token_ids"]) > 1 for s in ns_train["generated_samples"])
+  finally:
+    sys.path = old_sys_path
+

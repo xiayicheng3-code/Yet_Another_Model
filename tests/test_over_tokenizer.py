@@ -167,7 +167,7 @@ def test_lossless_roundtrip_and_ascii_pruning_fallback():
   assert len(tok.small_bpe.encode_pretoken("你好")) == 6
   assert len(tok.donor_bpe.encode_pretoken("你好")) == 1
 
-  tricky = "The Transformer don't fail on 你好 🚀 — code:\ndef f(x): return x + 1\n"
+  tricky = "The Transformer don't fail on 你好 🚀 — code:\ndef loom_v2(x_1): return __init__ + 1\n"
   seq = tok.encode(tricky)
   assert tok.decode_small(seq.small_ids) == tricky
   assert seq.small_ids.shape == seq.donor_u0.shape == seq.donor_u1.shape == seq.donor_u2.shape
@@ -282,3 +282,62 @@ def test_compute_engram_hashes_shapes_and_bounds():
   # Different tokens should produce different hashes
   assert not np.array_equal(h2[0], h2[1])
   assert not np.array_equal(h3[1], h3[2])
+
+
+def test_qwen4_ple_hash_and_int4_roundtrip():
+  """Verify bit-exact Qwen4-35B-A3B PLE hash constants, row offsets, and INT4 pack/dequant."""
+  from yam.over_tokenizer import (
+      compute_qwen4_ple_rows,
+      gather_dequant_int4_rows,
+      pack_rows_int4,
+      qwen4_build_head_vocabs_and_offsets,
+      qwen4_build_multipliers,
+  )
+
+  # 1. Bit-exact splitmix64 odd multipliers for Qwen4-35B-A3B (vocab=248320, layer=0, seed=1234)
+  mult = qwen4_build_multipliers(vocab_size=248_320, ngram_size=3, ple_layer_index=0, seed=1234)
+  assert mult.tolist() == [23703573157769, 20109073645365, 8052911324071]
+
+  # 2. Exact Qwen4 16-head prime vocab sizes, offsets, and 128/512-padded row counts
+  hv, ho, padded_total = qwen4_build_head_vocabs_and_offsets(
+      base=10_000_000, n_heads=16, divisible_by=128
+  )
+  assert hv.shape == (16,) and ho.shape == (16,)
+  assert int(hv[0]) == 10_000_019
+  assert int(ho[0]) == 0
+  assert int(hv.sum()) == 160_003_086
+  assert padded_total == 160_003_200
+  _, _, padded_512 = qwen4_build_head_vocabs_and_offsets(
+      base=10_000_000, n_heads=16, divisible_by=512
+  )
+  assert padded_512 == 160_003_584
+
+  # 3. Row index bounds, bigram invariance to u2, trigram sensitivity to u2
+  u0 = np.array([10, 42, 248_044], dtype=np.int32)
+  u1 = np.array([248_044, 10, 42], dtype=np.int32)
+  u2_a = np.array([248_044, 248_044, 10], dtype=np.int32)
+  u2_b = np.array([248_044, 999, 10], dtype=np.int32)
+  rows_a = compute_qwen4_ple_rows(u2_a, u1, u0, mult, hv, ho, heads_per_ngram=8)
+  rows_b = compute_qwen4_ple_rows(u2_b, u1, u0, mult, hv, ho, heads_per_ngram=8)
+  assert rows_a.shape == (3, 16) and rows_a.dtype == np.int64
+  assert int(rows_a.min()) >= 0 and int(rows_a.max()) < padded_total
+  # Position 1 changed u2 -> bigram heads (0..7) unchanged, trigram heads (8..15) changed
+  assert np.array_equal(rows_a[1, :8], rows_b[1, :8])
+  assert not np.array_equal(rows_a[1, 8:], rows_b[1, 8:])
+
+  # 4. Symmetric per-row INT4 pack + gather/dequantize accuracy & zero-row safety
+  rng = np.random.default_rng(7)
+  table = rng.normal(0.0, 0.5, size=(64, 128)).astype(np.float32)
+  table[0] = 0.0  # Zero-row edge case
+  packed, scales = pack_rows_int4(table)
+  assert packed.shape == (64, 64) and packed.dtype == np.uint8
+  assert scales.shape == (64,) and scales.dtype == np.float16
+
+  idx = np.array([[0, 3, 17], [63, 1, 5]], dtype=np.int64)
+  recon = gather_dequant_int4_rows(packed, scales, idx, out_dtype=np.float32)
+  assert recon.shape == (2, 3, 128)
+  assert np.all(recon[0, 0] == 0.0)
+  ref = table[idx]
+  rel_rms = float(np.sqrt(np.mean(np.square(recon - ref))) / np.sqrt(np.mean(np.square(ref))))
+  assert rel_rms < 0.15, f"INT4 relative RMS error too high: {rel_rms:.4f}"
+

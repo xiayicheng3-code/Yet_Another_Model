@@ -58,12 +58,13 @@ QWEN_PRETOKEN_PATTERN_UNICODE = (
     r"|\s+"
 )
 
-# Stdlib `re` fallback when `regex` is unavailable (matches ASCII + Unicode letters/digits)
+# Stdlib `re` fallback when `regex` is unavailable (mathematically complete partition of Unicode:
+# `[^\W\d_]` = letters, `\d` = digits, `[\W_]` = non-letter/non-digit including `_`!)
 QWEN_PRETOKEN_PATTERN_STDLIB = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
-    r"|[^\r\n\w]?[^\W\d_]+"
+    r"|(?:(?![\r\n])[\W_])?[^\W\d_]+"
     r"|\d"
-    r"| ?[^\s\w]+[\r\n]*"
+    r"| ?(?:(?!\s)[\W_])+[\r\n]*"
     r"|\s*[\r\n]+"
     r"|\s+(?!\S)"
     r"|\s+"
@@ -847,3 +848,142 @@ def compute_engram_hashes(
   h3 = (h3_raw % np.uint64(table_size)).astype(np.int32)
 
   return h2, h3
+
+
+# =============================================================================
+# Bit-Exact Qwen4-35B-A3B PLE / Engram Hash & Symmetric Per-Row INT4 Helpers
+# =============================================================================
+def _splitmix64(v: int) -> int:
+  mask = (1 << 64) - 1
+  v = (v + 0x9E3779B97F4A7C15) & mask
+  v = ((v ^ (v >> 30)) * 0xBF58476D1CE4E5B9) & mask
+  v = ((v ^ (v >> 27)) * 0x94D049BB133111EB) & mask
+  return (v ^ (v >> 31)) & mask
+
+
+def _is_prime_int(n: int) -> bool:
+  if n < 2:
+    return False
+  if n % 2 == 0:
+    return n == 2
+  d = 3
+  while d * d <= n:
+    if n % d == 0:
+      return False
+    d += 2
+  return True
+
+
+def qwen4_build_multipliers(
+    vocab_size: int = 248_320,
+    ngram_size: int = 3,
+    ple_layer_index: int = 0,
+    seed: int = 1234,
+) -> np.ndarray:
+  """Exact Qwen4-35B-A3B splitmix64 odd hash multipliers (`int64[ngram_size]`).
+
+  For `(248320, 3, 0, 1234)` reproduces `[23703573157769, 20109073645365, 8052911324071]`
+  bit-for-bit, guaranteeing `tok * m < 2^63` so signed and unsigned 64-bit math agree.
+  """
+  max_long = (1 << 63) - 1
+  half = (max_long // vocab_size) // 2
+  base_seed = seed + 10007 * ple_layer_index
+  mask = (1 << 64) - 1
+  out = []
+  for i in range(ngram_size):
+    val = _splitmix64((base_seed + 0x9E3779B97F4A7C15 * (i + 1)) & mask)
+    out.append(2 * (val % half) + 1)
+  return np.asarray(out, dtype=np.int64)
+
+
+def qwen4_build_head_vocabs_and_offsets(
+    base: int = 10_000_000,
+    n_heads: int = 16,
+    divisible_by: int = 128,
+) -> tuple[np.ndarray, np.ndarray, int]:
+  """Compute the exact Qwen4-35B-A3B per-head prime vocab sizes, offsets, and padded row count."""
+  vocabs: list[int] = []
+  cand = max(2, int(base))
+  while len(vocabs) < n_heads:
+    if _is_prime_int(cand):
+      vocabs.append(cand)
+    cand += 1
+  vocabs_arr = np.asarray(vocabs, dtype=np.int64)
+  offsets_arr = np.zeros(n_heads, dtype=np.int64)
+  if n_heads > 1:
+    offsets_arr[1:] = np.cumsum(vocabs_arr[:-1], dtype=np.int64)
+  raw_total = int(np.sum(vocabs_arr))
+  padded_total = ((raw_total + divisible_by - 1) // divisible_by) * divisible_by
+  return vocabs_arr, offsets_arr, padded_total
+
+
+def compute_qwen4_ple_rows(
+    u2: np.ndarray,
+    u1: np.ndarray,
+    u0: np.ndarray,
+    multipliers: np.ndarray,
+    head_vocabs: np.ndarray,
+    head_offsets: np.ndarray,
+    heads_per_ngram: int = 8,
+) -> np.ndarray:
+  """Compute exact Qwen4-35B-A3B PLE table row indices (`int64[..., 2 * heads_per_ngram]`).
+
+  Heads `0..heads_per_ngram-1` are 2-gram lookups (`mixed2 = (u0*m0) ^ (u1*m1)`);
+  heads `heads_per_ngram..2*heads_per_ngram-1` are 3-gram lookups (`mixed3 = mixed2 ^ (u2*m2)`).
+  """
+  u0_i = np.asarray(u0, dtype=np.int64)
+  u1_i = np.asarray(u1, dtype=np.int64)
+  u2_i = np.asarray(u2, dtype=np.int64)
+  m = np.asarray(multipliers, dtype=np.int64)
+  hv = np.asarray(head_vocabs, dtype=np.int64)
+  ho = np.asarray(head_offsets, dtype=np.int64)
+
+  mixed2 = np.bitwise_xor(u0_i * m[0], u1_i * m[1])
+  mixed3 = np.bitwise_xor(mixed2, u2_i * m[2])
+
+  rows2 = (mixed2[..., None] % hv[:heads_per_ngram]) + ho[:heads_per_ngram]
+  rows3 = (mixed3[..., None] % hv[heads_per_ngram : 2 * heads_per_ngram]) + ho[
+      heads_per_ngram : 2 * heads_per_ngram
+  ]
+  return np.concatenate([rows2, rows3], axis=-1)
+
+
+def pack_rows_int4(rows_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  """Symmetric per-row INT4 pack (`[-7, 7]` stored as unsigned nibbles `[0..14]` in `uint8`).
+
+  Args:
+    rows_f32: `[N, D]` float array (`D` even, e.g. `128`).
+
+  Returns:
+    `(packed uint8[N, D // 2], scales float16[N])`.
+  """
+  x = np.asarray(rows_f32, dtype=np.float32)
+  if x.ndim != 2 or x.shape[1] % 2 != 0:
+    raise ValueError(f"Expected 2D array with even width, got {x.shape}")
+  max_abs = np.max(np.abs(x), axis=1)
+  scales = np.where(max_abs > 0.0, max_abs / 7.0, 1.0).astype(np.float16)
+  inv_scale = np.where(scales > 0.0, 1.0 / scales.astype(np.float32), 0.0)[:, None]
+  q = np.clip(np.rint(x * inv_scale), -7.0, 7.0).astype(np.int16) + 7  # [0..14]
+  lo = q[:, 0::2].astype(np.uint8)
+  hi = q[:, 1::2].astype(np.uint8)
+  packed = (lo | (hi << np.uint8(4))).astype(np.uint8)
+  return packed, scales
+
+
+def gather_dequant_int4_rows(
+    packed_table: np.ndarray,
+    scales: np.ndarray,
+    row_ids: np.ndarray,
+    out_dtype: Any = np.float16,
+) -> np.ndarray:
+  """Gather & dequantize INT4 rows from a memmapped `[N, D // 2]` table on CPU."""
+  idx = np.asarray(row_ids, dtype=np.int64)
+  raw = packed_table[idx]  # [..., D // 2] uint8
+  sc = scales[idx].astype(np.float32)[..., None]  # [..., 1]
+  lo = (raw & np.uint8(0x0F)).astype(np.float32) - 7.0
+  hi = ((raw >> np.uint8(4)) & np.uint8(0x0F)).astype(np.float32) - 7.0
+  out = np.empty(raw.shape[:-1] + (raw.shape[-1] * 2,), dtype=np.float32)
+  out[..., 0::2] = lo * sc
+  out[..., 1::2] = hi * sc
+  return out.astype(out_dtype)
+
