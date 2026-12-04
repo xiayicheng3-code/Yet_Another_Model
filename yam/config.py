@@ -90,6 +90,8 @@ class YAMConfig:
   splash_interpret: bool = False
   use_custom_vjp_scan: bool = True
   remat_coda_layers: bool = True
+  remat_mamba3_subchunks: bool = False  # Trunk & Coda already remat at chunk/macro level; True saves extra HBM
+  remat_coda_attn_chunks: bool = True  # Checkpoint chunk-W Coda attention scan to bound HBM to O(W*T)
 
   def __post_init__(self) -> None:
     if self.n_layers % self.n_blocks != 0:
@@ -136,6 +138,11 @@ class YAMConfig:
         )
       if self.mamba3_chunk_size < 1:
         raise ValueError(f"mamba3_chunk_size must be >= 1, got {self.mamba3_chunk_size}")
+      if self.mamba3_chunk_size > self.chunk_size or self.chunk_size % self.mamba3_chunk_size != 0:
+        raise ValueError(
+            f"chunk_size ({self.chunk_size}) must be a positive multiple of "
+            f"mamba3_chunk_size ({self.mamba3_chunk_size})"
+        )
     if self.use_tn_gram and self.tn_gram_max_order < 2:
       raise ValueError("tn_gram_max_order must be >= 2")
     if self.mtp_loss_weight < 0.0:
@@ -387,4 +394,30 @@ class TrainConfig:
   max_session_minutes: float | None = 480.0  # Auto-checkpoint & stop cleanly before Kaggle's 9h cap
   remaining_quota_hours: float | None = None  # Remaining weekly Kaggle TPU quota (hours); None = ignore
   quota_safety_margin_hours: float = 1.0  # Stop this many hours before remaining weekly quota hits 0
+
+  def __post_init__(self) -> None:
+    if self.batch_size_per_device < 1:
+      raise ValueError(f"batch_size_per_device must be >= 1, got {self.batch_size_per_device}")
+    if self.grad_accum_steps < 1:
+      raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
+    if self.total_steps < 1:
+      raise ValueError(f"total_steps must be >= 1, got {self.total_steps}")
+    if self.warmup_steps < 0 or self.decay_steps < 0:
+      raise ValueError(
+          f"warmup_steps ({self.warmup_steps}) and decay_steps ({self.decay_steps}) must be >= 0"
+      )
+    if self.keep_last_n_ckpts < 0:
+      raise ValueError(f"keep_last_n_ckpts must be >= 0, got {self.keep_last_n_ckpts}")
+    if self.max_session_minutes is not None and self.max_session_minutes <= 0:
+      raise ValueError(
+          f"max_session_minutes must be None or > 0, got {self.max_session_minutes}"
+      )
+    if self.remaining_quota_hours is not None and self.remaining_quota_hours < 0:
+      raise ValueError(
+          f"remaining_quota_hours must be None or >= 0, got {self.remaining_quota_hours}"
+      )
+    if self.quota_safety_margin_hours < 0:
+      raise ValueError(
+          f"quota_safety_margin_hours must be >= 0, got {self.quota_safety_margin_hours}"
+      )
 

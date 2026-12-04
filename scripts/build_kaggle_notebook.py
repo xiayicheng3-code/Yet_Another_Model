@@ -401,11 +401,6 @@ assert hasattr(optax.contrib, "muon"), (
     "`!pip install -q -U optax` and restart kernel."
 )
 
-if not QUICK_TINY_TEST:
-  _jax_cache = Path("/kaggle/working/.jax_cache" if Path("/kaggle/working").exists() else ".jax_cache")
-  _jax_cache.mkdir(parents=True, exist_ok=True)
-  jax.config.update("jax_compilation_cache_dir", str(_jax_cache.resolve()))
-
 print(f"JAX {jax.__version__} | Flax {flax.__version__} | Optax {optax.__version__}")
 print(f"Devices ({jax.device_count()}): {jax.devices()}")
 
@@ -608,6 +603,18 @@ global_batch = train_cfg.batch_size_per_device * n_devices
 tokens_per_step = train_cfg.grad_accum_steps * global_batch * model_cfg.seq_len
 batch_sharding = NamedSharding(mesh, P(None, "data", None))
 eval_batch_sharding = NamedSharding(mesh, P("data", None))
+
+if not QUICK_TINY_TEST:
+  _cache_dir = Path("/kaggle/working/.jax_cache" if Path("/kaggle/working").exists() else ".jax_cache")
+  _cache_dir, _n_cached, _cache_srcs = restore_jax_compilation_cache(
+      _cache_dir, search_dirs=CKPT_SEARCH_DIRS
+  )
+  if _n_cached > 0:
+    print(
+        f"[jax cache] seeded {_n_cached} cached XLA artifact(s) from "
+        f"{[str(s) for s in _cache_srcs]} -> {_cache_dir}",
+        flush=True,
+    )
 
 state, optimizer, state_shardings = init_train_state(model_cfg, train_cfg, mesh)
 step, params, opt_state = state.step, state.params, state.opt_state

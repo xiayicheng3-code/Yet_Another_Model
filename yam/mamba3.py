@@ -486,9 +486,13 @@ class Mamba3Mixer(nn.Module):
         )
         return next_carry, yc
 
-      _sub_body_ckpt = jax.checkpoint(_sub_body, prevent_cse=False)
+      _scan_body = (
+          jax.checkpoint(_sub_body, prevent_cse=False)
+          if self.cfg.remat_mamba3_subchunks
+          else _sub_body
+      )
       (h_final, _, _), y_sub = jax.lax.scan(
-          _sub_body_ckpt,
+          _scan_body,
           (h_prev, k_prev, v_prev),
           (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub),
       )
@@ -504,11 +508,11 @@ class Mamba3Mixer(nn.Module):
     return out, next_state
 
   def forward_full_seq(self, u: jax.Array) -> jax.Array:
-    """Memory-safe 2-level checkpointed `[B, T]` Mamba-3 forward (used by the Coda block).
+    """Memory-safe macro-chunked `[B, T]` Mamba-3 forward (used by the Coda block).
 
     Splits long sequences (`T = 2048`) into macro-chunks (default 256 tokens -> 8 macro-chunks
-    x 8 inner sub-chunks of 32) and checkpoints both levels so `q/k/v/y` and `g_qk` are never
-    materialized across all 64 sub-chunks simultaneously during backward (~50x less HBM!).
+    x 8 inner sub-chunks of 32) and checkpoints at the macro-chunk level when
+    `cfg.remat_coda_layers=True`, preventing 3-level nested remat while keeping HBM bounded.
     """
     bsz, seq_len, d_model = u.shape
     target_macro = max(self.cfg.chunk_size, 256)
@@ -545,8 +549,12 @@ class Mamba3Mixer(nn.Module):
       )
       return next_state, out_c
 
-    _macro_step_ckpt = jax.checkpoint(_macro_step, prevent_cse=False)
-    _, out_chunks = jax.lax.scan(_macro_step_ckpt, init_state, u_chunks)
+    _macro_fn = (
+        jax.checkpoint(_macro_step, prevent_cse=False)
+        if self.cfg.remat_coda_layers
+        else _macro_step
+    )
+    _, out_chunks = jax.lax.scan(_macro_fn, init_state, u_chunks)
     return out_chunks.swapaxes(0, 1).reshape(bsz, seq_len, d_model)
 
   def forward_decode_step(

@@ -1560,8 +1560,13 @@ def make_loom_train_step(
   grad_out_specs = jax.tree.map(lambda s: s.spec, param_shardings)
   model = LoomYAMModel(model_cfg)
 
+  loss_scale = 1024.0 if model_cfg.dtype == jnp.float16 else 1.0
+  inv_loss_scale = jnp.asarray(1.0 / loss_scale, dtype=jnp.float32)
+
   def _reduce_scatter_leaf(g: jax.Array, pspec: P) -> jax.Array:
     g_f32 = g.astype(jnp.float32)
+    if loss_scale != 1.0:
+      g_f32 = g_f32 * inv_loss_scale
     if n_devices == 1:
       return g_f32
     spec_tuple = tuple(pspec)
@@ -1582,16 +1587,17 @@ def make_loom_train_step(
 
     def _local_microbatch_loop(p_comp, xs_local, ys_local):
       def _loss_fn(p, xb, yb):
-        return model.apply({"params": p}, xb, targets=yb)
+        raw_loss = model.apply({"params": p}, xb, targets=yb)
+        return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
 
       def _accum_body(carry, xy):
         g_acc, loss_acc = carry
         xb, yb = xy
-        loss_b, grads_b = jax.value_and_grad(_loss_fn)(p_comp, xb, yb)
+        (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xb, yb)
         grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
         return (jax.tree.map(jnp.add, g_acc, grads_sharded), loss_acc + loss_b), None
 
-      loss0, grads0 = jax.value_and_grad(_loss_fn)(p_comp, xs_local[0], ys_local[0])
+      (_, loss0), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xs_local[0], ys_local[0])
       g_acc0 = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
       if train_cfg.grad_accum_steps > 1:
         (g_acc, loss_sum), _ = jax.lax.scan(

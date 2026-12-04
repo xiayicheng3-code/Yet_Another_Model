@@ -7,8 +7,37 @@ from pathlib import Path
 import sys
 
 
+import importlib.util
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NB_PATH = REPO_ROOT / "notebooks" / "yam_kaggle_tpu_v5e8.ipynb"
+
+
+def _load_builder(script_name: str):
+  path = REPO_ROOT / "scripts" / script_name
+  spec = importlib.util.spec_from_file_location(f"_nb_builder_{path.stem}", path)
+  assert spec is not None and spec.loader is not None
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def test_committed_notebooks_match_builders():
+  """Every committed standalone .ipynb must stay in sync with its scripts/build_*.py generator."""
+  pairs = [
+      ("build_kaggle_notebook.py", "build_notebook", "yam_kaggle_tpu_v5e8.ipynb"),
+      ("build_mtp_ab_notebook.py", "build_mtp_ab_notebook", "yam_mtp_ab_kaggle_tpu_v5e8.ipynb"),
+      ("build_smoke2_bench_notebook.py", "build_smoke2_notebook", "yam_smoke2_backend_bench_tpu_v5e8.ipynb"),
+      ("build_loom_v2_bench_notebook.py", "build_loom_v2_notebook", "yam_loom_v2_bench_tpu_v5e8.ipynb"),
+  ]
+  for script_name, fn_name, nb_name in pairs:
+    mod = _load_builder(script_name)
+    expected = json.dumps(getattr(mod, fn_name)(), indent=2) + "\n"
+    actual = (REPO_ROOT / "notebooks" / nb_name).read_text(encoding="utf-8")
+    assert actual == expected, (
+        f"Committed notebook {nb_name} is out of sync with scripts/{script_name}; "
+        f"run `python scripts/{script_name}` to regenerate it."
+    )
 
 
 def test_kaggle_notebook_structure_and_end_to_end_execution():

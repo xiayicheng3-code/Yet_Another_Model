@@ -572,9 +572,84 @@ def restore_checkpoint(
         ),
     )
     return step, restored["params"], opt_state
-  except Exception:
-    # Safe fallback for older Orbax versions without `partial_restore=True`
+  except (TypeError, AttributeError) as exc:
+    # Fallback strictly for older Orbax versions lacking `partial_restore=True`
+    print(
+        f"[checkpoint] Warning: Orbax partial_restore unavailable ({exc}); "
+        "falling back to full restore (requires matching opt_state).",
+        flush=True,
+    )
     ckptr = ocp.StandardCheckpointer()
     target = {"step": step, "params": params, "opt_state": opt_state}
     restored = ckptr.restore(resolved, target=target)
     return step, restored["params"], opt_state
+
+
+def restore_jax_compilation_cache(
+    cache_dir: str | Path,
+    search_dirs: Sequence[str | Path] = ("/kaggle/input",),
+    max_depth: int = 4,
+    configure_jax: bool = True,
+) -> tuple[Path, int, list[Path]]:
+  """Seed a writable JAX persistent compilation cache from read-only mounted datasets.
+
+  On Kaggle TPU v5e-8, `/kaggle/working/.jax_cache` is wiped between sessions unless saved as a
+  Dataset and mounted under `/kaggle/input/...`. This helper scans `search_dirs` (depth <=
+  `max_depth`) for `.jax_cache` / `jax_cache` directories, copies missing entries into the
+  writable `cache_dir`, and optionally configures `jax_compilation_cache_dir`.
+
+  Returns:
+    `(resolved_cache_dir, copied_file_count, matched_source_dirs)`.
+  """
+  dst = Path(cache_dir).expanduser().resolve()
+  dst.mkdir(parents=True, exist_ok=True)
+  cache_names = frozenset({".jax_cache", "jax_cache"})
+
+  sources: list[Path] = []
+  seen_sources: set[Path] = {dst}
+
+  for raw_root in search_dirs:
+    root = Path(raw_root).expanduser()
+    if not root.exists() or not root.is_dir():
+      continue
+    root_resolved = root.resolve()
+    base_depth = len(root_resolved.parts)
+    for cur, dirnames, _ in os.walk(root_resolved):
+      cur_path = Path(cur)
+      depth = len(cur_path.parts) - base_depth
+      if cur_path.name in cache_names:
+        if cur_path not in seen_sources:
+          seen_sources.add(cur_path)
+          sources.append(cur_path)
+        dirnames[:] = []
+        continue
+      if depth >= max_depth:
+        dirnames[:] = []
+        continue
+      # Prune unrelated hidden/build dirs, but always allow `.jax_cache`!
+      dirnames[:] = [
+          d
+          for d in dirnames
+          if d in cache_names or (d not in {".git", "__pycache__", ".ipynb_checkpoints"} and not d.startswith("."))
+      ]
+
+  copied = 0
+  for src in sources:
+    for entry in src.rglob("*"):
+      if not entry.is_file():
+        continue
+      rel = entry.relative_to(src)
+      target = dst / rel
+      if target.exists():
+        continue
+      target.parent.mkdir(parents=True, exist_ok=True)
+      try:
+        shutil.copy2(entry, target)
+        copied += 1
+      except OSError:
+        pass
+
+  if configure_jax:
+    jax.config.update("jax_compilation_cache_dir", str(dst))
+
+  return dst, copied, sources

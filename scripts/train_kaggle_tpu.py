@@ -21,6 +21,7 @@ from yam.checkpoint import (
     compute_effective_session_minutes,
     resolve_resume_checkpoint,
     restore_checkpoint,
+    restore_jax_compilation_cache,
     save_checkpoint,
     should_stop_for_session_limit,
 )
@@ -162,6 +163,17 @@ def main() -> None:
           flush=True,
       )
       return
+
+  cache_root = Path("/kaggle/working/.jax_cache" if Path("/kaggle/working").exists() else ".jax_cache")
+  cache_dir, n_cached, cache_srcs = restore_jax_compilation_cache(
+      cache_root, search_dirs=args.ckpt_search_dirs
+  )
+  if n_cached > 0:
+    print(
+        f"[jax cache] seeded {n_cached} cached XLA artifact(s) from "
+        f"{[str(s) for s in cache_srcs]} -> {cache_dir}",
+        flush=True,
+    )
 
   state, optimizer, state_shardings = init_train_state(model_cfg, train_cfg, mesh)
   step, params, opt_state = state.step, state.params, state.opt_state

@@ -316,3 +316,45 @@ def test_prune_old_checkpoints_never_touches_outside_or_protected(tmp_path):
   assert (ckpt_dir / "step_000400").exists()
   assert (ckpt_dir / "step_000300").exists()
   assert (ckpt_dir / "step_000100").exists()
+
+
+def test_restore_jax_compilation_cache_from_mounted_input(tmp_path):
+  from yam.checkpoint import restore_jax_compilation_cache
+
+  # Simulate Kaggle mounted dataset with .jax_cache from a prior session
+  mounted_cache = tmp_path / "kaggle_input" / "run1_output" / ".jax_cache"
+  mounted_cache.mkdir(parents=True)
+  (mounted_cache / "xla_entry_1").write_bytes(b"compiled_hlo_v1")
+  (mounted_cache / "sub").mkdir()
+  (mounted_cache / "sub" / "xla_entry_2").write_bytes(b"compiled_hlo_v2")
+
+  # Simulate writable /kaggle/working/.jax_cache with one pre-existing file
+  working_cache = tmp_path / "working" / ".jax_cache"
+  working_cache.mkdir(parents=True)
+  (working_cache / "xla_entry_1").write_bytes(b"existing_newer")
+
+  dst, copied, srcs = restore_jax_compilation_cache(
+      working_cache,
+      search_dirs=[tmp_path / "kaggle_input"],
+      configure_jax=False,
+  )
+  assert dst == working_cache.resolve()
+  assert copied == 1  # Only missing xla_entry_2 copied; existing xla_entry_1 preserved
+  assert srcs == [mounted_cache.resolve()]
+  assert (working_cache / "xla_entry_1").read_bytes() == b"existing_newer"
+  assert (working_cache / "sub" / "xla_entry_2").read_bytes() == b"compiled_hlo_v2"
+
+
+def test_config_validations():
+  with pytest.raises(ValueError, match="mamba3_chunk_size"):
+    YAMConfig.tiny_for_test(chunk_size=8, mamba3_chunk_size=6)
+  with pytest.raises(ValueError, match="mamba3_chunk_size"):
+    YAMConfig.tiny_for_test(chunk_size=8, mamba3_chunk_size=16)
+  with pytest.raises(ValueError, match="keep_last_n_ckpts"):
+    TrainConfig(keep_last_n_ckpts=-1)
+  with pytest.raises(ValueError, match="max_session_minutes"):
+    TrainConfig(max_session_minutes=0.0)
+  with pytest.raises(ValueError, match="remaining_quota_hours"):
+    TrainConfig(remaining_quota_hours=-0.5)
+  with pytest.raises(ValueError, match="quota_safety_margin_hours"):
+    TrainConfig(quota_safety_margin_hours=-1.0)

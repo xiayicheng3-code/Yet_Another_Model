@@ -6,6 +6,7 @@ from yam.checkpoint import (
     discover_checkpoints,
     resolve_resume_checkpoint,
     restore_checkpoint,
+    restore_jax_compilation_cache,
     save_checkpoint,
     should_stop_for_session_limit,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "resolve_resume_checkpoint",
     "save_checkpoint",
     "restore_checkpoint",
+    "restore_jax_compilation_cache",
     "DEFAULT_DATA_MIX",
     "MixedDataPipeline",
     "PrefetchDataLoader",

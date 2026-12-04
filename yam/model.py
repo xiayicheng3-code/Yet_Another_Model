@@ -1344,7 +1344,7 @@ class CodaAndHead(nn.Module):
             method=YAMMamba3Layer.forward_full_seq_buf,
         )
 
-      if self.cfg.remat_coda_layers:
+      if self.cfg.remat_coda_layers and seq_len <= self.cfg.chunk_size:
         _coda_mamba_step = jax.checkpoint(_coda_mamba_step, prevent_cse=False)
 
       block_xs = (
@@ -1971,8 +1971,9 @@ def value_and_grad_with_kv_diag(
       embed_table,
       has_aux=True,
   )
+  loss_scale = 1024.0 if cfg.dtype == jnp.float16 else 1.0
   d_coda, d_mtp, d_all_bs, d_k_buf, d_v_buf, d_tnk_coda, d_tnv_coda, d_emb_tbl = post_vjp(
-      jnp.ones((), dtype=jnp.float32)
+      jnp.asarray(loss_scale, dtype=jnp.float32)
   )
 
   (d_trunk, d_tok_chunks, d_tnk_chunks, d_tnv_chunks), kv_diag = _trunk_scan_bwd_impl(
@@ -2003,6 +2004,11 @@ def value_and_grad_with_kv_diag(
     grads["tn_gram"] = d_tn
   if "mtp" in params:
     grads["mtp"] = d_mtp
+  if loss_scale != 1.0:
+    inv_ls = jnp.asarray(1.0 / loss_scale, dtype=jnp.float32)
+    grads = jax.tree.map(lambda g: g.astype(jnp.float32) * inv_ls, grads)
+    kv_inv = (1.0 / (loss_scale * loss_scale)) if return_kv_grad_sq_sums else (1.0 / loss_scale)
+    kv_diag = kv_diag.astype(jnp.float32) * jnp.asarray(kv_inv, dtype=jnp.float32)
   if return_aux_losses:
     return loss, grads, kv_diag, (ntp_loss, mtp_loss)
   return loss, grads, kv_diag

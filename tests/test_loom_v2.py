@@ -181,6 +181,51 @@ def test_float16_t4_path_loom_and_yam_v1():
   assert np.isfinite(float(vmetrics["grad_norm"])) and float(vmetrics["grad_norm"]) > 0.0
 
 
+def test_fp16_production_denom_no_underflow():
+  """Prove FP16 loss scaling prevents _chunked_lce_bwd seed underflow at production denom=32768."""
+  from yam.model import chunked_linear_cross_entropy
+
+  # Simulate B*T = 32768 scale by placing a large denominator via token_mask (32768 total weight)
+  bsz, seq_len, d_model, vocab = 2, 32, 64, 256
+  rng = jax.random.PRNGKey(99)
+  h_f32 = jax.random.normal(rng, (bsz, seq_len, d_model), dtype=jnp.float32) * 0.5
+  w_f32 = jax.random.normal(jax.random.PRNGKey(100), (vocab, d_model), dtype=jnp.float32) * 0.02
+  targets = jax.random.randint(jax.random.PRNGKey(101), (bsz, seq_len), 0, vocab, dtype=jnp.int32)
+  # Mask sum = 32768.0 (identical scale = 1/32768 to B=16, T=2048), while each active token has weight 1
+  # by scaling g_loss directly via 1/512 on 64 tokens -> effective scale = 1/32768 = 3.05e-5!
+  loss_scale_fp16 = 1024.0
+  prod_factor = jnp.asarray(64.0 / 32768.0, dtype=jnp.float32)
+
+  def _ref_f32(h):
+    return chunked_linear_cross_entropy(h, w_f32, targets, chunk_size=8) * prod_factor
+
+  def _scaled_fp16(h):
+    return (
+        chunked_linear_cross_entropy(h, w_f32, targets, chunk_size=8)
+        * prod_factor
+        * jnp.asarray(loss_scale_fp16, dtype=jnp.float32)
+    )
+
+  g_ref = jax.grad(_ref_f32)(h_f32)
+  g_fp16 = jax.grad(_scaled_fp16)(h_f32.astype(jnp.float16)).astype(jnp.float32) / loss_scale_fp16
+
+  rel_err = float(jnp.linalg.norm(g_fp16 - g_ref) / (jnp.linalg.norm(g_ref) + 1e-12))
+  assert np.isfinite(rel_err) and rel_err < 2e-2, f"FP16 scaled grad drifted: rel_err={rel_err}"
+
+
+def test_full_seq_swa_non_divisible_seq_len():
+  """full_seq_swa_attention must handle seq_len < W and seq_len % W != 0 cleanly."""
+  from yam.attention import full_seq_swa_attention
+
+  cfg = YAMConfig.tiny_for_test(chunk_size=8)
+  for seq_len in (5, 13):
+    q = jax.random.normal(jax.random.PRNGKey(1), (2, cfg.n_heads, seq_len, cfg.head_dim))
+    k = jax.random.normal(jax.random.PRNGKey(2), (2, cfg.n_kv_heads, seq_len, cfg.head_dim))
+    v = jax.random.normal(jax.random.PRNGKey(3), (2, cfg.n_kv_heads, seq_len, cfg.head_dim))
+    out = full_seq_swa_attention(q, k, v, cfg)
+    assert out.shape == q.shape and bool(jnp.all(jnp.isfinite(out)))
+
+
 def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):
   """Parse and execute the self-contained Loom-YAM v2 benchmark notebook in QUICK_TINY_TEST mode."""
   assert LOOM_V2_NOTEBOOK.exists(), f"Missing generated notebook: {LOOM_V2_NOTEBOOK}"
