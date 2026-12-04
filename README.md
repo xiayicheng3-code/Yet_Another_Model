@@ -62,16 +62,20 @@ Full preset (`YAMConfig.default_800m()`): **~421M dense hybrid backbone + ~399M 
 - `yam/train.py` — Explicit `jax.shard_map` ZeRO-1 training & evaluation harness for TPU v5e-8 (rank-sharded FP32 TN-gram, sharded FP32 grad accumulator, Run-1 `kv_grad_ratio` stability metric)
 - `yam/checkpoint.py` — Quota-aware session guard (`compute_effective_session_minutes`), safe newest-checkpoint auto-discovery across mounted Kaggle Datasets (`resolve_resume_checkpoint` with architecture compatibility checks), atomic `yam_ckpt_ready.json` metadata, `/kaggle/working` disk pruning (`keep_last_n_ckpts`), and optional `load_weights_only` Stage-2/SFT handoff
 - `yam/data.py` — Unified HF Hub + Kaggle Hub streaming mixer (`MixedDataPipeline`, `DEFAULT_DATA_MIX`, `PrefetchDataLoader`, `compute_stage2_start_step`) mixing `"hf"`, `"kaggle_files"`, `"kaggle_bin"`, `"local_files"`, `"local_bin"`, and `"synthetic"` with WSD Stage-2 cooldown annealing and deterministic 1-thread background prefetching
+- `yam/loom_v2.py` — Experimental **Loom-YAM v2** prototype (LoomFormer dual-stream `M [B, W, d_k, 128]` with shared `D_r` bottleneck, strictly causal `LoomMHA + o_bypass`, Mamba-3 `P=128 -> M`, `M -> TPAGlobalKVWriter`, `fused_full` vs. rank-`r` Kronecker `FFN -> M`, and Layer-2 two-branch noise-aware External Engram gate)
+- `docs/loom_yam_v2_brainstorm.md` — Architecture & Qwen4-35B-A3B frozen INT4 donor Engram design notes for Loom-YAM v2
 - `notebooks/yam_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 training notebook** (Cell 1 configures all hyperparameters & `DATA_MIX`; zero external repo imports required)
 - `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 Soft-MTP + KVShare A/B Test notebook** (runs Arm A Baseline NTP vs. Arm B NTP + parallel Soft-MTP / KVShare MTP-1 back-to-back in one session with identical init/data/eval)
 - `notebooks/yam_smoke2_backend_bench_tpu_v5e8.ipynb` — **Self-contained Kaggle TPU v5e-8 Smoke Run #2 Backend & Batch Benchmark notebook** (compares `online_einsum` at `B/dev=8×2` vs. `B/dev=16×1`, `splash`, and `coda_splash` on the updated hybrid Mamba-3 MIMO architecture, plus FlashTPA+Mamba-3 decode speed)
+- `notebooks/yam_loom_v2_bench_tpu_v5e8.ipynb` — **Self-contained Loom-YAM v2 Kernel & Throughput Smoke Benchmark notebook** (runs unmodified on **Kaggle TPU v5e-8** `bfloat16` and **Kaggle CUDA T4×2** `float16`, comparing `yam_v1_baseline` vs. `loom_v2_dk32_fused`, `loom_v2_dk64_fused`, and `loom_v2_dk32_kron`)
 - `scripts/build_kaggle_notebook.py` — Rebuilds `notebooks/yam_kaggle_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/build_mtp_ab_notebook.py` — Rebuilds `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/build_smoke2_bench_notebook.py` — Rebuilds `notebooks/yam_smoke2_backend_bench_tpu_v5e8.ipynb` directly from `yam/`
+- `scripts/build_loom_v2_bench_notebook.py` — Rebuilds `notebooks/yam_loom_v2_bench_tpu_v5e8.ipynb` directly from `yam/`
 - `scripts/inspect_model.py` — Zero-RAM parameter breakdown & TPU v5e-8 HBM estimator across the full scaling ladder
 - `scripts/train_kaggle_tpu.py` — Ready-to-run Kaggle TPU v5e-8 CLI training script with quota-aware stop & safe auto-resume checkpointing
 - `scripts/generate_demo.py` — JIT-compiled FlashTPA single-token autoregressive decoding demo
-- `tests/` — Mamba-3 MIMO/SISO SSD vs. single-token decode & autodiff (`test_mamba3.py`), quota-aware stop & multi-dataset Orbax checkpoint discovery (`test_checkpoint.py`), causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, unified HF/Kaggle streaming mixer & WSD Stage-2 prefetching (`test_data.py`), and standalone execution tests for all three Kaggle notebooks
+- `tests/` — Mamba-3 MIMO/SISO SSD vs. single-token decode & autodiff (`test_mamba3.py`), quota-aware stop & multi-dataset Orbax checkpoint discovery (`test_checkpoint.py`), Loom-YAM v2 causality, External Engram step-0 identity/grad flow & standalone benchmark notebook (`test_loom_v2.py`), causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, unified HF/Kaggle streaming mixer & WSD Stage-2 prefetching (`test_data.py`), and standalone execution tests for all four Kaggle notebooks
 - `experiments/` — Logged Kaggle TPU v5e-8 ablation runs & analysis reports (starting with [`mtp_ab_small_150m_20261201/`](experiments/mtp_ab_small_150m_20261201/README.md))
 
 ---
@@ -85,11 +89,12 @@ Full preset (`YAMConfig.default_800m()`): **~421M dense hybrid backbone + ~399M 
 - **Single-run Soft-MTP + KVShare A/B test notebook:** Upload `notebooks/yam_mtp_ab_kaggle_tpu_v5e8.ipynb` to Kaggle, select **TPU v5e-8**, edit **Cell 1** (`MODEL_PRESET = "small_150m"`, `MTP_LOSS_WEIGHT = 0.3`, `USE_SOFT_MTP = True`, `MTP_KV_SHARE = True`, `DATA_MODE = "mix"` / `"hf_stream"` / `"bin"`), and hit **Run All**. Both Arm A (Baseline NTP) and Arm B (NTP + parallel MTP-1 reusing Layer `L-1`'s local+global KV with Soft-MTP KL gradient-recovery routing) run sequentially on identical initial shared weights, identical token batches, and identical zero-leakage held-out NTP validation batches, ending with a matched-step & matched-wall-clock verdict table, 2×2 plot dashboard, and `ab_results.json`.
 - Set `QUICK_TINY_TEST = True` in Cell 1 for a fast (~15–25s) sanity check before scaling up.
 - **Multi-week Kaggle quota guard & auto-resume:** Set `REMAINING_QUOTA_HOURS` (e.g. `4.5` on the 3rd run of a week) alongside `MAX_SESSION_MINUTES = 480` and `QUOTA_SAFETY_MARGIN_HOURS = 1.0` — training automatically stops & saves one hour before weekly quota expires (or at 8h, whichever comes first). Mount previous run outputs as Kaggle Datasets under `/kaggle/input/`: with `AUTO_RESUME_LATEST = True`, YAM safely skips incomplete/temp/incompatible checkpoints and resumes from the newest valid step (`KEEP_LAST_N_CKPTS = 2` keeps `/kaggle/working` under 20 GiB; flip `LOAD_WEIGHTS_ONLY = True` for fresh-optimizer Stage-2 mid-training / SFT handoffs).
-- If you modify anything inside `yam/`, regenerate all three standalone notebooks with:
+- If you modify anything inside `yam/`, regenerate all four standalone notebooks with:
 ```bash
 python scripts/build_kaggle_notebook.py
 python scripts/build_mtp_ab_notebook.py
 python scripts/build_smoke2_bench_notebook.py
+python scripts/build_loom_v2_bench_notebook.py
 ```
 
 ### 2. Inspect scaling ladder & TPU v5e-8 HBM budget (CLI)
