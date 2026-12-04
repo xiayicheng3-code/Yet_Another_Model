@@ -23,11 +23,18 @@ def _inspect_one(preset: str, batch_per_chip: int, n_devices: int) -> None:
   print(
       f"  V={cfg.vocab_size:,}, T={cfg.seq_len}, W={cfg.chunk_size} ({cfg.n_chunks} chunks), "
       f"d={cfg.d_model}, L={cfg.n_layers} ({cfg.n_blocks} blocks x {cfg.layers_per_block}L; "
-      f"{cfg.n_write_layers}L trunk + {cfg.n_coda_layers}L coda)"
+      f"{cfg.n_write_layers}L trunk + {cfg.n_coda_layers}L coda; "
+      f"{cfg.n_mamba_layers} Mamba-3 + {cfg.n_attn_layers} Attn)"
   )
+  if cfg.use_mamba3_first_layer:
+    print(
+        f"  Mamba-3 MIMO R={cfg.mamba3_mimo_rank}, N={cfg.mamba3_d_state}, "
+        f"H={cfg.mamba3_nheads}xP={cfg.mamba3_headdim} (sub-chunk C={cfg.mamba3_effective_chunk_size}, "
+        f"outproj_norm={cfg.mamba3_outproj_norm})"
+    )
   print(
       f"  GQA {cfg.n_heads}/{cfg.n_kv_heads} (d_h={cfg.head_dim}, partial RoPE={cfg.rope_fraction}), "
-      f"TPA R_K={cfg.tpa_rank_k}, R_V={cfg.tpa_rank_v}, "
+      f"TPA R_K={cfg.tpa_rank_k}, R_V={cfg.tpa_rank_v} ({cfg.n_attn_layers} attn layers), "
       f"TN-gram N={cfg.tn_gram_max_order}, R={cfg.tn_gram_rank} @ layers {cfg.tn_gram_layers}"
   )
   print("\n=== Parameter Breakdown ===")
@@ -38,6 +45,11 @@ def _inspect_one(preset: str, batch_per_chip: int, n_devices: int) -> None:
   print(f"  Standard GQA KV cache     : {hbm['std_gqa_floats_per_tok']:,.0f} floats/tok")
   print(f"  Compact TPA KV cache      : {hbm['tpa_kv_floats_per_tok']:,.0f} floats/tok")
   print(f"  KV compression ratio      : {hbm['kv_compression_ratio']:.2f}x")
+  if cfg.use_mamba3_first_layer:
+    print(
+        f"  Mamba-3 SSM state (O(1))  : {hbm['mamba3_ssm_state_mb_per_seq']:.2f} MiB / seq "
+        f"({cfg.n_mamba_layers} layers)"
+    )
   print(f"  Replicated compute weights: {hbm['replicated_bf16_gib']:.2f} GiB / chip")
   print(f"  Sharded FP32 master       : {hbm['sharded_master_fp32_gib']:.2f} GiB / chip")
   print(f"  Sharded FP32 opt state    : {hbm['sharded_opt_fp32_gib']:.2f} GiB / chip")

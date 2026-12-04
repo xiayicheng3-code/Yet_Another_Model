@@ -1,0 +1,261 @@
+"""Tests for Loom-YAM v2 (dual-stream M, Kronecker/fused FFN, External Engram, benchmark notebook)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh
+import numpy as np
+import pytest
+
+from yam.config import TrainConfig, YAMConfig
+from yam.loom_v2 import (
+    LoomYAMConfig,
+    LoomYAMModel,
+    count_loom_parameters,
+    init_loom_train_state,
+    make_loom_train_step,
+)
+from yam.train import init_train_state, make_train_step
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LOOM_V2_NOTEBOOK = REPO_ROOT / "notebooks" / "yam_loom_v2_bench_tpu_v5e8.ipynb"
+
+
+@pytest.mark.parametrize("ffn_m_mode", ["fused_full", "kronecker"])
+def test_loom_v2_strict_causality(ffn_m_mode: str):
+  """Mutating input_ids and external engrams at t >= cut must not affect logits at t < cut."""
+  cfg = LoomYAMConfig.tiny_for_test(
+      ffn_m_mode=ffn_m_mode,
+      ffn_act_cap=30.0 if ffn_m_mode == "kronecker" else 0.0,
+  )
+  model = LoomYAMModel(cfg)
+  rng = jax.random.PRNGKey(42)
+
+  bsz = 2
+  ids_a = jax.random.randint(rng, (bsz, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  e23_a = jax.random.normal(jax.random.PRNGKey(1), (bsz, cfg.seq_len, cfg.external_engram_dim_23))
+  e2_a = jax.random.normal(jax.random.PRNGKey(2), (bsz, cfg.seq_len, cfg.external_engram_dim_2))
+
+  variables = model.init(rng, ids_a, None, e23_a, e2_a)
+  # Non-zero W_v23 and W_v2 so ExternalEngramGate is active during causality test!
+  params = variables["params"]
+  engram_branch = params["trunk"]["ext_engram"]
+  engram_branch["w_v23"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(3), engram_branch["w_v23"]["kernel"].shape
+  ) * 0.05
+  engram_branch["w_v2"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(4), engram_branch["w_v2"]["kernel"].shape
+  ) * 0.05
+
+  # Cut inside the 2nd chunk (t = 11) so both intra-chunk and cross-chunk causality are tested.
+  cut = cfg.chunk_size + 3
+  ids_b = ids_a.at[:, cut:].set((ids_a[:, cut:] + 17) % cfg.vocab_size)
+  e23_b = e23_a.at[:, cut:, :].set(e23_a[:, cut:, :] + 2.5)
+  e2_b = e2_a.at[:, cut:, :].set(e2_a[:, cut:, :] - 2.5)
+
+  logits_a = model.apply({"params": params}, ids_a, None, e23_a, e2_a)
+  logits_b = model.apply({"params": params}, ids_b, None, e23_b, e2_b)
+
+  max_diff_prefix = float(jnp.max(jnp.abs(logits_a[:, :cut, :] - logits_b[:, :cut, :])))
+  max_diff_suffix = float(jnp.max(jnp.abs(logits_a[:, cut:, :] - logits_b[:, cut:, :])))
+
+  assert np.isfinite(max_diff_prefix)
+  assert max_diff_prefix < 1e-5, f"{ffn_m_mode} causality leak at t < {cut}: {max_diff_prefix}"
+  assert max_diff_suffix > 1e-3, f"{ffn_m_mode} suffix should change after mutation"
+
+
+def test_external_engram_step0_identity_and_grad_flow():
+  """Step-0 zero-init gives exact identity under arbitrary Engram inputs, and gradients flow."""
+  cfg = LoomYAMConfig.tiny_for_test(ffn_m_mode="fused_full")
+  model = LoomYAMModel(cfg)
+  rng = jax.random.PRNGKey(7)
+
+  bsz = 2
+  ids = jax.random.randint(rng, (bsz, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  targets = jnp.roll(ids, -1, axis=1)
+  e23_zero = jnp.zeros((bsz, cfg.seq_len, cfg.external_engram_dim_23), dtype=jnp.float32)
+  e2_zero = jnp.zeros((bsz, cfg.seq_len, cfg.external_engram_dim_2), dtype=jnp.float32)
+  e23_rand = jax.random.normal(jax.random.PRNGKey(8), e23_zero.shape) * 3.0
+  e2_rand = jax.random.normal(jax.random.PRNGKey(9), e2_zero.shape) * 3.0
+
+  params = model.init(rng, ids, None, e23_zero, e2_zero)["params"]
+
+  loss_zero = float(model.apply({"params": params}, ids, targets, e23_zero, e2_zero))
+  loss_rand = float(model.apply({"params": params}, ids, targets, e23_rand, e2_rand))
+  assert abs(loss_zero - loss_rand) < 1e-6, f"Step-0 identity violated: {loss_zero} vs {loss_rand}"
+
+  def _loss_fn(p):
+    return model.apply({"params": p}, ids, targets, e23_rand, e2_rand)
+
+  loss0, grads0 = jax.value_and_grad(_loss_fn)(params)
+  assert np.isfinite(float(loss0))
+  eg_grads0 = grads0["trunk"]["ext_engram"]
+  g_v23_norm = float(jnp.linalg.norm(eg_grads0["w_v23"]["kernel"]))
+  g_v2_norm = float(jnp.linalg.norm(eg_grads0["w_v2"]["kernel"]))
+  assert np.isfinite(g_v23_norm) and g_v23_norm > 0.0, "w_v23 received zero gradient at step 0"
+  assert np.isfinite(g_v2_norm) and g_v2_norm > 0.0, "w_v2 received zero gradient at step 0"
+
+  # Take one SGD step so delta becomes non-zero, then verify delta_to_m & gates get gradients too.
+  params1 = jax.tree.map(lambda p, g: p - 1e-2 * g, params, grads0)
+  loss1, grads1 = jax.value_and_grad(_loss_fn)(params1)
+  assert np.isfinite(float(loss1))
+  eg_grads1 = grads1["trunk"]["ext_engram"]
+  g_dtm_norm = float(jnp.linalg.norm(eg_grads1["delta_to_m"]["kernel"]))
+  assert np.isfinite(g_dtm_norm) and g_dtm_norm > 0.0, "delta_to_m received zero gradient at step 1"
+
+
+@pytest.mark.parametrize("ffn_m_mode", ["fused_full", "kronecker"])
+def test_loom_v2_zero1_train_steps(ffn_m_mode: str):
+  """Verify ZeRO-1 init + 2 Muon/AdamW training steps produce finite loss and gradients."""
+  cfg = LoomYAMConfig.tiny_for_test(
+      ffn_m_mode=ffn_m_mode,
+      ffn_act_cap=30.0 if ffn_m_mode == "kronecker" else 0.0,
+  )
+  train_cfg = TrainConfig(
+      batch_size_per_device=2,
+      grad_accum_steps=1,
+      total_steps=4,
+      warmup_steps=1,
+      muon_lr=1e-3,
+      adamw_lr=1e-3,
+  )
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  state, optimizer, shardings = init_loom_train_state(cfg, train_cfg, mesh)
+  counts = count_loom_parameters(state[1])
+  assert counts["non_embed"] > 0 and counts["total"] > counts["non_embed"]
+
+  train_step = make_loom_train_step(cfg, train_cfg, optimizer, mesh, shardings)
+  rng = jax.random.PRNGKey(123)
+  ids = jax.random.randint(rng, (1, 2, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  targets = jnp.roll(ids, -1, axis=-1)
+
+  step, params, opt_state = state
+  losses = []
+  for _ in range(2):
+    step, params, opt_state, metrics = train_step(step, params, opt_state, ids, targets)
+    loss_v = float(metrics["loss"])
+    gnorm_v = float(metrics["grad_norm"])
+    assert np.isfinite(loss_v) and loss_v > 0.0
+    assert np.isfinite(gnorm_v) and gnorm_v > 0.0
+    losses.append(loss_v)
+  assert int(step) == 2
+
+
+def test_float16_t4_path_loom_and_yam_v1():
+  """Verify native float16 (Turing T4 path) runs without scan-carry dtype promotion on v2 & v1."""
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  train_cfg = TrainConfig(
+      batch_size_per_device=2,
+      grad_accum_steps=1,
+      total_steps=4,
+      warmup_steps=1,
+      muon_lr=1e-3,
+      adamw_lr=1e-3,
+  )
+
+  # 1. Loom-YAM v2 in float16 (previously promoted float16 + bfloat16 -> float32 in Mamba-3!)
+  lcfg = LoomYAMConfig.tiny_for_test(dtype_str="float16", ffn_m_mode="fused_full")
+  assert lcfg.to_mamba_yam_cfg().dtype == jnp.float16
+  lstate, lopt, lsh = init_loom_train_state(lcfg, train_cfg, mesh)
+  lstep_fn = make_loom_train_step(lcfg, train_cfg, lopt, mesh, lsh)
+  ids = jax.random.randint(jax.random.PRNGKey(31), (1, 2, lcfg.seq_len), 0, lcfg.vocab_size, dtype=jnp.int32)
+  targets = jnp.roll(ids, -1, axis=-1)
+  step, params, opt_state = lstate
+  step, params, opt_state, lmetrics = lstep_fn(step, params, opt_state, ids, targets)
+  assert np.isfinite(float(lmetrics["loss"])) and float(lmetrics["loss"]) > 0.0
+  assert np.isfinite(float(lmetrics["grad_norm"])) and float(lmetrics["grad_norm"]) > 0.0
+
+  # 2. YAM v1 baseline in float16
+  vcfg = YAMConfig.tiny_for_test(use_tn_gram=False, dtype_str="float16")
+  assert vcfg.dtype == jnp.float16
+  vstate, vopt, vsh = init_train_state(vcfg, train_cfg, mesh)
+  vstep_fn = make_train_step(vcfg, train_cfg, vopt, mesh, vsh)
+  vstep, vparams, vopt_state, vmetrics = vstep_fn(
+      vstate.step, vstate.params, vstate.opt_state, ids, targets
+  )
+  assert np.isfinite(float(vmetrics["loss"])) and float(vmetrics["loss"]) > 0.0
+  assert np.isfinite(float(vmetrics["grad_norm"])) and float(vmetrics["grad_norm"]) > 0.0
+
+
+def test_fp16_production_denom_no_underflow():
+  """Prove FP16 loss scaling prevents _chunked_lce_bwd seed underflow at production denom=32768."""
+  from yam.model import chunked_linear_cross_entropy
+
+  # Simulate B*T = 32768 scale by placing a large denominator via token_mask (32768 total weight)
+  bsz, seq_len, d_model, vocab = 2, 32, 64, 256
+  rng = jax.random.PRNGKey(99)
+  h_f32 = jax.random.normal(rng, (bsz, seq_len, d_model), dtype=jnp.float32) * 0.5
+  w_f32 = jax.random.normal(jax.random.PRNGKey(100), (vocab, d_model), dtype=jnp.float32) * 0.02
+  targets = jax.random.randint(jax.random.PRNGKey(101), (bsz, seq_len), 0, vocab, dtype=jnp.int32)
+  # Mask sum = 32768.0 (identical scale = 1/32768 to B=16, T=2048), while each active token has weight 1
+  # by scaling g_loss directly via 1/512 on 64 tokens -> effective scale = 1/32768 = 3.05e-5!
+  loss_scale_fp16 = 1024.0
+  prod_factor = jnp.asarray(64.0 / 32768.0, dtype=jnp.float32)
+
+  def _ref_f32(h):
+    return chunked_linear_cross_entropy(h, w_f32, targets, chunk_size=8) * prod_factor
+
+  def _scaled_fp16(h):
+    return (
+        chunked_linear_cross_entropy(h, w_f32, targets, chunk_size=8)
+        * prod_factor
+        * jnp.asarray(loss_scale_fp16, dtype=jnp.float32)
+    )
+
+  g_ref = jax.grad(_ref_f32)(h_f32)
+  g_fp16 = jax.grad(_scaled_fp16)(h_f32.astype(jnp.float16)).astype(jnp.float32) / loss_scale_fp16
+
+  rel_err = float(jnp.linalg.norm(g_fp16 - g_ref) / (jnp.linalg.norm(g_ref) + 1e-12))
+  assert np.isfinite(rel_err) and rel_err < 2e-2, f"FP16 scaled grad drifted: rel_err={rel_err}"
+
+
+def test_full_seq_swa_non_divisible_seq_len():
+  """full_seq_swa_attention must handle seq_len < W and seq_len % W != 0 cleanly."""
+  from yam.attention import full_seq_swa_attention
+
+  cfg = YAMConfig.tiny_for_test(chunk_size=8)
+  for seq_len in (5, 13):
+    q = jax.random.normal(jax.random.PRNGKey(1), (2, cfg.n_heads, seq_len, cfg.head_dim))
+    k = jax.random.normal(jax.random.PRNGKey(2), (2, cfg.n_kv_heads, seq_len, cfg.head_dim))
+    v = jax.random.normal(jax.random.PRNGKey(3), (2, cfg.n_kv_heads, seq_len, cfg.head_dim))
+    out = full_seq_swa_attention(q, k, v, cfg)
+    assert out.shape == q.shape and bool(jnp.all(jnp.isfinite(out)))
+
+
+def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):
+  """Parse and execute the self-contained Loom-YAM v2 benchmark notebook in QUICK_TINY_TEST mode."""
+  assert LOOM_V2_NOTEBOOK.exists(), f"Missing generated notebook: {LOOM_V2_NOTEBOOK}"
+  nb = json.loads(LOOM_V2_NOTEBOOK.read_text(encoding="utf-8"))
+  code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+  assert len(code_cells) >= 8
+
+  for idx, src in enumerate(code_cells):
+    for line in src.splitlines():
+      stripped = line.strip()
+      assert not stripped.startswith("from yam"), f"Cell {idx} imports yam: {stripped}"
+      assert not stripped.startswith("import yam"), f"Cell {idx} imports yam: {stripped}"
+
+  ns: dict = {}
+  for idx, src in enumerate(code_cells):
+    if "QUICK_TINY_TEST =" in src:
+      src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+      src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+      src = src.replace('OUT_DIR = "/kaggle/working/loom_v2_bench"', f'OUT_DIR = "{tmp_path}"')
+    exec(compile(src, f"<loom_v2_nb_cell_{idx}>", "exec"), ns)
+
+  results = ns.get("bench_results")
+  assert isinstance(results, list) and len(results) == 3, f"Expected 3 tiny results, got {results}"
+  expected_names = {"yam_v1_baseline", "loom_v2_dk16_fused", "loom_v2_dk16_kron"}
+  assert {r["name"] for r in results} == expected_names
+  for r in results:
+    assert r["status"] == "ok", f"Case {r['name']} failed: {r}"
+    assert np.isfinite(r["step1_loss"]) and r["step1_loss"] > 0.0
+    assert np.isfinite(r["steady_tok_s"]) and r["steady_tok_s"] > 0.0
+  report_path = tmp_path / "loom_v2_bench_results.json"
+  assert report_path.exists()
+  report = json.loads(report_path.read_text(encoding="utf-8"))
+  assert len(report["cases"]) == 3

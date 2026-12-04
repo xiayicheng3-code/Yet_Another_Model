@@ -56,14 +56,29 @@ def _classify_param_path(path: tuple[Any, ...], leaf: jax.Array) -> str:
   if "embed" in keys or "lm_head" in keys:
     return "adamw_no_wd"
 
-  # 3. 1D/tiny parameters: norms, AttnRes pseudo-queries, conv taps, scalar gains -> AdamW no WD
+  # 3. 1D/tiny parameters: norms, AttnRes pseudo-queries, conv taps, scalar/Mamba-3 gains -> AdamW no WD
   if (
       leaf.ndim < 2
       or leaf_name.startswith("conv_")
       or leaf_name.startswith("norm_")
       or leaf_name.endswith("_norm_scale")
       or leaf_name.endswith("_res_q")
-      or leaf_name in ("w_ak", "w_bk", "w_av", "w_bv", "ak_head_gain", "scale")
+      or leaf_name
+      in (
+          "w_ak",
+          "w_bk",
+          "w_av",
+          "w_bv",
+          "ak_head_gain",
+          "scale",
+          "dt_bias",
+          "d_skip",
+          "b_bias",
+          "c_bias",
+          "mimo_x",
+          "mimo_z",
+          "mimo_o",
+      )
   ):
     return "adamw_no_wd"
 

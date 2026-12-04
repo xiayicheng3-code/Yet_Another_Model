@@ -17,6 +17,14 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 import numpy as np
 
+from yam.checkpoint import (
+    compute_effective_session_minutes,
+    resolve_resume_checkpoint,
+    restore_checkpoint,
+    restore_jax_compilation_cache,
+    save_checkpoint,
+    should_stop_for_session_limit,
+)
 from yam.config import TrainConfig, YAMConfig
 from yam.model import count_parameters
 from yam.train import init_train_state, make_data_mesh, make_train_step
@@ -60,6 +68,8 @@ class TokenStream:
 
 
 def main() -> None:
+  session_t0 = time.perf_counter()
+
   parser = argparse.ArgumentParser(description="Train YAM on Kaggle TPU v5e-8 (or CPU smoke test)")
   parser.add_argument(
       "--preset",
@@ -68,19 +78,52 @@ def main() -> None:
   )
   parser.add_argument("--data-bin", type=str, default=None, help="Path to memmapped token .bin file")
   parser.add_argument("--token-dtype", choices=["uint16", "uint32"], default="uint16")
-  parser.add_argument("--attn-backend", choices=["online_einsum", "splash"], default="online_einsum")
+  parser.add_argument(
+      "--attn-backend", choices=["online_einsum", "splash", "coda_splash"], default="online_einsum"
+  )
   parser.add_argument("--steps", type=int, default=100)
-  parser.add_argument("--batch-per-device", type=int, default=8)
-  parser.add_argument("--grad-accum", type=int, default=2)
+  parser.add_argument("--batch-per-device", type=int, default=16)
+  parser.add_argument("--grad-accum", type=int, default=1)
   parser.add_argument("--kv-hop-gamma", type=float, default=1.0)
   parser.add_argument("--log-every", type=int, default=10)
   parser.add_argument("--ckpt-dir", type=str, default=None)
+  parser.add_argument("--keep-last-n-ckpts", type=int, default=2)
   parser.add_argument("--resume-ckpt", type=str, default=None)
+  parser.add_argument(
+      "--auto-resume",
+      action=argparse.BooleanOptionalAction,
+      default=True,
+      help="Auto-select newest compatible checkpoint across --ckpt-search-dirs and --ckpt-dir",
+  )
+  parser.add_argument(
+      "--ckpt-search-dirs",
+      type=str,
+      nargs="*",
+      default=["/kaggle/working/checkpoints", "/kaggle/input"],
+      help="Directories (e.g. mounted Kaggle datasets) searched for newest compatible checkpoint",
+  )
+  parser.add_argument(
+      "--load-weights-only",
+      action="store_true",
+      help="Restore only model params (fresh optimizer & step=0) for Stage-2 mid-training / SFT",
+  )
   parser.add_argument(
       "--max-session-minutes",
       type=float,
       default=480.0,
       help="Graceful auto-checkpoint cutoff before Kaggle's 9h limit (<=0 disables)",
+  )
+  parser.add_argument(
+      "--remaining-quota-hours",
+      type=float,
+      default=None,
+      help="Remaining weekly Kaggle TPU quota in hours (stops safety-margin hours before 0)",
+  )
+  parser.add_argument(
+      "--quota-safety-margin-hours",
+      type=float,
+      default=1.0,
+      help="Safety margin in hours before --remaining-quota-hours runs out (default: 1.0h)",
   )
   args = parser.parse_args()
 
@@ -97,22 +140,62 @@ def main() -> None:
       total_steps=args.steps,
       log_every=args.log_every,
       ckpt_dir=args.ckpt_dir or f"checkpoints/yam_{args.preset}",
+      keep_last_n_ckpts=args.keep_last_n_ckpts,
       max_session_minutes=args.max_session_minutes if args.max_session_minutes > 0 else None,
+      remaining_quota_hours=args.remaining_quota_hours,
+      quota_safety_margin_hours=args.quota_safety_margin_hours,
   )
+
+  effective_limit_min, limit_reason = compute_effective_session_minutes(
+      max_session_minutes=train_cfg.max_session_minutes,
+      remaining_quota_hours=train_cfg.remaining_quota_hours,
+      quota_safety_margin_hours=train_cfg.quota_safety_margin_hours,
+  )
+  if effective_limit_min is not None:
+    print(
+        f"[session guard] will stop cleanly after {effective_limit_min:.1f} min "
+        f"({effective_limit_min / 60.0:.2f} h) — {limit_reason}",
+        flush=True,
+    )
+    if effective_limit_min <= 0.0:
+      print(
+          "[session guard] Effective budget is 0.0 min; exiting before init/compile to protect weekly TPU quota.",
+          flush=True,
+      )
+      return
+
+  cache_root = Path("/kaggle/working/.jax_cache" if Path("/kaggle/working").exists() else ".jax_cache")
+  cache_dir, n_cached, cache_srcs = restore_jax_compilation_cache(
+      cache_root, search_dirs=args.ckpt_search_dirs
+  )
+  if n_cached > 0:
+    print(
+        f"[jax cache] seeded {n_cached} cached XLA artifact(s) from "
+        f"{[str(s) for s in cache_srcs]} -> {cache_dir}",
+        flush=True,
+    )
 
   state, optimizer, state_shardings = init_train_state(model_cfg, train_cfg, mesh)
   step, params, opt_state = state.step, state.params, state.opt_state
 
-  if args.resume_ckpt:
-    import orbax.checkpoint as ocp
-
-    ckptr = ocp.StandardCheckpointer()
-    restored = ckptr.restore(
-        Path(args.resume_ckpt).resolve(),
-        target={"step": step, "params": params, "opt_state": opt_state},
+  selected_ckpt = resolve_resume_checkpoint(
+      resume_ckpt_path=args.resume_ckpt,
+      auto_resume_latest=args.auto_resume,
+      search_dirs=args.ckpt_search_dirs,
+      ckpt_dir=args.ckpt_dir,
+      model_cfg=model_cfg,
+      verbose=True,
+  )
+  if selected_ckpt is not None:
+    step, params, opt_state = restore_checkpoint(
+        selected_ckpt.path,
+        step,
+        params,
+        opt_state,
+        load_weights_only=args.load_weights_only,
     )
-    step, params, opt_state = restored["step"], restored["params"], restored["opt_state"]
-    print(f"Resumed from {args.resume_ckpt} at step {int(step)}")
+    mode_tag = "weights-only (fresh optimizer, step=0)" if args.load_weights_only else f"full state @ step {int(step)}"
+    print(f"Resumed {mode_tag} from {selected_ckpt.path}", flush=True)
 
   counts = count_parameters(params)
   print(
@@ -134,8 +217,7 @@ def main() -> None:
   )
 
   start_step = int(step)
-  session_t0 = time.perf_counter()
-  t0 = session_t0
+  t0 = time.perf_counter()
 
   for i in range(start_step + 1, args.steps + 1):
     x_np, y_np = stream.sample_batch(train_cfg.grad_accum_steps, global_batch)
@@ -160,25 +242,25 @@ def main() -> None:
       )
       t0 = time.perf_counter()
 
-    if train_cfg.max_session_minutes is not None:
-      elapsed_min = (time.perf_counter() - session_t0) / 60.0
-      if elapsed_min >= train_cfg.max_session_minutes:
-        print(
-            f"Reached session limit ({elapsed_min:.1f} min >= {train_cfg.max_session_minutes:.1f} min) "
-            f"at step {int(step)}; saving checkpoint and exiting cleanly.",
-            flush=True,
-        )
-        break
+    hit_limit, elapsed_min = should_stop_for_session_limit(session_t0, effective_limit_min)
+    if hit_limit:
+      print(
+          f"Reached session/quota limit ({elapsed_min:.1f} min >= {effective_limit_min:.1f} min; "
+          f"{limit_reason}) at step {int(step)}; saving checkpoint and exiting cleanly.",
+          flush=True,
+      )
+      break
 
-  if args.ckpt_dir:
-    import orbax.checkpoint as ocp
-
-    ckpt_path = Path(args.ckpt_dir).resolve()
-    ckpt_path.mkdir(parents=True, exist_ok=True)
-    checkpointer = ocp.StandardCheckpointer()
-    out_dir = ckpt_path / f"step_{int(step):06d}"
-    checkpointer.save(out_dir, {"step": step, "params": params, "opt_state": opt_state})
-    checkpointer.wait_until_finished()
+  if args.ckpt_dir and int(step) > start_step:
+    out_dir = save_checkpoint(
+        args.ckpt_dir,
+        int(step),
+        params,
+        opt_state,
+        model_cfg=model_cfg,
+        extra_meta={"preset": args.preset},
+        keep_last_n=train_cfg.keep_last_n_ckpts,
+    )
     print(f"Saved checkpoint to {out_dir}")
 
 

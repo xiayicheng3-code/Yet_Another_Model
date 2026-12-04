@@ -120,11 +120,36 @@ def _prepare_compute_params(
 
   def _cast_and_constrain(path, x):
     keys = _path_keys(path)
+    leaf_name = keys[-1]
     is_tn_factors = len(keys) >= 2 and keys[-2] == "tn_gram" and keys[-1] == "factors"
     is_embed = len(keys) >= 2 and keys[-2] == "embed" and keys[-1] == "embedding"
+    is_fp32_param = (
+        leaf_name.endswith("_res_q")
+        or leaf_name == "scale"
+        or leaf_name.startswith("conv_")
+        or leaf_name.startswith("norm_")
+        or leaf_name.endswith("_norm_scale")
+        or leaf_name
+        in (
+            "w_ak",
+            "w_bk",
+            "w_av",
+            "w_bv",
+            "ak_head_gain",
+            "order_absorb",
+            "log_scales",
+            "dt_bias",
+            "d_skip",
+            "b_bias",
+            "c_bias",
+            "mimo_x",
+            "mimo_z",
+            "mimo_o",
+        )
+    )
     if tn_rank_sharded and is_tn_factors:
       return jax.lax.with_sharding_constraint(x.astype(jnp.float32), tn_factor_sharding)
-    if is_embed or is_tn_factors or x.size <= 65_536:
+    if is_embed or is_tn_factors or is_fp32_param or x.size <= 65_536:
       return jax.lax.with_sharding_constraint(x.astype(jnp.float32), replicated)
     return jax.lax.with_sharding_constraint(x.astype(model_cfg.dtype), replicated)
 
@@ -242,7 +267,7 @@ def make_train_step(
     # 2. Explicit shard_map: each chip sees ONLY [grad_accum, B_per_device, seq_len].
     def _local_step(p_local, x_local, y_local):
       def _one_micro(mb_in, mb_tgt):
-        loss_i, grad_i, kv_gsq_i = value_and_grad_with_kv_diag(
+        loss_i, grad_i, kv_gsq_i, (ntp_i, mtp_i) = value_and_grad_with_kv_diag(
             p_local,
             mb_in,
             mb_tgt,
@@ -250,25 +275,30 @@ def make_train_step(
             tn_rank_axis_name="data" if tn_rank_sharded else None,
             tn_rank_axis_size=n_devices if tn_rank_sharded else 1,
             return_kv_grad_sq_sums=True,
+            return_aux_losses=True,
         )
         if n_devices > 1:
           loss_i = jax.lax.pmean(loss_i, "data")
+          ntp_i = jax.lax.pmean(ntp_i, "data")
+          mtp_i = jax.lax.pmean(mtp_i, "data")
           # Global ||dL/dKV||^2 = sum_chips ||d(L_chip)/dKV / n_devices||^2
           kv_gsq_i = jax.lax.psum(kv_gsq_i, "data") / float(n_devices * n_devices)
         kv_gnorm_i = jnp.sqrt(kv_gsq_i + 1e-30)
         # Immediately reduce-scatter into ZeRO-1 sharded FP32 slice (~0.38 GiB/chip)!
         grad_sharded_i = jax.tree.map(_reduce_scatter_leaf, grad_i, grad_out_specs, grad_modes)
-        return loss_i, grad_sharded_i, kv_gnorm_i
+        return loss_i, ntp_i, mtp_i, grad_sharded_i, kv_gnorm_i
 
       if n_micro == 1:
         return _one_micro(x_local[0], y_local[0])
 
       def micro_body(carry, xs):
-        loss_acc, grad_acc, kv_acc = carry
+        loss_acc, ntp_acc, mtp_acc, grad_acc, kv_acc = carry
         mb_in, mb_tgt = xs
-        loss_i, grad_sharded_i, kv_gnorm_i = _one_micro(mb_in, mb_tgt)
+        loss_i, ntp_i, mtp_i, grad_sharded_i, kv_gnorm_i = _one_micro(mb_in, mb_tgt)
         return (
             loss_acc + loss_i,
+            ntp_acc + ntp_i,
+            mtp_acc + mtp_i,
             jax.tree.map(jnp.add, grad_acc, grad_sharded_i),
             kv_acc + kv_gnorm_i,
         ), None
@@ -285,13 +315,19 @@ def make_train_step(
       zero_sharded_grads = jax.tree.map(_zero_sharded_leaf, p_local, grad_out_specs, grad_modes)
       init_carry = (
           jnp.array(0.0, dtype=jnp.float32),
+          jnp.array(0.0, dtype=jnp.float32),
+          jnp.array(0.0, dtype=jnp.float32),
           zero_sharded_grads,
           jnp.zeros((model_cfg.n_chunks,), dtype=jnp.float32),
       )
-      (loss_sum, grad_sum, kv_sum), _ = jax.lax.scan(micro_body, init_carry, (x_local, y_local))
+      (loss_sum, ntp_sum, mtp_sum, grad_sum, kv_sum), _ = jax.lax.scan(
+          micro_body, init_carry, (x_local, y_local)
+      )
       inv_micro = 1.0 / float(n_micro)
       return (
           loss_sum * inv_micro,
+          ntp_sum * inv_micro,
+          mtp_sum * inv_micro,
           jax.tree.map(lambda g: g * inv_micro, grad_sum),
           kv_sum * inv_micro,
       )
@@ -300,9 +336,9 @@ def make_train_step(
         _local_step,
         mesh=mesh,
         in_specs=(params_in_specs, P(None, "data", None), P(None, "data", None)),
-        out_specs=(P(), grad_out_specs, P()),
+        out_specs=(P(), P(), P(), grad_out_specs, P()),
     )
-    loss, grads_sharded, kv_gnorms = smap_fn(params_compute, input_ids, targets)
+    loss, ntp_loss, mtp_loss, grads_sharded, kv_gnorms = smap_fn(params_compute, input_ids, targets)
 
     # 3. Sharded ZeRO-1 optimizer step (Muon + AdamW + high-LR TN-gram AdamW).
     norm_fn = getattr(getattr(optax, "tree", None), "norm", optax.global_norm)
@@ -319,6 +355,8 @@ def make_train_step(
 
     metrics = {
         "loss": loss,
+        "ntp_loss": ntp_loss,
+        "mtp_loss": mtp_loss,
         "grad_norm": grad_norm,
         "kv_grad_early": kv_early,
         "kv_grad_late": kv_late,

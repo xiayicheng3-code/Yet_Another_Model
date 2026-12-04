@@ -147,6 +147,7 @@ def test_splash_backend_matches_online_einsum_fwd_and_bwd():
       d_model=128,
       n_layers=2,
       n_blocks=2,  # 1 recurrent block (1L) + 1 coda block (1L)
+      use_mamba3_first_layer=False,  # Minimal 1L/block Splash kernel check
       n_heads=4,
       n_kv_heads=1,
       head_dim=128,
@@ -195,13 +196,15 @@ def test_default_800m_parameter_count_and_hbm_budget():
   counts = count_parameters(shapes)
   hbm = estimate_hbm_bytes(cfg, batch_size_per_device=8, n_devices=8)
 
-  assert 390_000_000 < counts["backbone_total"] < 425_000_000
+  assert 410_000_000 < counts["backbone_total"] < 430_000_000
   assert 385_000_000 < counts["tn_gram"] < 415_000_000
-  assert 785_000_000 < counts["total"] < 835_000_000
-  assert hbm["kv_compression_ratio"] > 6.5
+  assert 805_000_000 < counts["total"] < 835_000_000
+  assert hbm["tpa_kv_floats_per_tok"] == 3072.0
+  assert abs(hbm["kv_compression_ratio"] - 8.0) < 1e-6
+  assert 0.0 < hbm["mamba3_ssm_state_mb_per_seq"] < 5.0
   assert hbm["chunked_ce_peak_gib"] < 0.5
   assert hbm["sharded_grad_accum_fp32_gib"] < 0.5
-  assert hbm["estimated_total_before_chunk_acts_gib"] < 7.5  # Plenty of room in 15.75 GiB v5e
+  assert hbm["estimated_total_before_chunk_acts_gib"] < 7.0  # Plenty of room in 15.75 GiB v5e
 
   # Verify smaller scaling-ladder presets build cleanly via from_preset
   c150 = YAMConfig.from_preset("small_150m")
@@ -302,3 +305,118 @@ def test_zero1_muon_training_step_decreases_loss():
     assert float(metrics["kv_grad_ratio"]) > 0.0
 
   assert losses[-1] < losses[0], f"Expected loss to decrease over 5 steps, got {losses}"
+
+
+def test_masked_block_attn_res_and_depth_invariant_layer_scan():
+  """Verify masked uniform `block_attn_res`, trunk+coda TN-gram scan, and O(1)-depth HLO."""
+  from yam.nn_ops import block_attn_res
+
+  # 1. Exact fwd + grad equivalence between variable-length and masked uniform `block_attn_res`
+  rng = jax.random.PRNGKey(314)
+  k_src, k_pad, k_q = jax.random.split(rng, 3)
+  max_src = 5
+  valid_buf = jax.random.normal(k_src, (max_src, 2, 8, 32), dtype=jnp.float32)
+  noisy_pad = jax.random.normal(k_pad, (max_src, 2, 8, 32), dtype=jnp.float32) * 10.0
+  q = jax.random.normal(k_q, (32,), dtype=jnp.float32)
+
+  for k_valid in range(1, max_src + 1):
+    mask = jnp.arange(max_src) < k_valid
+    padded = jnp.where(mask[:, None, None, None], valid_buf, noisy_pad)
+    src_slice = valid_buf[:k_valid]
+
+    val_ref, (dsrc_ref, dq_ref) = jax.value_and_grad(
+        lambda s, qq: jnp.sum(block_attn_res(s, qq)), argnums=(0, 1)
+    )(src_slice, q)
+    val_msk, (dpad_msk, dq_msk) = jax.value_and_grad(
+        lambda p, qq: jnp.sum(block_attn_res(p, qq, valid_mask=mask)), argnums=(0, 1)
+    )(padded, q)
+
+    assert abs(float(val_ref - val_msk)) < 1e-5
+    assert float(jnp.max(jnp.abs(dq_ref - dq_msk))) < 1e-5
+    assert float(jnp.max(jnp.abs(dsrc_ref - dpad_msk[:k_valid]))) < 1e-5
+    if k_valid < max_src:
+      # Masked-out padding slots must receive strictly zero gradient!
+      assert float(jnp.max(jnp.abs(dpad_msk[k_valid:]))) == 0.0
+
+  # 2. Trunk + Coda multi-layer TN-gram (even in unsorted slot order `(4, 1)`) matches decode
+  cfg_multi_tn = YAMConfig.tiny_for_test(tn_gram_layers=(4, 1), dtype_str="float32")
+  m_multi = YAMModel(cfg_multi_tn)
+  tok = jax.random.randint(jax.random.PRNGKey(12), (2, cfg_multi_tn.seq_len), 0, cfg_multi_tn.vocab_size)
+  p_multi = _activate_zero_init_params(m_multi.init(jax.random.PRNGKey(13), tok)["params"])
+  logits_full = m_multi.apply({"params": p_multi}, tok)
+
+  cache = init_decode_cache(2, cfg_multi_tn.seq_len, cfg_multi_tn)
+  dec_fn = jax.jit(lambda p, t, c: decode_step(p, t, c, cfg_multi_tn))
+  dec_steps = []
+  for t in range(cfg_multi_tn.seq_len):
+    lt, cache = dec_fn(p_multi, tok[:, t : t + 1], cache)
+    dec_steps.append(lt)
+  logits_dec = jnp.concatenate(dec_steps, axis=1)
+  assert float(jnp.max(jnp.abs(logits_full - logits_dec))) < 2e-5
+
+  # 3. Verify `jax.lax.scan` over layers produces O(1)-depth StableHLO (24L == 12L within 2%!)
+  def _hlo_lines(n_layers: int, n_blocks: int) -> int:
+    c = YAMConfig.tiny_for_test(n_layers=n_layers, n_blocks=n_blocks, dtype_str="bfloat16")
+    mod = YAMModel(c)
+    s_tok = jax.ShapeDtypeStruct((1, c.seq_len), jnp.int32)
+    p_sh = jax.eval_shape(mod.init, jax.random.PRNGKey(0), s_tok)["params"]
+    fn = jax.jit(lambda p, x, y: value_and_grad_with_kv_diag(p, x, y, c))
+    return len(fn.lower(p_sh, s_tok, s_tok).as_text().splitlines())
+
+  lines_12 = _hlo_lines(12, 4)
+  lines_24 = _hlo_lines(24, 8)
+  assert abs(lines_24 - lines_12) / float(lines_12) < 0.03, (
+      f"Expected O(1)-depth StableHLO from lax.scan, got 12L={lines_12} vs 24L={lines_24}"
+  )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_mamba3_first_layer": False},
+        {"use_mamba3_first_layer": True, "mamba3_mimo_rank": 1, "mamba3_chunk_size": 8},
+    ],
+)
+def test_mamba3_ablation_modes_pure_attention_and_siso(overrides: dict):
+  """Verify both pure-Attention fallback (False) and Mamba-3 SISO (R=1) match decode & autodiff."""
+  cfg = YAMConfig.tiny_for_test(dtype_str="float32", **overrides)
+  cfg_ref = YAMConfig.tiny_for_test(dtype_str="float32", use_custom_vjp_scan=False, **overrides)
+  model = YAMModel(cfg)
+  model_ref = YAMModel(cfg_ref)
+
+  bsz = 2
+  tokens = jax.random.randint(jax.random.PRNGKey(81), (bsz, cfg.seq_len), 0, cfg.vocab_size)
+  targets = jax.random.randint(jax.random.PRNGKey(82), (bsz, cfg.seq_len), 0, cfg.vocab_size)
+  params = _activate_zero_init_params(model.init(jax.random.PRNGKey(83), tokens)["params"])
+
+  if overrides["use_mamba3_first_layer"]:
+    assert "mamba_layers" in params["trunk"] and "mamba_layers" in params["coda"]
+  else:
+    assert "mamba_layers" not in params["trunk"] and "mamba_layers" not in params["coda"]
+
+  # 1. Exact chunked training forward == single-token decode
+  logits_chunk = model.apply({"params": params}, tokens)
+  cache = init_decode_cache(bsz, cfg.seq_len, cfg)
+  step_fn = jax.jit(lambda p, tok, c: decode_step(p, tok, c, cfg))
+  steps = []
+  for t in range(cfg.seq_len):
+    l_t, cache = step_fn(params, tokens[:, t : t + 1], cache)
+    steps.append(l_t)
+  logits_dec = jnp.concatenate(steps, axis=1)
+  assert float(jnp.max(jnp.abs(logits_chunk - logits_dec))) < 2e-5
+
+  # 2. Exact custom VJP == reference autodiff on every leaf
+  def loss_fn(m, p):
+    logits = m.apply({"params": p}, tokens)
+    lp = jax.nn.log_softmax(logits, axis=-1)
+    return -jnp.mean(jnp.take_along_axis(lp, targets[..., None], axis=-1)[..., 0])
+
+  l_ref, g_ref = jax.jit(jax.value_and_grad(lambda p: loss_fn(model_ref, p)))(params)
+  l_vjp, g_vjp, _ = jax.jit(lambda p: value_and_grad_with_kv_diag(p, tokens, targets, cfg))(params)
+  assert abs(float(l_ref - l_vjp)) < 1e-6
+  for (path, gr), (_, gv) in zip(
+      jax.tree_util.tree_leaves_with_path(g_ref),
+      jax.tree_util.tree_leaves_with_path(g_vjp),
+  ):
+    rel = float(jnp.linalg.norm(gr - gv)) / (float(jnp.linalg.norm(gr)) + 1e-6)
+    assert rel < 1e-4, f"Mode {overrides} grad mismatch at {path}: rel={rel}"
