@@ -619,7 +619,7 @@ def run_bench_case_safe(case: dict[str, Any]) -> dict[str, Any]:
         "attn_backend": case["attn_backend"],
         "batch_per_dev": int(case["batch_per_dev"]),
         "grad_accum": int(case["grad_accum"]),
-        "use_mamba3": bool(case.get("use_mamba3", USE_MAMBA3_FIRST_LAYER)),
+        "use_mamba3": bool(case.get("use_mamba3", True)),
         "tok_per_step": 0,
         "hlo_lines": 0,
         "compile_s": 0.0,
