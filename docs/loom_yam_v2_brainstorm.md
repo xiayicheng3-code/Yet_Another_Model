@@ -81,13 +81,13 @@ Mamba-3’s SSM state primarily injects *previous-token* (`0..t-1`) context, so 
 `Qwen/Qwen4-35B-A3B` (Apache 2.0, released Dec 4, 2026) ships an ideal frozen donor bank for v2:
 - **Hidden dim:** `2048`
 - **Vocab (`embed_tokens` / `lm_head`):** `248,320` (padded) × `2048` (`~508M` params)
-- **N-gram Embedding (PLE / Engram at Layer 2):** **`10,000,000` bigram/trigram entries × `2048` = `~20.48B` params** (`~10.2 GB` in INT4 / `~20.5 GB` in FP8)
+- **Layer-2 N-gram Embedding (PLE / Engram):** **`16` partial-width hash heads × `10,000,000` entries × `128` dims** (`8` bigram heads + `8` trigram heads = `160M` rows × `128` = **`20.48B` params**, `~10.2 GB` in INT4 / `~20.5 GB` in FP8). Each token reads `16` rows of width `128` and joins them into `[16, 128]` (`2048` total).
 
 ### How to Transplant It on Kaggle (Zero Accelerator VRAM for the 20B Table!)
 1. **CPU / NVMe-mmapped Frozen Engram Lookup:**
-   - Quantize the `10M × 2048` table once to **INT4 (`~10.2 GB`)** or **INT8 (`~20.5 GB`)** and mount it as a Kaggle Dataset (Kaggle TPU VMs have ~330 GB host RAM; T4×2 VMs have ~30 GB host RAM + NVMe mmap).
-   - Inside the background **CPU prefetcher thread**, compute Qwen-4’s exact Layer-2 bigram/trigram hash IDs, gather `[B, T, 2048]` on CPU, and stream it alongside `input_ids`.
-   - On GPU/TPU: **zero Engram VRAM, zero gradients, zero optimizer state** — only a tiny trainable projection (`2048 → d_model` or `2048 → M` write slots) + gate!
+   - Quantize the `16 × 10M × 128` table once to **INT4 (`~10.2 GB`)** or **INT8 (`~20.5 GB`)** and mount it as a Kaggle Dataset (Kaggle TPU VMs have ~330 GB host RAM; T4×2 VMs have ~30 GB host RAM + NVMe mmap).
+   - Inside the background **CPU prefetcher thread**, compute Qwen-4’s `8` bigram + `8` trigram hash IDs, gather `[B, T, 16, 128]` on CPU, and stream it alongside `input_ids`.
+   - On GPU/TPU: **zero Engram VRAM, zero gradients, zero optimizer state** — and because each head is *already* `128`-dim, the `16` heads can write directly into Loom’s `M [d_k, 128]` via `MWrite` or project `2048 → d_model` into `x`!
 2. **Stolen Input Embedding + Clean Subset Output Unembedding:**
    - **Input:** Keep Qwen-4’s full `248,320` tokenizer + frozen `embed_tokens [248320, 2048]` (CPU-gathered or INT8 `~508 MB` on device) + trainable `[2048 → d_model]` linear adapter.
    - **Output (`V_out = 32,768` or `65,536`):** Slice Qwen-4’s `lm_head` to a clean subset (top English + Code + Math + Chat + all 256 raw UTF-8 byte tokens + special tokens), dropping ~180K+ dirty/rare multilingual tokens.
