@@ -1099,6 +1099,9 @@ class LoomRecurrentTrunkStep(nn.Module):
     ext_params = self.variables["params"]["ext_engram"] if has_ext else None
     ext_eval = ExternalEngramGate(cfg, parent=None) if has_ext else None
 
+    ext_on_mamba = has_ext and cfg.use_mamba3_first_layer and (cfg.external_engram_layer % lpb == 0)
+    ext_on_attn = has_ext and (not cfg.use_mamba3_first_layer or (cfg.external_engram_layer % lpb != 0))
+
     def _maybe_ext_engram(x_in, m_in, ec_in, l_glob):
       if not has_ext:
         return x_in, m_in, ec_in
@@ -1113,7 +1116,8 @@ class LoomRecurrentTrunkStep(nn.Module):
     def _attn_body(carry, xs):
       x_c, m_c, ec_c = carry
       l_g, lp, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l = xs
-      x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_g)
+      if ext_on_attn:
+        x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_g)
       x_c, m_c, kl_n, vl_n, ck_n, cv_n = attn_eval.apply(
           {"params": lp},
           x_c,
@@ -1160,7 +1164,8 @@ class LoomRecurrentTrunkStep(nn.Module):
         phys_b, l_m, m_prev, ms_prev, l_a, kl_a, vl_a, ck_a, cv_a, kg_a, vg_a = bxs
         mp = jax.tree.map(lambda a: a[phys_b], mamba_params)
         lp_a = jax.tree.map(lambda a: a[phys_b], layer_params_blk)
-        x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_m)
+        if ext_on_mamba:
+          x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_m)
         x_c, m_c, m_next, ms_next = mamba_eval.apply(
             {"params": mp}, x_c, m_c, m_prev, ms_prev, method=LoomMamba3Layer.forward_chunk
         )
@@ -1659,6 +1664,14 @@ def make_loom_train_step(
       ) / float(n_devices)
     return jax.lax.psum(g_f32, "data") / float(n_devices)
 
+  def _zero_sharded_leaf(p: jax.Array, pspec: P) -> jax.Array:
+    shape = list(p.shape)
+    spec_tuple = tuple(pspec)
+    if n_devices > 1 and "data" in spec_tuple:
+      ax = spec_tuple.index("data")
+      shape[ax] = shape[ax] // n_devices
+    return jnp.zeros(tuple(shape), dtype=jnp.float32)
+
   if not use_donor_inputs:
     def _step(step, params_fp32, opt_state, input_ids, targets):
       params_compute = jax.tree.map(
@@ -1674,24 +1687,23 @@ def make_loom_train_step(
           raw_loss = model.apply({"params": p}, xb, targets=yb)
           return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
 
-        def _accum_body(carry, xy):
-          g_acc, loss_acc = carry
-          xb, yb = xy
-          (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xb, yb)
-          grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
-          return (jax.tree.map(jnp.add, g_acc, grads_sharded), loss_acc + loss_b), None
-
-        (_, loss0), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xs_local[0], ys_local[0])
-        g_acc0 = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
-        if train_cfg.grad_accum_steps > 1:
-          (g_acc, loss_sum), _ = jax.lax.scan(
-              _accum_body, (g_acc0, loss0), (xs_local[1:], ys_local[1:])
-          )
-          inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
-          g_acc = jax.tree.map(lambda g: g * inv_ga, g_acc)
-          loss_mean = loss_sum * inv_ga
+        if train_cfg.grad_accum_steps == 1:
+          (_, loss_mean), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xs_local[0], ys_local[0])
+          g_acc = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
         else:
-          g_acc, loss_mean = g_acc0, loss0
+          def _accum_body(carry, xy):
+            g_acc_c, loss_acc = carry
+            xb, yb = xy
+            (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xb, yb)
+            grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
+            return (jax.tree.map(jnp.add, g_acc_c, grads_sharded), loss_acc + loss_b), None
+
+          g_init = jax.tree.map(_zero_sharded_leaf, p_comp, grad_out_specs)
+          loss_init = jnp.asarray(0.0, dtype=jnp.float32)
+          (g_sum, loss_sum), _ = jax.lax.scan(_accum_body, (g_init, loss_init), (xs_local, ys_local))
+          inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
+          g_acc = jax.tree.map(lambda g: g * inv_ga, g_sum)
+          loss_mean = loss_sum * inv_ga
         loss_global = jax.lax.pmean(loss_mean, "data") if n_devices > 1 else loss_mean
         return g_acc, loss_global
 
@@ -1736,30 +1748,31 @@ def make_loom_train_step(
         )
         return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
 
-      def _accum_body(carry, batch_slice):
-        g_acc, loss_acc = carry
-        xb, yb, deb, e23b, e2b = batch_slice
-        (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(
-            p_comp, xb, yb, deb, e23b, e2b
+      if train_cfg.grad_accum_steps == 1:
+        (_, loss_mean), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(
+            p_comp, xs_local[0], ys_local[0], de_local[0], e23_local[0], e2_local[0]
         )
-        grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
-        return (jax.tree.map(jnp.add, g_acc, grads_sharded), loss_acc + loss_b), None
+        g_acc = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
+      else:
+        def _accum_body(carry, batch_slice):
+          g_acc_c, loss_acc = carry
+          xb, yb, deb, e23b, e2b = batch_slice
+          (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(
+              p_comp, xb, yb, deb, e23b, e2b
+          )
+          grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
+          return (jax.tree.map(jnp.add, g_acc_c, grads_sharded), loss_acc + loss_b), None
 
-      (_, loss0), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(
-          p_comp, xs_local[0], ys_local[0], de_local[0], e23_local[0], e2_local[0]
-      )
-      g_acc0 = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
-      if train_cfg.grad_accum_steps > 1:
-        (g_acc, loss_sum), _ = jax.lax.scan(
+        g_init = jax.tree.map(_zero_sharded_leaf, p_comp, grad_out_specs)
+        loss_init = jnp.asarray(0.0, dtype=jnp.float32)
+        (g_sum, loss_sum), _ = jax.lax.scan(
             _accum_body,
-            (g_acc0, loss0),
-            (xs_local[1:], ys_local[1:], de_local[1:], e23_local[1:], e2_local[1:]),
+            (g_init, loss_init),
+            (xs_local, ys_local, de_local, e23_local, e2_local),
         )
         inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
-        g_acc = jax.tree.map(lambda g: g * inv_ga, g_acc)
+        g_acc = jax.tree.map(lambda g: g * inv_ga, g_sum)
         loss_mean = loss_sum * inv_ga
-      else:
-        g_acc, loss_mean = g_acc0, loss0
       loss_global = jax.lax.pmean(loss_mean, "data") if n_devices > 1 else loss_mean
       return g_acc, loss_global
 

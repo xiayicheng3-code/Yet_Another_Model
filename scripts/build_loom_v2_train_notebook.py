@@ -174,6 +174,7 @@ DONOR_SEARCH_DIRS = (
     "/kaggle/working/qwen4_donor_16k",
 )
 AUTO_SYNC_VOCAB_FROM_DONOR = True
+PRELOAD_DONOR_TO_RAM = "auto"   # "auto" copies ~11 GiB Engram+Embed from /kaggle/input FUSE into RAM when MemAvailable >= 32 GiB
 
 # DATA_MODE:
 #   "auto"         -> uses pre-tokenized `.bin` from donor manifest if mounted, else live "mix" (or "synthetic" in tiny)
@@ -386,6 +387,21 @@ CELL_10_DONOR_AND_PREFETCH = '''\
 # =============================================================================
 # CELL 10: Donor Manifest Discovery, Host-RAM Mmaps & Background CPU Prefetcher
 # =============================================================================
+def _should_preload_donor_ram() -> bool:
+  if PRELOAD_DONOR_TO_RAM is True:
+    return True
+  if PRELOAD_DONOR_TO_RAM is False or QUICK_TINY_TEST:
+    return False
+  try:
+    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+      if line.startswith("MemAvailable:"):
+        avail_gib = int(line.split()[1]) / (1024 * 1024)
+        return avail_gib >= 32.0
+  except Exception:
+    pass
+  return False
+
+
 class DonorArtifactBundle:
   """Auto-discovered Qwen4 donor bundle kept strictly in CPU host RAM / OS page cache (0 GiB HBM!)."""
 
@@ -466,12 +482,22 @@ class DonorArtifactBundle:
           donor_bpe = ByteLevelBPE.from_hf_tokenizer_json(base_dir / dt_file)
           bundle.over_tok = OverTokenizer.load_with_donor(base_dir / st_file, donor_bpe)
 
-      # Mmap donor_embed_fp16.npy (0 GiB TPU HBM!)
+      # Mmap or sequentially preload donor_embed_fp16.npy (0 GiB TPU HBM!)
       de_meta = data.get("donor_embed")
       if bundle.donor_embed_mm is None and isinstance(de_meta, dict) and de_meta.get("file"):
         de_path = base_dir / de_meta["file"]
         if de_path.is_file():
-          bundle.donor_embed_mm = np.load(de_path, mmap_mode="r")
+          _do_ram = _should_preload_donor_ram()
+          if _do_ram:
+            _t_dl = time.perf_counter()
+            bundle.donor_embed_mm = np.load(de_path, mmap_mode=None)
+            print(
+                f"[donor] Preloaded {de_path.name} ({bundle.donor_embed_mm.nbytes / (1024**3):.2f} GiB) "
+                f"into host RAM in {time.perf_counter() - _t_dl:.1f}s",
+                flush=True,
+            )
+          else:
+            bundle.donor_embed_mm = np.load(de_path, mmap_mode="r")
           bundle.donor_embed_dim = int(bundle.donor_embed_mm.shape[1])
 
       # Record SVD lm_head warm-start path
@@ -482,7 +508,7 @@ class DonorArtifactBundle:
           bundle.lm_head_init_path = lm_path
           bundle.lm_head_init_shape = tuple(int(x) for x in lm_meta["shape"])
 
-      # Mmap 4-bit Engram table + scales (0 GiB TPU HBM; supports nf4_g32, fp4_g32, mxfp4_g32, int4_row!)
+      # Mmap or sequentially preload 4-bit Engram table + scales (0 GiB TPU HBM!)
       eg_meta = data.get("engram_int4")
       if bundle.engram_packed_mm is None and isinstance(eg_meta, dict) and eg_meta.get("packed_file"):
         pk_path = base_dir / eg_meta["packed_file"]
@@ -490,8 +516,20 @@ class DonorArtifactBundle:
         if pk_path.is_file() and sc_path.is_file():
           n_rows = int(eg_meta["num_rows"])
           h_dim = int(eg_meta["head_dim"])
-          bundle.engram_packed_mm = np.memmap(pk_path, dtype=np.uint8, mode="r", shape=(n_rows, h_dim // 2))
-          bundle.engram_scales_mm = np.load(sc_path, mmap_mode="r")
+          _do_ram = _should_preload_donor_ram()
+          if _do_ram:
+            _t_eg = time.perf_counter()
+            bundle.engram_packed_mm = np.fromfile(pk_path, dtype=np.uint8).reshape(n_rows, h_dim // 2)
+            bundle.engram_scales_mm = np.load(sc_path, mmap_mode=None)
+            _tot_g = (bundle.engram_packed_mm.nbytes + bundle.engram_scales_mm.nbytes) / (1024**3)
+            print(
+                f"[donor] Preloaded {pk_path.name} + {sc_path.name} ({_tot_g:.2f} GiB) "
+                f"into host RAM in {time.perf_counter() - _t_eg:.1f}s (0 FUSE random reads!)",
+                flush=True,
+            )
+          else:
+            bundle.engram_packed_mm = np.memmap(pk_path, dtype=np.uint8, mode="r", shape=(n_rows, h_dim // 2))
+            bundle.engram_scales_mm = np.load(sc_path, mmap_mode="r")
           bundle.engram_quant_format = str(eg_meta.get("quant_format", "int4_row"))
           bundle.engram_group_size = int(eg_meta.get("group_size", 32))
           bundle.engram_multipliers = np.asarray(eg_meta["multipliers"], dtype=np.int64)
@@ -1231,7 +1269,17 @@ else:
       prefetch_batches=PREFETCH_BATCHES,
   ) as loader:
     for step_i in range(start_step + 1, train_cfg.total_steps + 1):
+      is_first = step_i == start_step + 1
+      if is_first:
+        _t_b1 = time.perf_counter()
+        print(f"[train] Waiting for first prefetched batch ({ACTIVE_DATA_MODE})...", flush=True)
       batch = loader.next_batch(step_i)
+      if is_first:
+        print(
+            f"[train] Batch 1 ready in {time.perf_counter() - _t_b1:.1f}s -> "
+            f"compiling & launching XLA train_step (first step only)...",
+            flush=True,
+        )
       if _use_donor_inputs:
         x_np, y_np, de_np, e23_np, e2_np = batch
         step, params, opt_state, metrics = train_step(
@@ -1255,7 +1303,6 @@ else:
         )
       steps_since_t0 += 1
 
-      is_first = step_i == start_step + 1
       if is_first or step_i % train_cfg.log_every == 0 or step_i == train_cfg.total_steps:
         jax.block_until_ready(metrics["loss"])
         dt = time.perf_counter() - t0
