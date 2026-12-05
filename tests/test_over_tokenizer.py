@@ -341,3 +341,44 @@ def test_qwen4_ple_hash_and_int4_roundtrip():
   rel_rms = float(np.sqrt(np.mean(np.square(recon - ref))) / np.sqrt(np.mean(np.square(ref))))
   assert rel_rms < 0.15, f"INT4 relative RMS error too high: {rel_rms:.4f}"
 
+
+def test_grouped_4bit_nf4_fp4_mxfp4_formats():
+  """Verify grouped NF4/FP4-E2M1/MXFP4 packing, L1-cache LUT dequant, zero-row safety, and accuracy."""
+  from yam.over_tokenizer import gather_dequant_4bit_rows, pack_rows_4bit
+
+  rng = np.random.default_rng(123)
+  table_heavy = (rng.standard_t(df=4, size=(256, 128)) * 0.2).astype(np.float32)
+  table_heavy[0] = 0.0  # All-zero row edge case
+  table_heavy[1, :32] = 0.0  # Single zero group edge case
+  idx = np.arange(256, dtype=np.int64).reshape(16, 16)
+
+  errors: dict[str, float] = {}
+  for fmt in ("nf4_g32", "fp4_g32", "mxfp4_g32", "int4_row"):
+    packed, scales = pack_rows_4bit(table_heavy, quant_format=fmt, group_size=32)
+    assert packed.shape == (256, 64) and packed.dtype == np.uint8
+    if fmt == "int4_row":
+      assert scales.shape == (256,) and scales.dtype == np.float16
+    else:
+      assert scales.shape == (256, 4) and scales.dtype == np.uint8
+
+    recon_f16 = gather_dequant_4bit_rows(
+        packed, scales, idx, quant_format=fmt, group_size=32, out_dtype=np.float16
+    )
+    recon_f32 = gather_dequant_4bit_rows(
+        packed, scales, idx, quant_format=fmt, group_size=32, out_dtype=np.float32
+    )
+    assert recon_f16.shape == (16, 16, 128) and recon_f16.dtype == np.float16
+    assert recon_f32.shape == (16, 16, 128) and recon_f32.dtype == np.float32
+    assert np.all(recon_f16[0, 0] == 0.0) and np.all(recon_f16[0, 1, :32] == 0.0)
+    assert np.all(np.isfinite(recon_f16)) and np.all(np.isfinite(recon_f32))
+    assert float(np.max(np.abs(recon_f16.astype(np.float32) - recon_f32))) < 5e-3
+
+    ref = table_heavy[idx]
+    errors[fmt] = float(np.sqrt(np.mean(np.square(recon_f32 - ref))) / np.sqrt(np.mean(np.square(ref))))
+
+  # Grouped NF4 with 1-byte UE5M3 scale must clearly beat both MXFP4 (E8M0) and per-row INT4
+  assert errors["nf4_g32"] < 0.11, f"NF4 g=32 RMSE too high: {errors}"
+  assert errors["nf4_g32"] < errors["mxfp4_g32"], f"Expected NF4 < MXFP4, got {errors}"
+  assert errors["nf4_g32"] < errors["int4_row"], f"Expected NF4 < INT4, got {errors}"
+
+

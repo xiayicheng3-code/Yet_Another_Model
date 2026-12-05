@@ -91,19 +91,22 @@ PRUNE_SAMPLE_DOCS = 2_000               # Sample docs for empirical frequency pr
 
 # --- 2. Artifact Toggles (Watch Kaggle's 20 GiB /kaggle/working cap!) ---
 # Typical sizes for Qwen4-35B-A3B:
-#   - EXTRACT_QWEN4_ENGRAM_INT4 = True  -> ~10.56 GB (160M x 128 symmetric per-row INT4 + FP16 scales)
-#   - EXTRACT_QWEN4_EMBED       = True  -> ~1.02 GB  (248,320 x 2,048 FP16 embed_tokens)
-#   - COMPUTE_SVD_LM_HEAD_DIM   = 512   -> ~0.03 GB  (16,384 x 512 SVD warm-start for small_150m lm_head; 0 = skip)
-#   - PRETOKENIZE_CORPUS        = False -> ~14 bytes/tok (e.g. 400M tok = ~5.6 GB alongside above, OR run
-#                                          a second CPU job with EXTRACT_*=False to pack 1.3B tok = ~18.2 GB!)
+#   - EXTRACT_QWEN4_ENGRAM_INT4 = True  -> ~10.13 GiB (160M x 128 grouped g=32 NF4 + 1-byte UE5M3 scales!)
+#                                          (supports "nf4_g32" [recommended], "fp4_g32", "mxfp4_g32", "int4_row")
+#   - EXTRACT_QWEN4_EMBED       = True  -> ~0.95 GiB  (248,320 x 2,048 FP16 embed_tokens)
+#   - COMPUTE_SVD_LM_HEAD_DIM   = 512   -> ~0.03 GiB  (16,384 x 512 SVD warm-start for small_150m lm_head; 0 = skip)
+#   - PRETOKENIZE_CORPUS        = False -> ~14 bytes/tok (e.g. 400M tok = ~5.22 GiB alongside above = ~16.36 GiB,
+#                                          OR run a second CPU job with EXTRACT_*=False to pack 1.3B tok = ~17 GiB!)
 EXTRACT_QWEN4_ENGRAM_INT4 = True
+ENGRAM_QUANT_FORMAT = "nf4_g32"         # "nf4_g32" (best accuracy, 10.13 GiB) | "fp4_g32" | "mxfp4_g32" | "int4_row"
+ENGRAM_GROUP_SIZE = 32                  # Group size for grouped 4-bit formats (32 -> 4 scales/row on D=128)
 EXTRACT_QWEN4_EMBED = True
 COMPUTE_SVD_LM_HEAD_DIM = 512           # Matches Loom-YAM v2 small_150m d_model=512 (set 0 to disable)
 PLE_LAYER_HINT = "layers.1.ple"         # Qwen4 Layer-2 (0-based layer 1) PLE/Engram table
 
 # --- 3. Optional Parallel Over-Tokenized Corpus Pre-Packing (.bin) ---
 PRETOKENIZE_CORPUS = False
-PRETOKENIZE_TARGET_TOKENS = 400_000_000 # 400M train tokens (~5.6 GB) fits alongside Qwen4 artifacts (<18 GB total)
+PRETOKENIZE_TARGET_TOKENS = 400_000_000 # 400M train tokens (~5.2 GiB) fits alongside Qwen4 artifacts (~16.4 GiB total)
 PRETOKENIZE_VAL_TOKENS = 2_000_000      # 2M held-out val tokens (~28 MB)
 PRETOKENIZE_WORKERS = 4
 PRETOKENIZE_BATCH_DOCS = 256
@@ -186,7 +189,13 @@ TMP_PATH.mkdir(parents=True, exist_ok=True)
 _est_gib = 0.02  # tokenizer JSONs + manifest
 if not QUICK_TINY_TEST:
   if EXTRACT_QWEN4_ENGRAM_INT4:
-    _est_gib += 10.56 / 1.073741824  # ~9.84 GiB
+    _ple_data_bytes = 160_003_584 * 64
+    _ple_scale_bytes = (
+        160_003_584 * 2
+        if ENGRAM_QUANT_FORMAT == "int4_row"
+        else 160_003_584 * (128 // max(1, min(ENGRAM_GROUP_SIZE, 128)))
+    )
+    _est_gib += (_ple_data_bytes + _ple_scale_bytes) / (1024**3)
   if EXTRACT_QWEN4_EMBED:
     _est_gib += (248_320 * 2048 * 2) / (1024**3)  # ~0.95 GiB
   if COMPUTE_SVD_LM_HEAD_DIM > 0:
@@ -197,6 +206,7 @@ if not QUICK_TINY_TEST:
 
 print(f"Output directory  : {OUT_PATH}")
 print(f"Temp shard cache  : {TMP_PATH}")
+print(f"Engram format     : {ENGRAM_QUANT_FORMAT} (group_size={ENGRAM_GROUP_SIZE})")
 print(f"Quick tiny test   : {QUICK_TINY_TEST}")
 print(f"Projected artifact size: {_est_gib:.2f} GiB (Kaggle /kaggle/working cap ~ 20.0 GiB)")
 if _est_gib > 19.0:
@@ -601,7 +611,8 @@ if QUICK_TINY_TEST:
     }
   if EXTRACT_QWEN4_ENGRAM_INT4:
     ple_f32 = _synth_donor_weights["ple_table"]
-    packed, scales = pack_rows_int4(ple_f32)
+    eff_g = min(int(ENGRAM_GROUP_SIZE), int(ple_f32.shape[1]))
+    packed, scales = pack_rows_4bit(ple_f32, quant_format=ENGRAM_QUANT_FORMAT, group_size=eff_g)
     mm = np.memmap(OUT_PATH / "engram_int4.bin", dtype=np.uint8, mode="w+", shape=packed.shape)
     mm[:] = packed
     mm.flush()
@@ -610,6 +621,8 @@ if QUICK_TINY_TEST:
     engram_int4_meta = {
         "packed_file": "engram_int4.bin",
         "scales_file": "engram_scales.npy",
+        "quant_format": str(ENGRAM_QUANT_FORMAT),
+        "group_size": int(eff_g),
         "num_rows": int(ple_f32.shape[0]),
         "head_dim": int(ple_f32.shape[1]),
         "heads_per_ngram": int(_synth_donor_weights["heads_per_ngram"]),
@@ -618,7 +631,7 @@ if QUICK_TINY_TEST:
         "head_vocabs": _synth_donor_weights["head_vocabs"].tolist(),
         "head_offsets": _synth_donor_weights["head_offsets"].tolist(),
     }
-  print("[tiny] Wrote synthetic donor_embed_fp16.npy, lm_head_init_16k.npy, and INT4 engram_int4.bin!", flush=True)
+  print(f"[tiny] Wrote synthetic donor_embed_fp16.npy, lm_head_init_16k.npy, and {ENGRAM_QUANT_FORMAT} engram_int4.bin!", flush=True)
 
 else:
   from huggingface_hub import hf_hub_download
@@ -795,9 +808,11 @@ else:
             if _mm_packed is None:
               _rows_per_shard, _ple_head_dim = int(_w_f32.shape[0]), int(_w_f32.shape[1])
               _total_rows = _rows_per_shard * len(_ple_all_keys)
+              _eff_group = min(int(ENGRAM_GROUP_SIZE), _ple_head_dim)
               _s0_rms = float(np.sqrt(np.mean(np.square(_w_f32[:4096]))))
               print(
-                  f"Allocating INT4 Engram memmap: [{_total_rows:,d}, {_ple_head_dim // 2}] uint8 "
+                  f"Allocating {ENGRAM_QUANT_FORMAT} (g={_eff_group}) Engram memmap: "
+                  f"[{_total_rows:,d}, {_ple_head_dim // 2}] uint8 "
                   f"({(_total_rows * (_ple_head_dim // 2)) / (1024**3):.2f} GiB) | sample RMS={_s0_rms:.4f}...",
                   flush=True,
               )
@@ -807,9 +822,14 @@ else:
                   mode="w+",
                   shape=(_total_rows, _ple_head_dim // 2),
               )
-              _scales_all = np.zeros((_total_rows,), dtype=np.float16)
+              if ENGRAM_QUANT_FORMAT == "int4_row":
+                _scales_all = np.zeros((_total_rows,), dtype=np.float16)
+              else:
+                _scales_all = np.zeros((_total_rows, _ple_head_dim // _eff_group), dtype=np.uint8)
 
-            _packed_chunk, _scales_chunk = pack_rows_int4(_w_f32)
+            _packed_chunk, _scales_chunk = pack_rows_4bit(
+                _w_f32, quant_format=ENGRAM_QUANT_FORMAT, group_size=_eff_group
+            )
             _r0 = _ord_idx * _rows_per_shard
             _r1 = _r0 + _packed_chunk.shape[0]
             _mm_packed[_r0:_r1] = _packed_chunk
@@ -824,8 +844,8 @@ else:
       if _file_idx % 2 == 0 or _file_idx == len(_ple_file_order):
         _el = time.perf_counter() - _t_ple0
         print(
-            f"  [PLE INT4] file {_file_idx}/{len(_ple_file_order)} | shards {_shards_done}/{len(_ple_all_keys)} | "
-            f"{_el:.1f}s elapsed",
+            f"  [PLE {ENGRAM_QUANT_FORMAT}] file {_file_idx}/{len(_ple_file_order)} | "
+            f"shards {_shards_done}/{len(_ple_all_keys)} | {_el:.1f}s elapsed",
             flush=True,
         )
 
@@ -850,6 +870,8 @@ else:
       engram_int4_meta = {
           "packed_file": "engram_int4.bin",
           "scales_file": "engram_scales.npy",
+          "quant_format": str(ENGRAM_QUANT_FORMAT),
+          "group_size": int(_eff_group),
           "num_rows": int(_total_rows),
           "head_dim": int(_ple_head_dim),
           "heads_per_ngram": int(len(_hvoc) // 2),
@@ -858,7 +880,11 @@ else:
           "head_vocabs": _hvoc.tolist(),
           "head_offsets": _hoff.tolist(),
       }
-      print(f"Finished INT4 Engram extraction ({_total_rows:,d} x {_ple_head_dim})!", flush=True)
+      print(
+          f"Finished {ENGRAM_QUANT_FORMAT} (g={_eff_group}) Engram extraction "
+          f"({_total_rows:,d} x {_ple_head_dim})!",
+          flush=True,
+      )
 '''
 
 
@@ -986,8 +1012,16 @@ if engram_int4_meta is not None:
       shape=(int(engram_int4_meta["num_rows"]), int(engram_int4_meta["head_dim"]) // 2),
   )
   _sc = np.load(OUT_PATH / engram_int4_meta["scales_file"], mmap_mode="r")
-  _gathered = gather_dequant_int4_rows(_mm, _sc, _rows, out_dtype=np.float32)
-  assert np.all(np.isfinite(_gathered)), "Non-finite values in INT4 Engram lookup!"
+  _gathered = gather_dequant_4bit_rows(
+      _mm,
+      _sc,
+      _rows,
+      quant_format=str(engram_int4_meta.get("quant_format", "int4_row")),
+      group_size=int(engram_int4_meta.get("group_size", 32)),
+      out_dtype=np.float32,
+  )
+  assert np.all(np.isfinite(_gathered)), "Non-finite values in 4-bit Engram lookup!"
+  _verify_summary["engram_quant_format"] = engram_int4_meta.get("quant_format", "int4_row")
   _verify_summary["engram_lookup_shape"] = list(_gathered.shape)
   _verify_summary["engram_rms"] = float(np.sqrt(np.mean(np.square(_gathered))))
   del _mm, _sc
@@ -1026,8 +1060,8 @@ def build_loom_v2_cpu_prep_notebook() -> dict:
           "Run this notebook on a **free Kaggle CPU** VM (**0 TPU / 0 GPU quota**) to build and package "
           "everything needed by `yam_loom_v2_train_kaggle_tpu_v5e8.ipynb`:\n"
           "1. **Pruned `V_out = 16,384` lossless BPE subset** (`qwen4_subset_16k.json`) paired with Qwen4's 248k donor BPE (`donor_tokenizer.json`)\n"
-          "2. **Symmetric per-row INT4 Layer-2 Qwen4 PLE/Engram table** (`engram_int4.bin` + `engram_scales.npy`, ~10.56 GB) streamed one shard at a time so disk stays under 20 GiB\n"
-          "3. **FP16 donor `embed_tokens`** (`donor_embed_fp16.npy`, ~1.02 GB) + **SVD-512 `lm_head` warm-start** (`lm_head_init_16k.npy`)\n"
+          "2. **Grouped `g=32` NF4 (+ 1-byte UE5M3 scale) Layer-2 Qwen4 PLE/Engram table** (`engram_int4.bin` + `engram_scales.npy`, ~10.13 GiB; also supports `fp4_g32`, `mxfp4_g32`, `int4_row`) streamed one shard at a time so disk stays under 20 GiB\n"
+          "3. **FP16 donor `embed_tokens`** (`donor_embed_fp16.npy`, ~0.95 GiB) + **SVD-512 `lm_head` warm-start** (`lm_head_init_16k.npy`)\n"
           "4. **Optional parallel two-pass pre-tokenized `.bin` corpus** (`small_ids` `uint16` + `donor_u0/u1/u2` `int32`)\n"
           "5. **`qwen4_donor_manifest.json`** for zero-config auto-discovery on Kaggle TPU v5e-8.",
           "cell-01b-overview",

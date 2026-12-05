@@ -401,6 +401,8 @@ class DonorArtifactBundle:
 
     self.engram_packed_mm: np.memmap | None = None
     self.engram_scales_mm: np.ndarray | None = None
+    self.engram_quant_format: str = "int4_row"
+    self.engram_group_size: int = 32
     self.engram_multipliers: np.ndarray | None = None
     self.engram_head_vocabs: np.ndarray | None = None
     self.engram_head_offsets: np.ndarray | None = None
@@ -480,7 +482,7 @@ class DonorArtifactBundle:
           bundle.lm_head_init_path = lm_path
           bundle.lm_head_init_shape = tuple(int(x) for x in lm_meta["shape"])
 
-      # Mmap INT4 Engram table + FP16 scales (0 GiB TPU HBM!)
+      # Mmap 4-bit Engram table + scales (0 GiB TPU HBM; supports nf4_g32, fp4_g32, mxfp4_g32, int4_row!)
       eg_meta = data.get("engram_int4")
       if bundle.engram_packed_mm is None and isinstance(eg_meta, dict) and eg_meta.get("packed_file"):
         pk_path = base_dir / eg_meta["packed_file"]
@@ -490,6 +492,8 @@ class DonorArtifactBundle:
           h_dim = int(eg_meta["head_dim"])
           bundle.engram_packed_mm = np.memmap(pk_path, dtype=np.uint8, mode="r", shape=(n_rows, h_dim // 2))
           bundle.engram_scales_mm = np.load(sc_path, mmap_mode="r")
+          bundle.engram_quant_format = str(eg_meta.get("quant_format", "int4_row"))
+          bundle.engram_group_size = int(eg_meta.get("group_size", 32))
           bundle.engram_multipliers = np.asarray(eg_meta["multipliers"], dtype=np.int64)
           bundle.engram_head_vocabs = np.asarray(eg_meta["head_vocabs"], dtype=np.int64)
           bundle.engram_head_offsets = np.asarray(eg_meta["head_offsets"], dtype=np.int64)
@@ -562,8 +566,13 @@ class DonorArtifactBundle:
           head_offsets=self.engram_head_offsets,
           heads_per_ngram=self.engram_heads_per_ngram,
       )  # [..., n_heads]
-      vals = gather_dequant_int4_rows(
-          self.engram_packed_mm, self.engram_scales_mm, rows, out_dtype=np.float16
+      vals = gather_dequant_4bit_rows(
+          self.engram_packed_mm,
+          self.engram_scales_mm,
+          rows,
+          quant_format=self.engram_quant_format,
+          group_size=self.engram_group_size,
+          out_dtype=np.float16,
       )  # [..., n_heads, head_dim]
       e23 = vals.reshape(lead + (self.engram_dim_23,))
       e2 = vals[..., : self.engram_heads_per_ngram, :].reshape(lead + (self.engram_dim_2,))
@@ -581,8 +590,8 @@ class DonorArtifactBundle:
       parts.append(f"OverTokenizer({self.over_tok.small_bpe.vocab_size:,d}->{self.over_tok.donor_bpe.vocab_size:,d})")
     if self.has_engram:
       parts.append(
-          f"INT4 Engram({self.engram_packed_mm.shape[0]:,d}x{self.engram_head_dim}, "
-          f"e23={self.engram_dim_23}, e2={self.engram_dim_2})"
+          f"{self.engram_quant_format.upper()} Engram({self.engram_packed_mm.shape[0]:,d}x{self.engram_head_dim}, "
+          f"g={self.engram_group_size}, e23={self.engram_dim_23}, e2={self.engram_dim_2})"
       )
     if self.has_donor_embed:
       parts.append(f"FP16 Embed({self.donor_embed_mm.shape[0]:,d}x{self.donor_embed_dim})")

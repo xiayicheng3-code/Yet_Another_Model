@@ -987,3 +987,168 @@ def gather_dequant_int4_rows(
   out[..., 1::2] = hi * sc
   return out.astype(out_dtype)
 
+
+# =============================================================================
+# Grouped 4-bit (NF4 / FP4-E2M1 / MXFP4) with 1-Byte UE5M3 or E8M0 Scales
+# =============================================================================
+# Unsigned 8-bit FP8 scale (UE5M3, bias=16): exact 0.0 + range [3.8e-6 .. 61,440.0]
+# Fits natively in FP16 without overflow while avoiding MXFP4 E8M0 power-of-2 waste.
+_UE5M3_CODES = np.arange(256, dtype=np.int32)
+_UE5M3_E = _UE5M3_CODES >> 3
+_UE5M3_M = _UE5M3_CODES & 7
+_UE5M3_LUT_F32 = np.where(
+    _UE5M3_E == 0,
+    (_UE5M3_M / 8.0) * (2.0**-15),
+    (1.0 + _UE5M3_M / 8.0) * np.exp2(_UE5M3_E - 16),
+).astype(np.float32)
+_UE5M3_LUT_F16 = _UE5M3_LUT_F32.astype(np.float16)
+_UE5M3_MID_F32 = (0.5 * (_UE5M3_LUT_F32[:-1] + _UE5M3_LUT_F32[1:])).astype(np.float32)
+
+# OCP MXFP4 E8M0 scale: code 0 -> 0.0, code 1..254 -> 2^(code - 127)
+_E8M0_CODES = np.arange(256, dtype=np.int32)
+_E8M0_LUT_F32 = np.where(
+    _E8M0_CODES == 0, 0.0, np.exp2(np.clip(_E8M0_CODES - 127, -126, 127))
+).astype(np.float32)
+_E8M0_LUT_F16 = np.clip(_E8M0_LUT_F32, 0.0, 65504.0).astype(np.float16)
+
+# Exact QLoRA NF4 16-level codebook in [-1, 1] (optimal for Gaussian/heavy-tailed embeddings)
+_NF4_CODEBOOK = np.array(
+    [
+        -1.0,
+        -0.6961928,
+        -0.52507305,
+        -0.39491749,
+        -0.28444138,
+        -0.18477343,
+        -0.09105004,
+        0.0,
+        0.0795803,
+        0.1609302,
+        0.2461123,
+        0.33791524,
+        0.44070983,
+        0.562617,
+        0.72295684,
+        1.0,
+    ],
+    dtype=np.float32,
+)
+
+# Standard FP4 E2M1 normalized by 1/6 to [-1, 1] (sorted 16 levels)
+_FP4_E2M1_CODEBOOK = (
+    np.array(
+        [-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+        dtype=np.float32,
+    )
+    / 6.0
+)
+
+
+def _build_4bit_luts(codebook: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Precompute 1024-entry uint8 encode LUT + (256, 2) byte-pair decode LUTs (L1-cache friendly)."""
+  mid = 0.5 * (codebook[:-1] + codebook[1:])
+  grid = np.linspace(-1.0, 1.0, 1024, dtype=np.float32)
+  enc_lut = np.searchsorted(mid, grid).astype(np.uint8)
+  b = np.arange(256, dtype=np.int32)
+  dec_f32 = np.empty((256, 2), dtype=np.float32)
+  dec_f32[:, 0] = codebook[b & 0x0F]
+  dec_f32[:, 1] = codebook[(b >> 4) & 0x0F]
+  return enc_lut, dec_f32, dec_f32.astype(np.float16)
+
+
+_NF4_ENC_LUT, _NF4_DEC_F32, _NF4_DEC_F16 = _build_4bit_luts(_NF4_CODEBOOK)
+_FP4_ENC_LUT, _FP4_DEC_F32, _FP4_DEC_F16 = _build_4bit_luts(_FP4_E2M1_CODEBOOK)
+
+
+def pack_rows_4bit(
+    rows_f32: np.ndarray,
+    quant_format: str = "nf4_g32",
+    group_size: int = 32,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Pack 2D float rows `[N, D]` into 4-bit nibbles + compact scales.
+
+  Supported `quant_format` modes:
+    - `"nf4_g32"` (default): Grouped QLoRA NF4 + 1-byte unsigned FP8 (UE5M3) scale per group.
+    - `"fp4_g32"`: Grouped FP4-E2M1 + 1-byte unsigned FP8 (UE5M3) scale per group.
+    - `"mxfp4_g32"`: OCP MXFP4 (grouped FP4-E2M1 + 1-byte power-of-2 E8M0 scale per group).
+    - `"int4_row"`: Legacy symmetric per-row INT4 + FP16 scale (`pack_rows_int4`).
+
+  Returns:
+    `(packed uint8[N, D // 2], scales)` where `scales` is `uint8[N, D // eff_g]` for
+    grouped formats or `float16[N]` for `"int4_row"`.
+  """
+  if quant_format == "int4_row":
+    return pack_rows_int4(rows_f32)
+
+  x = np.asarray(rows_f32, dtype=np.float32)
+  if x.ndim != 2 or x.shape[1] % 2 != 0:
+    raise ValueError(f"Expected 2D array with even width, got {x.shape}")
+  n_rows, dim = x.shape
+  eff_g = min(int(group_size), dim)
+  if eff_g <= 0 or eff_g % 2 != 0 or dim % eff_g != 0:
+    raise ValueError(f"Width {dim} must be divisible by even group_size {eff_g}")
+  n_groups = dim // eff_g
+
+  xg = x.reshape(n_rows, n_groups, eff_g)
+  max_abs = np.max(np.abs(xg), axis=-1)  # [N, G]
+
+  if quant_format in ("nf4_g32", "fp4_g32"):
+    scales_u8 = np.searchsorted(_UE5M3_MID_F32, max_abs).astype(np.uint8)
+    scales_f32 = _UE5M3_LUT_F32[scales_u8]
+    enc_lut = _NF4_ENC_LUT if quant_format == "nf4_g32" else _FP4_ENC_LUT
+  elif quant_format == "mxfp4_g32":
+    # Ceiling power-of-2 E8M0 scale so max_abs <= scale (code 0 reserved for exact zero group)
+    pos = max_abs > 0.0
+    exp_ceil = np.where(pos, np.ceil(np.log2(np.where(pos, max_abs, 1.0))), -127.0)
+    scales_u8 = np.where(pos, np.clip(exp_ceil + 127.0, 1.0, 254.0), 0.0).astype(np.uint8)
+    scales_f32 = _E8M0_LUT_F32[scales_u8]
+    enc_lut = _FP4_ENC_LUT
+  else:
+    raise ValueError(f"Unknown quant_format {quant_format!r}")
+
+  safe_s = np.where(scales_f32 > 0.0, scales_f32, 1.0)
+  inv_s = np.where(scales_f32 > 0.0, 511.5 / safe_s, 0.0)[..., None]
+  bin_idx = np.clip((xg * inv_s + 512.0).astype(np.int32), 0, 1023)
+  q = enc_lut[bin_idx].reshape(n_rows, dim)
+  packed = (q[:, 0::2] | (q[:, 1::2] << np.uint8(4))).astype(np.uint8)
+  return packed, scales_u8
+
+
+def gather_dequant_4bit_rows(
+    packed_table: np.ndarray,
+    scales: np.ndarray,
+    row_ids: np.ndarray,
+    quant_format: str = "nf4_g32",
+    group_size: int = 32,
+    out_dtype: Any = np.float16,
+) -> np.ndarray:
+  """Fast L1-cache byte-pair LUT gather & dequantize for CPU-mmapped 4-bit Engram tables."""
+  if quant_format == "int4_row":
+    return gather_dequant_int4_rows(packed_table, scales, row_ids, out_dtype=out_dtype)
+
+  idx = np.asarray(row_ids, dtype=np.int64)
+  raw = packed_table[idx]  # [..., D // 2] uint8
+  dim = raw.shape[-1] * 2
+  eff_g = min(int(group_size), dim)
+  n_groups = dim // eff_g
+
+  use_f16 = np.dtype(out_dtype) == np.float16
+  if quant_format == "nf4_g32":
+    dec_lut = _NF4_DEC_F16 if use_f16 else _NF4_DEC_F32
+    scale_lut = _UE5M3_LUT_F16 if use_f16 else _UE5M3_LUT_F32
+  elif quant_format == "fp4_g32":
+    dec_lut = _FP4_DEC_F16 if use_f16 else _FP4_DEC_F32
+    scale_lut = _UE5M3_LUT_F16 if use_f16 else _UE5M3_LUT_F32
+  elif quant_format == "mxfp4_g32":
+    dec_lut = _FP4_DEC_F16 if use_f16 else _FP4_DEC_F32
+    scale_lut = _E8M0_LUT_F16 if use_f16 else _E8M0_LUT_F32
+  else:
+    raise ValueError(f"Unknown quant_format {quant_format!r}")
+
+  out = dec_lut[raw].reshape(raw.shape[:-1] + (n_groups, eff_g))
+  sc = scale_lut[scales[idx]]  # [..., n_groups]
+  out *= sc[..., None]
+  out = out.reshape(raw.shape[:-1] + (dim,))
+  return out if out.dtype == np.dtype(out_dtype) else out.astype(out_dtype)
+
+
