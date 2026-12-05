@@ -355,7 +355,8 @@ def _iter_corpus_texts(
     src_i = int(rng.choice(len(iters), p=weights))
     try:
       row = next(iters[src_i])
-    except StopIteration:
+    except Exception:
+      time.sleep(1.0)
       s = corpus_mix[src_i]
       ds = load_dataset(
           s["repo"],
@@ -371,6 +372,78 @@ def _iter_corpus_texts(
       yield text
 
 
+def _download_donor_tokenizer_json(repo_id: str, out_json: Path, tmp_dir: Path, token: str | None) -> Path:
+  """Download HF `tokenizer.json` (trying root, `tokenizer-compat/`, or `vocab.json`+`merges.txt`)."""
+  from huggingface_hub import hf_hub_download
+
+  # 1. Try standard `tokenizer.json` and Qwen4's `tokenizer-compat/tokenizer.json`
+  for rel in ("tokenizer.json", "tokenizer-compat/tokenizer.json"):
+    try:
+      local_p = hf_hub_download(repo_id, rel, token=token, local_dir=str(tmp_dir))
+      payload = json.loads(Path(local_p).read_text(encoding="utf-8"))
+      # Ensure merges are present if a compat JSON omitted them alongside merges.txt
+      model_obj = payload.get("model", {})
+      if not model_obj.get("merges"):
+        prefix = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+        try:
+          mp = hf_hub_download(repo_id, prefix + "merges.txt", token=token, local_dir=str(tmp_dir))
+          lines = [ln.strip() for ln in Path(mp).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+          model_obj["merges"] = lines
+          payload["model"] = model_obj
+        except Exception:
+          pass
+      out_json.write_text(json.dumps(payload), encoding="utf-8")
+      print(f"Downloaded donor tokenizer from {repo_id}/{rel}", flush=True)
+      return out_json
+    except Exception:
+      continue
+
+  # 2. Fallback: assemble standard HF tokenizer.json from vocab.json + merges.txt
+  for prefix in ("", "tokenizer-compat/"):
+    try:
+      vp = hf_hub_download(repo_id, prefix + "vocab.json", token=token, local_dir=str(tmp_dir))
+      mp = hf_hub_download(repo_id, prefix + "merges.txt", token=token, local_dir=str(tmp_dir))
+      vocab = json.loads(Path(vp).read_text(encoding="utf-8"))
+      merges = [
+          ln.strip()
+          for ln in Path(mp).read_text(encoding="utf-8").splitlines()
+          if ln.strip() and not ln.startswith("#")
+      ]
+      added_tokens = []
+      try:
+        tcp = hf_hub_download(repo_id, prefix + "tokenizer_config.json", token=token, local_dir=str(tmp_dir))
+        tcfg = json.loads(Path(tcp).read_text(encoding="utf-8"))
+        for tid_str, info in (tcfg.get("added_tokens_decoder") or {}).items():
+          added_tokens.append({
+              "id": int(tid_str),
+              "content": str(info["content"]),
+              "special": bool(info.get("special", True)),
+          })
+      except Exception:
+        pass
+      payload = {
+          "version": "1.0",
+          "added_tokens": added_tokens,
+          "pre_tokenizer": {
+              "type": "Sequence",
+              "pretokenizers": [
+                  {"type": "Split", "pattern": {"Regex": QWEN_PRETOKEN_PATTERN_UNICODE}},
+                  {"type": "ByteLevel", "add_prefix_space": False},
+              ],
+          },
+          "model": {"type": "BPE", "vocab": vocab, "merges": merges},
+      }
+      out_json.write_text(json.dumps(payload), encoding="utf-8")
+      print(f"Assembled donor_tokenizer.json from {repo_id}/{prefix}(vocab.json + merges.txt)", flush=True)
+      return out_json
+    except Exception:
+      continue
+
+  raise FileNotFoundError(
+      f"Could not find tokenizer.json, tokenizer-compat/tokenizer.json, or vocab.json+merges.txt in {repo_id}"
+  )
+
+
 t_tok0 = time.perf_counter()
 _synth_donor_weights: dict[str, Any] | None = None
 _donor_config: dict[str, Any] = {}
@@ -384,13 +457,13 @@ if QUICK_TINY_TEST:
 else:
   from huggingface_hub import hf_hub_download
 
-  print(f"Downloading tokenizer.json, config.json, and shard index from {DONOR_REPO}...", flush=True)
+  print(f"Downloading config.json, donor tokenizer, and shard index from {DONOR_REPO}...", flush=True)
   _cfg_file = hf_hub_download(DONOR_REPO, "config.json", token=HF_TOKEN, local_dir=str(TMP_PATH))
-  _tok_file = hf_hub_download(DONOR_REPO, "tokenizer.json", token=HF_TOKEN, local_dir=str(TMP_PATH))
   _donor_config = json.loads(Path(_cfg_file).read_text(encoding="utf-8"))
 
-  donor_tok_path = OUT_PATH / "donor_tokenizer.json"
-  shutil.copy2(_tok_file, donor_tok_path)
+  donor_tok_path = _download_donor_tokenizer_json(
+      DONOR_REPO, OUT_PATH / "donor_tokenizer.json", TMP_PATH, token=HF_TOKEN
+  )
 
   try:
     _idx_file = hf_hub_download(
@@ -436,7 +509,7 @@ CELL_05_EXTRACT_WEIGHTS = '''\
 # CELL 5: Stream Qwen4 Shards -> INT4 Engram + FP16 Embeds + SVD lm_head Init
 # =============================================================================
 def _dequant_fp8_tensor(w_f32: np.ndarray, scale_inv: np.ndarray | None) -> np.ndarray:
-  """Apply scalar, per-row, or 2D blockwise FP8 inverse scale (`weight_scale_inv`) to `w_f32`."""
+  """Apply scalar, per-row, or 2D blockwise FP8 scale (`weight_scale` / `weight_scale_inv`) to `w_f32`."""
   if scale_inv is None:
     return w_f32
   sc = np.asarray(scale_inv, dtype=np.float32)
@@ -452,17 +525,28 @@ def _dequant_fp8_tensor(w_f32: np.ndarray, scale_inv: np.ndarray | None) -> np.n
   return w_f32 * sc
 
 
-def _load_tensor_f32_from_handle(handle: Any, key: str, available_keys: set[str], use_torch: bool) -> np.ndarray:
+def _load_tensor_f32_from_handle(
+    handle: Any,
+    key: str,
+    available_keys: set[str],
+    use_torch: bool,
+    global_fp8_scale: float | None = None,
+) -> np.ndarray:
   """Read a tensor from an open safetensors handle (BF16/FP8/FP16/FP32 -> float32 numpy)."""
   t = handle.get_tensor(key)
+  is_fp8 = "float8" in str(getattr(t, "dtype", "")).lower()
   arr = t.float().cpu().numpy() if use_torch else np.asarray(t, dtype=np.float32)
-  for suffix in ("_scale_inv", ".weight_scale_inv"):
+  scaled = False
+  for suffix in ("_scale_inv", ".weight_scale_inv", "_scale", ".weight_scale"):
     cand = (key + suffix) if suffix.startswith("_") else (key.rsplit(".", 1)[0] + suffix)
-    if cand in available_keys:
+    if cand in available_keys and cand != key:
       sc_t = handle.get_tensor(cand)
       sc_arr = sc_t.float().cpu().numpy() if use_torch else np.asarray(sc_t, dtype=np.float32)
       arr = _dequant_fp8_tensor(arr, sc_arr)
+      scaled = True
       break
+  if not scaled and is_fp8 and global_fp8_scale is not None:
+    arr = arr * float(global_fp8_scale)
   return arr
 
 
@@ -567,7 +651,7 @@ else:
         None,
     )
 
-  # Hash metadata buffer keys (if stored in checkpoint)
+  # Hash metadata buffer keys & shared global FP8 PLE weight_scale (Qwen4-35B-A3B-FP8!)
   _ple_prefix = ""
   if _ple_keys:
     _ple_prefix = _ple_keys[0].split("ngram_embedding.")[0]
@@ -576,14 +660,34 @@ else:
   _mult_key = next((k for k in _weight_map if k.startswith(_ple_prefix) and "multipliers" in k), None) if _ple_prefix else None
   _hvoc_key = next((k for k in _weight_map if k.startswith(_ple_prefix) and "heads_vocab_sizes" in k), None) if _ple_prefix else None
   _hoff_key = next((k for k in _weight_map if k.startswith(_ple_prefix) and "heads_offsets" in k), None) if _ple_prefix else None
+  _ple_global_scale_key = (
+      next(
+          (
+              k
+              for k in _weight_map
+              if k.startswith(_ple_prefix)
+              and (k.endswith("ngram_embedding.weight_scale") or k.endswith("ngram_embedding.weight_scale_inv"))
+          ),
+          None,
+      )
+      if _ple_prefix
+      else None
+  )
 
   print(
       f"Discovered keys: embed={_embed_key} | lm_head={_lm_head_key} | "
-      f"PLE shards={len(_ple_keys) if _ple_keys else (1 if _ple_single_key else 0)}",
+      f"PLE shards={len(_ple_keys) if _ple_keys else (1 if _ple_single_key else 0)} | "
+      f"PLE global scale={_ple_global_scale_key}",
       flush=True,
   )
 
-  # 2. Extract embed_tokens and lm_head (only downloading their specific shards)
+  # Group PLE shards by safetensors file upfront so we avoid double-downloading the scale shard
+  _ple_all_keys = _ple_keys if _ple_keys else ([_ple_single_key] if _ple_single_key else [])
+  _ple_by_file: dict[str, list[tuple[int, str]]] = {}
+  for _ord_idx, _k in enumerate(_ple_all_keys):
+    _ple_by_file.setdefault(_weight_map[_k], []).append((_ord_idx, _k))
+
+  # 2. Extract embed_tokens, lm_head, and any metadata not inside a PLE shard file
   _embed_lm_shards: dict[str, list[str]] = {}
   if EXTRACT_QWEN4_EMBED and _embed_key:
     _embed_lm_shards.setdefault(_weight_map[_embed_key], []).append(_embed_key)
@@ -591,13 +695,17 @@ else:
     _target_lm = _lm_head_key or _embed_key
     if _target_lm:
       _embed_lm_shards.setdefault(_weight_map[_target_lm], []).append(_target_lm)
-  for _meta_k in (_mult_key, _hvoc_key, _hoff_key):
+  for _meta_k in (_mult_key, _hvoc_key, _hoff_key, _ple_global_scale_key):
     if _meta_k and _meta_k in _weight_map:
-      _embed_lm_shards.setdefault(_weight_map[_meta_k], []).append(_meta_k)
+      _sf = _weight_map[_meta_k]
+      # If this metadata key lives inside a PLE shard we're about to download anyway, read it there!
+      if not (EXTRACT_QWEN4_ENGRAM_INT4 and _sf in _ple_by_file):
+        _embed_lm_shards.setdefault(_sf, []).append(_meta_k)
 
   _ckpt_mult = None
   _ckpt_hvoc = None
   _ckpt_hoff = None
+  _ple_global_scale: float | None = None
 
   for _shard_name, _keys_in_shard in _embed_lm_shards.items():
     _t0 = time.perf_counter()
@@ -636,28 +744,24 @@ else:
           _ckpt_hvoc = _load_tensor_i64_from_handle(_f, _hvoc_key, _USE_TORCH)
         if _hoff_key and _hoff_key in _keys_in_shard:
           _ckpt_hoff = _load_tensor_i64_from_handle(_f, _hoff_key, _USE_TORCH)
+        if _ple_global_scale_key and _ple_global_scale_key in _keys_in_shard:
+          _sc_arr = _load_tensor_f32_from_handle(_f, _ple_global_scale_key, _avail, _USE_TORCH)
+          _ple_global_scale = float(_sc_arr.reshape(-1)[0])
+          print(f"  Loaded global FP8 PLE scale = {_ple_global_scale:.8f}", flush=True)
     finally:
       if os.path.exists(_local_shard):
         os.remove(_local_shard)
       gc.collect()
 
   # 3. Stream PLE/Engram shards one shard file at a time -> symmetric per-row INT4
-  if EXTRACT_QWEN4_ENGRAM_INT4 and (_ple_keys or _ple_single_key):
-    _ple_all_keys = _ple_keys if _ple_keys else [_ple_single_key]
-    _ple_by_file: dict[str, list[tuple[int, str]]] = {}
-    for _ord_idx, _k in enumerate(_ple_all_keys):
-      _ple_by_file.setdefault(_weight_map[_k], []).append((_ord_idx, _k))
-
-    # Build/verify exact Qwen4 hash metadata
-    _ref_mult = qwen4_build_multipliers(vocab_size=donor_bpe.vocab_size, ngram_size=3, ple_layer_index=0, seed=1234)
-    _ref_hvoc, _ref_hoff, _ref_total_rows = qwen4_build_head_vocabs_and_offsets(
-        base=10_000_000, n_heads=16, divisible_by=128
-    )
-    _mult = _ckpt_mult if _ckpt_mult is not None else _ref_mult
-    _hvoc = _ckpt_hvoc if _ckpt_hvoc is not None else _ref_hvoc
-    _hoff = _ckpt_hoff if _ckpt_hoff is not None else _ref_hoff
-    if _ckpt_mult is not None and not np.array_equal(_ckpt_mult, _ref_mult):
-      print(f"[info] Using checkpoint multipliers {_ckpt_mult.tolist()} (formula ref was {_ref_mult.tolist()})")
+  if EXTRACT_QWEN4_ENGRAM_INT4 and _ple_all_keys:
+    # Process the file containing `_ple_global_scale_key` FIRST so every FP8 shard gets scaled!
+    _ple_file_order = list(_ple_by_file.keys())
+    if _ple_global_scale_key and _ple_global_scale_key in _weight_map:
+      _scale_file = _weight_map[_ple_global_scale_key]
+      if _scale_file in _ple_file_order:
+        _ple_file_order.remove(_scale_file)
+        _ple_file_order.insert(0, _scale_file)
 
     _mm_packed = None
     _scales_all = None
@@ -667,19 +771,34 @@ else:
     _shards_done = 0
     _t_ple0 = time.perf_counter()
 
-    for _file_idx, (_shard_file, _ord_keys) in enumerate(_ple_by_file.items(), start=1):
+    for _file_idx, _shard_file in enumerate(_ple_file_order, start=1):
+      _ord_keys = _ple_by_file[_shard_file]
       _local_shard = hf_hub_download(DONOR_REPO, _shard_file, token=HF_TOKEN, local_dir=str(TMP_PATH))
       try:
         with safe_open(_local_shard, framework=_ST_FW, device="cpu") as _f:
           _avail = set(_f.keys())
+          if _ple_global_scale is None and _ple_global_scale_key and _ple_global_scale_key in _avail:
+            _sc_arr = _load_tensor_f32_from_handle(_f, _ple_global_scale_key, _avail, _USE_TORCH)
+            _ple_global_scale = float(_sc_arr.reshape(-1)[0])
+            print(f"  [PLE] Loaded global FP8 scale = {_ple_global_scale:.8f} from {_shard_file}", flush=True)
+          if _ckpt_mult is None and _mult_key and _mult_key in _avail:
+            _ckpt_mult = _load_tensor_i64_from_handle(_f, _mult_key, _USE_TORCH)
+          if _ckpt_hvoc is None and _hvoc_key and _hvoc_key in _avail:
+            _ckpt_hvoc = _load_tensor_i64_from_handle(_f, _hvoc_key, _USE_TORCH)
+          if _ckpt_hoff is None and _hoff_key and _hoff_key in _avail:
+            _ckpt_hoff = _load_tensor_i64_from_handle(_f, _hoff_key, _USE_TORCH)
+
           for _ord_idx, _k in _ord_keys:
-            _w_f32 = _load_tensor_f32_from_handle(_f, _k, _avail, _USE_TORCH)
+            _w_f32 = _load_tensor_f32_from_handle(
+                _f, _k, _avail, _USE_TORCH, global_fp8_scale=_ple_global_scale
+            )
             if _mm_packed is None:
               _rows_per_shard, _ple_head_dim = int(_w_f32.shape[0]), int(_w_f32.shape[1])
               _total_rows = _rows_per_shard * len(_ple_all_keys)
+              _s0_rms = float(np.sqrt(np.mean(np.square(_w_f32[:4096]))))
               print(
                   f"Allocating INT4 Engram memmap: [{_total_rows:,d}, {_ple_head_dim // 2}] uint8 "
-                  f"({(_total_rows * (_ple_head_dim // 2)) / (1024**3):.2f} GiB)...",
+                  f"({(_total_rows * (_ple_head_dim // 2)) / (1024**3):.2f} GiB) | sample RMS={_s0_rms:.4f}...",
                   flush=True,
               )
               _mm_packed = np.memmap(
@@ -702,13 +821,27 @@ else:
           os.remove(_local_shard)
         gc.collect()
 
-      if _file_idx % 4 == 0 or _file_idx == len(_ple_by_file):
+      if _file_idx % 2 == 0 or _file_idx == len(_ple_file_order):
         _el = time.perf_counter() - _t_ple0
         print(
-            f"  [PLE INT4] file {_file_idx}/{len(_ple_by_file)} | shards {_shards_done}/{len(_ple_all_keys)} | "
+            f"  [PLE INT4] file {_file_idx}/{len(_ple_file_order)} | shards {_shards_done}/{len(_ple_all_keys)} | "
             f"{_el:.1f}s elapsed",
             flush=True,
         )
+
+    # Build/verify exact Qwen4 hash metadata using padded config vocab_size (248,320)
+    _cfg_vocab_size = int(
+        _donor_config.get("text_config", _donor_config).get("vocab_size", donor_bpe.vocab_size)
+    )
+    _ref_mult = qwen4_build_multipliers(vocab_size=_cfg_vocab_size, ngram_size=3, ple_layer_index=0, seed=1234)
+    _ref_hvoc, _ref_hoff, _ref_total_rows = qwen4_build_head_vocabs_and_offsets(
+        base=10_000_000, n_heads=16, divisible_by=512
+    )
+    _mult = _ckpt_mult if _ckpt_mult is not None else _ref_mult
+    _hvoc = _ckpt_hvoc if _ckpt_hvoc is not None else _ref_hvoc
+    _hoff = _ckpt_hoff if _ckpt_hoff is not None else _ref_hoff
+    if _ckpt_mult is not None and not np.array_equal(_ckpt_mult, _ref_mult):
+      print(f"[info] Using checkpoint multipliers {_ckpt_mult.tolist()} (formula ref was {_ref_mult.tolist()})")
 
     if _mm_packed is not None and _scales_all is not None:
       _mm_packed.flush()
