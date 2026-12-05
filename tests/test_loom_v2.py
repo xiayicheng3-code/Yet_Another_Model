@@ -235,8 +235,26 @@ def test_loom_v2_weight_shared_vertical_loop():
   dummy_150 = jnp.zeros((1, base_150m.seq_len), dtype=jnp.int32)
   p_base = count_loom_parameters(jax.eval_shape(LoomYAMModel(base_150m).init, jax.random.PRNGKey(0), dummy_150)["params"])
   p_loop = count_loom_parameters(jax.eval_shape(LoomYAMModel(loop_150m).init, jax.random.PRNGKey(0), dummy_150)["params"])
-  # Only extra params are the 4 extra TPA A_K/A_V routing rows (~32k params vs 65.5M!)
+  # Only extra params are the extra TPA A_K/A_V routing rows (~65.5k params vs ~65.5M!)
   assert abs(p_loop["non_embed"] - p_base["non_embed"]) < 100_000
+
+  # Incomplete trunk_block_schedule coverage must fail fast (no dead/unexecuted blocks)
+  import pytest
+  with pytest.raises(ValueError, match="visit every physical write block"):
+    LoomYAMConfig.tiny_for_test(n_layers=8, n_blocks=4, trunk_block_schedule=(0, 1))
+
+  # Effective looped external_engram_layer in [n_write_layers, n_exec_write_layers) must create ext_engram
+  loop_ext_cfg = LoomYAMConfig.tiny_for_test(
+      n_layers=8,
+      n_blocks=4,
+      trunk_block_schedule=(0, 1, 2, 1, 2),  # n_write_layers=6, n_exec_write_layers=10
+      use_external_engram=True,
+      external_engram_layer=7,
+  )
+  loop_ext_shapes = jax.eval_shape(
+      LoomYAMModel(loop_ext_cfg).init, jax.random.PRNGKey(0), jnp.zeros((1, loop_ext_cfg.seq_len), dtype=jnp.int32)
+  )["params"]
+  assert "ext_engram" in loop_ext_shapes["trunk"]
 
   # 2. Tiny 4-block (0=Prelude, 1-2=Shared Core x2, 3=Coda) causality + training step
   cfg = LoomYAMConfig.tiny_for_test(
@@ -318,27 +336,34 @@ def test_loom_v2_donor_inputs_train_step():
       external_engram_dim_2=32,
       tie_embeddings=False,
   )
-  # Check checkpoint arch_signature works cleanly for LoomYAMConfig and distinguishes schedules
+  # Check checkpoint arch_signature isolates trunk_block_schedule specifically
   sig_a = arch_signature(cfg)
-  sig_b = arch_signature(LoomYAMConfig.tiny_for_test(n_layers=8, n_blocks=4, trunk_block_schedule=()))
+  cfg_same_unlooped = LoomYAMConfig(**{**cfg.__dict__, "trunk_block_schedule": ()})
+  sig_b = arch_signature(cfg_same_unlooped)
   assert sig_a["arch"] == "loom_yam_v2"
   assert sig_a["trunk_block_schedule"] == [0, 1, 2, 1, 2]
-  assert compare_arch_signatures(sig_a, sig_b), "Different trunk schedules must mismatch arch_signature"
+  diffs = compare_arch_signatures(sig_a, sig_b)
+  assert len(diffs) == 1 and diffs[0].startswith("trunk_block_schedule"), f"Unexpected sig diffs: {diffs}"
 
   model = LoomYAMModel(cfg)
   rng = jax.random.PRNGKey(19)
   ids = jax.random.randint(rng, (2, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
   params = model.init(rng, ids)["params"]
 
-  # Zero-init step-0 identity for donor_embed_proj
+  # Untied count_loom_parameters excludes both embed and lm_head from non_embed
+  p_counts = count_loom_parameters(params)
+  assert "lm_head" in p_counts and p_counts["lm_head"] == cfg.vocab_size * cfg.d_model
+  assert p_counts["non_embed"] == p_counts["total"] - p_counts["embed"] - p_counts["lm_head"]
+
+  # Zero-init step-0 identity for donor_embed_proj & ext_engram
   de = jax.random.normal(jax.random.PRNGKey(20), (2, cfg.seq_len, cfg.donor_embed_dim))
   e23 = jax.random.normal(jax.random.PRNGKey(21), (2, cfg.seq_len, cfg.external_engram_dim_23))
-  e2 = jax.random.normal(jax.random.PRNGKey(22), (2, cfg.seq_len, cfg.external_engram_dim_2))
+  e2_prefix = e23[..., : cfg.external_engram_dim_2]
   logits_no_donor = model.apply({"params": params}, ids)
-  logits_with_donor = model.apply({"params": params}, ids, engram_23=e23, engram_2=e2, donor_embeds=de)
+  logits_with_donor = model.apply({"params": params}, ids, engram_23=e23, engram_2=None, donor_embeds=de)
   assert float(jnp.max(jnp.abs(logits_no_donor - logits_with_donor))) < 1e-5
 
-  # Full ZeRO-1 donor-input training step updates donor_embed_proj & ext_engram
+  # Full ZeRO-1 donor-input training step (7 args; engram_2 sliced on device from engram_23)
   mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
   tcfg = TrainConfig(batch_size_per_device=2, grad_accum_steps=1, total_steps=4, warmup_steps=1)
   state, opt, sh = init_loom_train_state(cfg, tcfg, mesh)
@@ -352,11 +377,15 @@ def test_loom_v2_donor_inputs_train_step():
       targets[None, ...],
       de.astype(jnp.float16)[None, ...],
       e23.astype(jnp.float16)[None, ...],
-      e2.astype(jnp.float16)[None, ...],
   )
   assert int(step) == 1
   assert np.isfinite(float(metrics["loss"])) and float(metrics["loss"]) > 0.0
   assert float(jnp.max(jnp.abs(new_params["donor_embed_proj"]["kernel"]))) > 0.0
+
+  # Verify on-device engram_2 auto-slicing matches explicit e23[..., :dim_2] with trained non-zero weights
+  logits_auto = model.apply({"params": new_params}, ids, engram_23=e23, engram_2=None, donor_embeds=de)
+  logits_explicit = model.apply({"params": new_params}, ids, engram_23=e23, engram_2=e2_prefix, donor_embeds=de)
+  assert float(jnp.max(jnp.abs(logits_auto - logits_explicit))) == 0.0
 
 
 def test_loom_v2_cpu_prep_and_train_notebooks_end_to_end(tmp_path: Path):

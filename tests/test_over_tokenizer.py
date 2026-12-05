@@ -282,6 +282,11 @@ def test_compute_engram_hashes_shapes_and_bounds():
   # Different tokens should produce different hashes
   assert not np.array_equal(h2[0], h2[1])
   assert not np.array_equal(h3[1], h3[2])
+  import pytest
+  with pytest.raises(ValueError):
+    compute_engram_hashes(seq.donor_u2, seq.donor_u1, seq.donor_u0, n_heads_2=9, n_heads_3=8)
+  with pytest.raises(ValueError):
+    compute_engram_hashes(seq.donor_u2, seq.donor_u1, seq.donor_u0, n_heads_2=8, n_heads_3=9)
 
 
 def test_qwen4_ple_hash_and_int4_roundtrip():

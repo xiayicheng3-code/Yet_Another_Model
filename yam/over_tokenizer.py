@@ -830,6 +830,10 @@ def compute_engram_hashes(
   Returns:
     `(h2 [..., n_heads_2], h3 [..., n_heads_3])` as `int32` indices in `[0, table_size)`.
   """
+  if not (0 < n_heads_2 <= len(_ENGRAM_PRIMES_A)) or not (0 < n_heads_3 <= len(_ENGRAM_PRIMES_A)):
+    raise ValueError(
+        f"n_heads_2 ({n_heads_2}) and n_heads_3 ({n_heads_3}) must be in [1, {len(_ENGRAM_PRIMES_A)}]"
+    )
   u0_u = (np.asarray(u0, dtype=np.uint64) + np.uint64(1))[..., None]
   u1_u = (np.asarray(u1, dtype=np.uint64) + np.uint64(1))[..., None]
   u2_u = (np.asarray(u2, dtype=np.uint64) + np.uint64(1))[..., None]
@@ -882,6 +886,8 @@ def qwen4_build_multipliers(
 ) -> np.ndarray:
   """Exact Qwen4-35B-A3B splitmix64 odd hash multipliers (`int64[ngram_size]`).
 
+  Matches Qwen4-Exp / HuggingFace `modeling_qwen4_exp` (`build_ngram_layer_multipliers`,
+  also documented in `ninfer-all/docs/maintainer/qwen4-exp-model.md`).
   For `(248320, 3, 0, 1234)` reproduces `[23703573157769, 20109073645365, 8052911324071]`
   bit-for-bit, guaranteeing `tok * m < 2^63` so signed and unsigned 64-bit math agree.
   """
@@ -1093,6 +1099,7 @@ def pack_rows_4bit(
   max_abs = np.max(np.abs(xg), axis=-1)  # [N, G]
 
   if quant_format in ("nf4_g32", "fp4_g32"):
+    # Round to nearest UE5M3 scale (beats ceiling rounding on heavy tails: ~10.4% vs ~11.4% rel RMSE)
     scales_u8 = np.searchsorted(_UE5M3_MID_F32, max_abs).astype(np.uint8)
     scales_f32 = _UE5M3_LUT_F32[scales_u8]
     enc_lut = _NF4_ENC_LUT if quant_format == "nf4_g32" else _FP4_ENC_LUT

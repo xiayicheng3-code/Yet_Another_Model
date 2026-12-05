@@ -136,6 +136,11 @@ class LoomYAMConfig:
         raise ValueError(
             f"trunk_block_schedule entry {blk} out of range [0, {self.n_write_blocks})"
         )
+    if self.trunk_block_schedule and set(self.trunk_block_schedule) != set(range(self.n_write_blocks)):
+      raise ValueError(
+          f"trunk_block_schedule {self.trunk_block_schedule} must visit every physical write block "
+          f"0..{self.n_write_blocks - 1}"
+      )
 
   @property
   def dtype(self) -> jnp.dtype:
@@ -929,6 +934,7 @@ class LoomTPAGlobalKVWriter(nn.Module):
     cfg = self.cfg
     bsz, t_len, _ = x.shape
     r_k, r_v = cfg.tpa_rank_k, cfg.tpa_rank_v
+    # Intentionally scales with n_exec_attn_layers so each looped pass gets its own global KV routing heads
     n_layers = cfg.n_exec_attn_layers
     n_kv = cfg.n_kv_heads
     d_h = cfg.head_dim
@@ -1045,7 +1051,7 @@ class LoomRecurrentTrunkStep(nn.Module):
         out_axes=(0, 0),
         methods=["init_layer_params"],
     )(cfg, name="attn_layers")
-    if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_write_layers:
+    if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_exec_write_layers:
       self.ext_engram = ExternalEngramGate(cfg, name="ext_engram")
     self.tpa_kv = LoomTPAGlobalKVWriter(cfg, name="tpa_kv")
 
@@ -1078,7 +1084,7 @@ class LoomRecurrentTrunkStep(nn.Module):
           jnp.zeros((n_wa, 1, 1, d_model), dtype=dtype),
           jnp.zeros((n_wa, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=dtype),
       )
-      if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_write_layers:
+      if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_exec_write_layers:
         _ = self.ext_engram(
             jnp.zeros((1, 1, d_model), dtype=dtype),
             zm,
@@ -1095,7 +1101,7 @@ class LoomRecurrentTrunkStep(nn.Module):
     attn_eval = LoomAttentionLayer(cfg, parent=None)
     mamba_params = self.variables["params"]["mamba_layers"] if cfg.use_mamba3_first_layer else None
     mamba_eval = LoomMamba3Layer(cfg, parent=None) if cfg.use_mamba3_first_layer else None
-    has_ext = cfg.use_external_engram and cfg.external_engram_layer < cfg.n_write_layers
+    has_ext = cfg.use_external_engram and cfg.external_engram_layer < cfg.n_exec_write_layers
     ext_params = self.variables["params"]["ext_engram"] if has_ext else None
     ext_eval = ExternalEngramGate(cfg, parent=None) if has_ext else None
 
@@ -1544,11 +1550,13 @@ class LoomYAMModel(nn.Module):
           if engram_23 is None
           else engram_23.astype(cfg.dtype)
       )
-      e2 = (
-          jnp.zeros((bsz, seq_len, cfg.external_engram_dim_2), dtype=cfg.dtype)
-          if engram_2 is None
-          else engram_2.astype(cfg.dtype)
-      )
+      if engram_2 is not None:
+        e2 = engram_2.astype(cfg.dtype)
+      elif engram_23 is not None and e23.shape[-1] >= cfg.external_engram_dim_2:
+        # Bigram heads (0..H-1) are a prefix of engram_23; slice on device to avoid duplicating H2D transfer
+        e2 = e23[..., : cfg.external_engram_dim_2]
+      else:
+        e2 = jnp.zeros((bsz, seq_len, cfg.external_engram_dim_2), dtype=cfg.dtype)
       e23_chunks = e23.reshape(bsz, m_chunks, w, cfg.external_engram_dim_23).swapaxes(0, 1)
       e2_chunks = e2.reshape(bsz, m_chunks, w, cfg.external_engram_dim_2).swapaxes(0, 1)
     else:
@@ -1586,14 +1594,24 @@ class LoomYAMModel(nn.Module):
 
 
 def count_loom_parameters(params: Any) -> dict[str, int]:
-  """Summarize Loom-YAM v2 parameter counts by top-level component."""
+  """Summarize Loom-YAM v2 parameter counts by top-level component.
+
+  `non_embed` excludes both input `embed` and any untied output `lm_head` so it
+  always reflects pure backbone (trunk + coda + donor adapter) parameters.
+  """
   out: dict[str, int] = {}
   total = 0
   for k, v in params.items():
     n = sum(int(x.size) for x in jax.tree.leaves(v))
     out[k] = n
     total += n
-  out["non_embed"] = total - out.get("embed", 0)
+  lm_head_n = 0
+  coda = params.get("coda_and_head") if hasattr(params, "get") else None
+  if coda is not None and hasattr(coda, "__contains__") and "lm_head" in coda:
+    lm_head_n = sum(int(x.size) for x in jax.tree.leaves(coda["lm_head"]))
+    out["lm_head"] = lm_head_n
+    out["coda_only"] = out["coda_and_head"] - lm_head_n
+  out["non_embed"] = total - out.get("embed", 0) - lm_head_n
   out["total"] = total
   return out
 
@@ -1636,9 +1654,10 @@ def make_loom_train_step(
   """Explicit `shard_map` ZeRO-1 training step for Loom-YAM v2 (TPU v5e-8 & CUDA GPU).
 
   When `use_donor_inputs=True`, the returned jitted step accepts
-  `(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23, engram_2)`
+  `(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23)`
   where donor tensors have shape `[grad_accum, global_batch, seq_len, dim]` and are
   sharded strictly across `"data"` with zero accelerator VRAM for frozen donor tables.
+  Bigram `engram_2` is sliced on device from `engram_23[..., :external_engram_dim_2]`.
   """
   step_sharding, param_shardings, opt_shardings = state_shardings
   replicated = NamedSharding(mesh, P())
@@ -1672,62 +1691,13 @@ def make_loom_train_step(
       shape[ax] = shape[ax] // n_devices
     return jnp.zeros(tuple(shape), dtype=jnp.float32)
 
-  if not use_donor_inputs:
-    def _step(step, params_fp32, opt_state, input_ids, targets):
-      params_compute = jax.tree.map(
-          lambda x: jax.lax.with_sharding_constraint(
-              x.astype(jnp.float32 if x.size <= 65_536 else model_cfg.dtype), replicated
-          ),
-          params_fp32,
-      )
-      params_in_specs = jax.tree.map(lambda _: P(), params_fp32)
+  batch_specs = (
+      (P(None, "data", None), P(None, "data", None), P(None, "data", None, None), P(None, "data", None, None))
+      if use_donor_inputs
+      else (P(None, "data", None), P(None, "data", None))
+  )
 
-      def _local_microbatch_loop(p_comp, xs_local, ys_local):
-        def _loss_fn(p, xb, yb):
-          raw_loss = model.apply({"params": p}, xb, targets=yb)
-          return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
-
-        if train_cfg.grad_accum_steps == 1:
-          (_, loss_mean), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xs_local[0], ys_local[0])
-          g_acc = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
-        else:
-          def _accum_body(carry, xy):
-            g_acc_c, loss_acc = carry
-            xb, yb = xy
-            (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xb, yb)
-            grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
-            return (jax.tree.map(jnp.add, g_acc_c, grads_sharded), loss_acc + loss_b), None
-
-          g_init = jax.tree.map(_zero_sharded_leaf, p_comp, grad_out_specs)
-          loss_init = jnp.asarray(0.0, dtype=jnp.float32)
-          (g_sum, loss_sum), _ = jax.lax.scan(_accum_body, (g_init, loss_init), (xs_local, ys_local))
-          inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
-          g_acc = jax.tree.map(lambda g: g * inv_ga, g_sum)
-          loss_mean = loss_sum * inv_ga
-        loss_global = jax.lax.pmean(loss_mean, "data") if n_devices > 1 else loss_mean
-        return g_acc, loss_global
-
-      grads_sharded, loss = _run_shard_map(
-          _local_microbatch_loop,
-          mesh=mesh,
-          in_specs=(params_in_specs, P(None, "data", None), P(None, "data", None)),
-          out_specs=(grad_out_specs, P()),
-      )(params_compute, input_ids, targets)
-
-      sq_norm = sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(grads_sharded))
-      grad_norm = jnp.sqrt(sq_norm + 1e-30)
-      updates, new_opt_state = optimizer.update(grads_sharded, opt_state, params_fp32)
-      new_params = optax.apply_updates(params_fp32, updates)
-      return step + 1, new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm}
-
-    return jax.jit(
-        _step,
-        in_shardings=(step_sharding, param_shardings, opt_shardings, batch_sharding, batch_sharding),
-        out_shardings=(step_sharding, param_shardings, opt_shardings, replicated),
-        donate_argnums=(1, 2),
-    )
-
-  def _step_donor(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23, engram_2):
+  def _run_step(step, params_fp32, opt_state, *batch_args):
     params_compute = jax.tree.map(
         lambda x: jax.lax.with_sharding_constraint(
             x.astype(jnp.float32 if x.size <= 65_536 else model_cfg.dtype), replicated
@@ -1736,40 +1706,38 @@ def make_loom_train_step(
     )
     params_in_specs = jax.tree.map(lambda _: P(), params_fp32)
 
-    def _local_microbatch_loop(p_comp, xs_local, ys_local, de_local, e23_local, e2_local):
-      def _loss_fn(p, xb, yb, deb, e23b, e2b):
-        raw_loss = model.apply(
-            {"params": p},
-            xb,
-            targets=yb,
-            engram_23=e23b if model_cfg.use_external_engram else None,
-            engram_2=e2b if model_cfg.use_external_engram else None,
-            donor_embeds=deb if model_cfg.donor_embed_dim > 0 else None,
-        )
+    def _local_microbatch_loop(p_comp, *local_args):
+      def _loss_fn(p, *mb_args):
+        if use_donor_inputs:
+          xb, yb, deb, e23b = mb_args
+          raw_loss = model.apply(
+              {"params": p},
+              xb,
+              targets=yb,
+              engram_23=e23b if model_cfg.use_external_engram else None,
+              engram_2=None,
+              donor_embeds=deb if model_cfg.donor_embed_dim > 0 else None,
+          )
+        else:
+          xb, yb = mb_args
+          raw_loss = model.apply({"params": p}, xb, targets=yb)
         return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
 
       if train_cfg.grad_accum_steps == 1:
         (_, loss_mean), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(
-            p_comp, xs_local[0], ys_local[0], de_local[0], e23_local[0], e2_local[0]
+            p_comp, *(a[0] for a in local_args)
         )
         g_acc = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
       else:
         def _accum_body(carry, batch_slice):
           g_acc_c, loss_acc = carry
-          xb, yb, deb, e23b, e2b = batch_slice
-          (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(
-              p_comp, xb, yb, deb, e23b, e2b
-          )
+          (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, *batch_slice)
           grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
           return (jax.tree.map(jnp.add, g_acc_c, grads_sharded), loss_acc + loss_b), None
 
         g_init = jax.tree.map(_zero_sharded_leaf, p_comp, grad_out_specs)
         loss_init = jnp.asarray(0.0, dtype=jnp.float32)
-        (g_sum, loss_sum), _ = jax.lax.scan(
-            _accum_body,
-            (g_init, loss_init),
-            (xs_local, ys_local, de_local, e23_local, e2_local),
-        )
+        (g_sum, loss_sum), _ = jax.lax.scan(_accum_body, (g_init, loss_init), local_args)
         inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
         g_acc = jax.tree.map(lambda g: g * inv_ga, g_sum)
         loss_mean = loss_sum * inv_ga
@@ -1779,16 +1747,9 @@ def make_loom_train_step(
     grads_sharded, loss = _run_shard_map(
         _local_microbatch_loop,
         mesh=mesh,
-        in_specs=(
-            params_in_specs,
-            P(None, "data", None),
-            P(None, "data", None),
-            P(None, "data", None, None),
-            P(None, "data", None, None),
-            P(None, "data", None, None),
-        ),
+        in_specs=(params_in_specs, *batch_specs),
         out_specs=(grad_out_specs, P()),
-    )(params_compute, input_ids, targets, donor_embeds, engram_23, engram_2)
+    )(params_compute, *batch_args)
 
     sq_norm = sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(grads_sharded))
     grad_norm = jnp.sqrt(sq_norm + 1e-30)
@@ -1796,18 +1757,34 @@ def make_loom_train_step(
     new_params = optax.apply_updates(params_fp32, updates)
     return step + 1, new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm}
 
+  if use_donor_inputs:
+    def _step(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23):
+      return _run_step(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23)
+
+    in_shardings = (
+        step_sharding,
+        param_shardings,
+        opt_shardings,
+        batch_sharding,
+        batch_sharding,
+        donor_sharding,
+        donor_sharding,
+    )
+  else:
+    def _step(step, params_fp32, opt_state, input_ids, targets):
+      return _run_step(step, params_fp32, opt_state, input_ids, targets)
+
+    in_shardings = (
+        step_sharding,
+        param_shardings,
+        opt_shardings,
+        batch_sharding,
+        batch_sharding,
+    )
+
   return jax.jit(
-      _step_donor,
-      in_shardings=(
-          step_sharding,
-          param_shardings,
-          opt_shardings,
-          batch_sharding,
-          batch_sharding,
-          donor_sharding,
-          donor_sharding,
-          donor_sharding,
-      ),
+      _step,
+      in_shardings=in_shardings,
       out_shardings=(step_sharding, param_shardings, opt_shardings, replicated),
       donate_argnums=(1, 2),
   )

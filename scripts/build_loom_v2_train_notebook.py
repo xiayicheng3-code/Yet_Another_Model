@@ -3,12 +3,13 @@
 Designed to pair seamlessly with `notebooks/yam_loom_v2_cpu_prep_kaggle.ipynb`:
   - Default architecture: 2-pass vertically looped `small_150m`
     (`trunk_block_schedule = (0, 1, 2, 1, 2)` -> 12 physical / 18 effective layers,
-    ~65.5M non-embed params, `V_out = 16,384` pruned Qwen4 `lm_head`, `fused_full` FFN->M,
-    `loom_d_k = 32`, Mamba-3 MIMO `P=128`, M -> TPA-KV, Layer-2 two-branch External Engram).
+    ~79.5M non-embed backbone / ~96.3M total incl. untied `V_out = 16,384` `lm_head` & `embed`,
+    `fused_full` FFN->M, `loom_d_k = 32`, Mamba-3 MIMO `P=128`, M -> TPA-KV,
+    Layer-2 two-branch External Engram).
   - Auto-discovers one or more `qwen4_donor_manifest.json` files under `/kaggle/input`
     (supporting both single-dataset and split weights + pre-tokenized `.bin` datasets).
-  - Keeps frozen Qwen4 INT4 Engram (~10.56 GB) and FP16 `embed_tokens` (~1.02 GB) strictly
-    mmapped in CPU host RAM (0 GiB TPU HBM!), streamed via a dedicated background CPU
+  - Keeps frozen Qwen4 grouped-NF4 Engram (~10.13 GiB) and FP16 `embed_tokens` (~0.95 GiB)
+    strictly in CPU host RAM (0 GiB TPU HBM!), streamed via a multi-threaded background CPU
     prefetcher (`LoomDonorPrefetchLoader`) overlapped with TPU v5e-8 execution.
   - Full multi-session safety stack: `.jax_cache` restore, weekly TPU quota guard,
     `LoomYAMConfig`-safe Orbax auto-resume, SVD `lm_head` warm-start, held-out val eval,
@@ -80,11 +81,12 @@ CELL_01_HYPERPARAMS = '''\
 # lm_head, `fused_full` FFN -> M, native weight sharing over trunk blocks 1 & 2):
 #   - Physical layers  : 12 (Blocks 0, 1, 2 in trunk + Block 3 parallel Coda)
 #   - Effective layers : 18 via `TRUNK_BLOCK_SCHEDULE = (0, 1, 2, 1, 2)`
-#   - Non-embed params : ~65.5M -> Chinchilla ~1.31B tokens (~5,000 steps @ 262k tok/step, ~5.2h on v5e-8!)
-#   - Frozen Qwen4 INT4 Engram (~10.56 GB) + FP16 embed_tokens (~1.02 GB) stay in CPU host RAM (0 GiB HBM!)
+#   - Parameters       : ~79.5M non-embed backbone (~96.3M total incl. untied 16k embed & lm_head)
+#                        -> Chinchilla ~1.59B tokens (6,000 steps @ 262k tok/step = 1.57B tok!)
+#   - Frozen Qwen4 NF4 (g=32) Engram (~10.13 GiB) + FP16 embed_tokens (~0.95 GiB) stay in CPU host RAM (0 GiB HBM!)
 
 # Preset:
-#   "small_150m" -> 2-pass looped 12->18L (~65.5M non-embed; ~5-8h Chinchilla+ run on TPU v5e-8)
+#   "small_150m" -> 2-pass looped 12->18L (~79.5M non-embed / ~96.3M total; ~6,000-step Chinchilla run on v5e-8)
 #   "full_400m"  -> 24L unlooped (~380M non-embed; multi-session TPU v5e-8)
 #   "tiny"       -> ~0.8M 2-pass looped (<15s CPU/GPU/TPU smoke check)
 #   "custom"     -> uses raw values below untouched
@@ -137,7 +139,7 @@ KV_HOP_GAMMA = 1.0
 USE_EXTERNAL_ENGRAM = True      # Layer-2 two-branch [2+3-gram] + [2-gram] noise-aware gate
 EXTERNAL_ENGRAM_LAYER = 2
 EXTERNAL_ENGRAM_DIM_23 = 2048   # 16 heads x 128 (auto-synced if donor manifest mounted)
-EXTERNAL_ENGRAM_DIM_2 = 1024    # 8 bigram heads x 128 (auto-synced if donor manifest mounted)
+EXTERNAL_ENGRAM_DIM_2 = 1024    # 8 bigram heads x 128 (auto-synced; sliced on TPU from engram_23!)
 EXTERNAL_ENGRAM_M_WRITES = 4
 EXTERNAL_ENGRAM_CONV_KERNEL = 4
 DONOR_EMBED_DIM = 2048          # Zero-init residual adapter from CPU-gathered donor embed_tokens (0 if no donor)
@@ -149,7 +151,7 @@ DTYPE = "auto"
 
 # --- 2. Training & Optimizer (Muon + AdamW) ---
 # On TPU v5e-8 (8 chips): B/dev=8 x accum=2 = 128 seqs/step = 262,144 tok/step
-#   5,000 steps = 1.31B tok (~5.2h) | 6,000 steps = 1.57B tok (~6.2h) | 7,600 steps = 2.0B tok (~7.9h)
+#   5,000 steps = 1.31B tok | 6,000 steps = 1.57B tok (~Chinchilla for 79.5M backbone) | 7,600 steps = 2.0B tok
 BATCH_PER_DEV = 8
 GRAD_ACCUM = 2
 TOTAL_STEPS = 6_000
@@ -182,8 +184,9 @@ PRELOAD_DONOR_TO_RAM = "auto"   # "auto" copies ~11 GiB Engram+Embed from /kaggl
 #   "mix"          -> live HF streaming + parallel two-pass OverTokenizer inside background CPU prefetcher
 #   "synthetic"    -> zero-network synthetic tokens (benchmark / smoke check)
 DATA_MODE = "auto"
-PREFETCH_BATCHES = 4            # Background CPU queue depth (overlaps disk/stream + INT4 dequant with TPU!)
+PREFETCH_BATCHES = 4            # Background CPU queue depth (overlaps disk/stream + 4-bit dequant with TPU!)
 OVERTOK_WORKERS = 4             # Thread workers for parallel OverTokenizer in live "mix" mode
+GATHER_WORKERS = 0              # Thread workers for CPU donor/Engram gather+dequant (0 = auto: min(max(OVERTOK_WORKERS, 8), cpu_count))
 ENABLE_WSD_STAGE2_MIX = True
 HF_TOKEN = None
 
@@ -225,7 +228,10 @@ GEN_MAX_NEW_TOKENS = 32
 AUTO_INSTALL_DEPS = True
 
 # Apply scaling-ladder preset overrides
+_VALID_PRESETS = ("tiny", "small_150m", "full_400m", "custom")
 _active_preset = "tiny" if QUICK_TINY_TEST else MODEL_PRESET
+if _active_preset not in _VALID_PRESETS:
+  raise ValueError(f"Unknown MODEL_PRESET={_active_preset!r}; expected one of {_VALID_PRESETS}")
 if _active_preset == "tiny":
   VOCAB_SIZE = 320
   SEQ_LEN = 32
@@ -255,6 +261,7 @@ if _active_preset == "tiny":
   DECAY_STEPS = 1
   PREFETCH_BATCHES = 2
   OVERTOK_WORKERS = 1
+  GATHER_WORKERS = 1
   LOG_EVERY = 1
   EVAL_EVERY = 2
   EVAL_STEPS = 2
@@ -430,6 +437,19 @@ class DonorArtifactBundle:
     self.pretok_train: dict[str, Any] | None = None
     self.pretok_val: dict[str, Any] | None = None
 
+    _cpu_n = os.cpu_count() or 8
+    self.gather_workers: int = (
+        int(GATHER_WORKERS)
+        if int(GATHER_WORKERS) > 0
+        else min(max(int(OVERTOK_WORKERS), 8), _cpu_n)
+    )
+    self._gather_pool: ThreadPoolExecutor | None = None
+
+  def close(self) -> None:
+    if self._gather_pool is not None:
+      self._gather_pool.shutdown(wait=False)
+      self._gather_pool = None
+
   @classmethod
   def discover(cls, search_dirs: Sequence[str | Path], max_depth: int = 4) -> "DonorArtifactBundle":
     """Scan `search_dirs` for one or more `qwen4_donor_manifest.json` files and merge them."""
@@ -509,7 +529,7 @@ class DonorArtifactBundle:
           bundle.lm_head_init_shape = tuple(int(x) for x in lm_meta["shape"])
 
       # Mmap or sequentially preload 4-bit Engram table + scales (0 GiB TPU HBM!)
-      eg_meta = data.get("engram_int4")
+      eg_meta = data.get("engram_4bit") or data.get("engram_int4")
       if bundle.engram_packed_mm is None and isinstance(eg_meta, dict) and eg_meta.get("packed_file"):
         pk_path = base_dir / eg_meta["packed_file"]
         sc_path = base_dir / eg_meta["scales_file"]
@@ -552,6 +572,13 @@ class DonorArtifactBundle:
           ):
             bundle.pretok_val = va
 
+    if bundle.donor_embed_mm is not None and bundle.donor_vocab_size is not None:
+      if bundle.donor_embed_mm.shape[0] < bundle.donor_vocab_size:
+        raise ValueError(
+            f"donor_embed_fp16 rows ({bundle.donor_embed_mm.shape[0]:,d}) < donor_vocab_size "
+            f"({bundle.donor_vocab_size:,d}) — mismatched donor artifacts!"
+        )
+
     return bundle
 
   @property
@@ -577,17 +604,38 @@ class DonorArtifactBundle:
       u0: np.ndarray,
       want_donor_embed: bool,
       want_engram: bool,
-  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """CPU-gather `(donor_embeds, engram_23, engram_2)` in float16 for a batch of `(u2, u1, u0)`."""
-    lead = u0.shape
-    if want_donor_embed and self.has_donor_embed:
-      assert self.donor_embed_mm is not None
-      idx_safe = np.clip(u0, 0, self.donor_embed_mm.shape[0] - 1)
-      donor_emb = np.asarray(self.donor_embed_mm[idx_safe], dtype=np.float16)
-    else:
-      donor_emb = np.zeros(lead + (1,), dtype=np.float16)
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Multi-threaded CPU gather of `(donor_embeds, engram_23)` in float16.
 
-    if want_engram and self.has_engram:
+    Bigram `engram_2` is bit-identical to `engram_23[..., :engram_dim_2]` and is
+    sliced on-device inside `LoomYAMModel.__call__` (saves ~3 GiB host RAM & 20% H2D traffic).
+    """
+    lead = u0.shape
+    do_de = bool(want_donor_embed and self.has_donor_embed)
+    do_eg = bool(want_engram and self.has_engram)
+    if not do_de and not do_eg:
+      return np.zeros(lead + (1,), dtype=np.float16), np.zeros(lead + (1,), dtype=np.float16)
+
+    u0_f = np.asarray(u0, dtype=np.int64).reshape(-1)
+    u1_f = np.asarray(u1, dtype=np.int64).reshape(-1)
+    u2_f = np.asarray(u2, dtype=np.int64).reshape(-1)
+    n_tok = int(u0_f.shape[0])
+
+    donor_emb_f = (
+        np.empty((n_tok, self.donor_embed_dim), dtype=np.float16)
+        if do_de
+        else np.zeros((n_tok, 1), dtype=np.float16)
+    )
+    e23_f = (
+        np.empty((n_tok, self.engram_dim_23), dtype=np.float16)
+        if do_eg
+        else np.zeros((n_tok, 1), dtype=np.float16)
+    )
+
+    if do_de:
+      assert self.donor_embed_mm is not None
+      max_emb_id = self.donor_embed_mm.shape[0] - 1
+    if do_eg:
       assert (
           self.engram_packed_mm is not None
           and self.engram_scales_mm is not None
@@ -595,35 +643,50 @@ class DonorArtifactBundle:
           and self.engram_head_vocabs is not None
           and self.engram_head_offsets is not None
       )
-      rows = compute_qwen4_ple_rows(
-          u2,
-          u1,
-          u0,
-          multipliers=self.engram_multipliers,
-          head_vocabs=self.engram_head_vocabs,
-          head_offsets=self.engram_head_offsets,
-          heads_per_ngram=self.engram_heads_per_ngram,
-      )  # [..., n_heads]
-      vals = gather_dequant_4bit_rows(
-          self.engram_packed_mm,
-          self.engram_scales_mm,
-          rows,
-          quant_format=self.engram_quant_format,
-          group_size=self.engram_group_size,
-          out_dtype=np.float16,
-      )  # [..., n_heads, head_dim]
-      e23 = vals.reshape(lead + (self.engram_dim_23,))
-      e2 = vals[..., : self.engram_heads_per_ngram, :].reshape(lead + (self.engram_dim_2,))
-    else:
-      e23 = np.zeros(lead + (1,), dtype=np.float16)
-      e2 = np.zeros(lead + (1,), dtype=np.float16)
 
-    return donor_emb, e23, e2
+    def _fill_slice(bounds: tuple[int, int]) -> None:
+      s0, s1 = bounds
+      if do_de:
+        idx_s = np.clip(u0_f[s0:s1], 0, max_emb_id)
+        donor_emb_f[s0:s1] = self.donor_embed_mm[idx_s]
+      if do_eg:
+        rows_s = compute_qwen4_ple_rows(
+            u2_f[s0:s1],
+            u1_f[s0:s1],
+            u0_f[s0:s1],
+            multipliers=self.engram_multipliers,
+            head_vocabs=self.engram_head_vocabs,
+            head_offsets=self.engram_head_offsets,
+            heads_per_ngram=self.engram_heads_per_ngram,
+        )
+        vals_s = gather_dequant_4bit_rows(
+            self.engram_packed_mm,
+            self.engram_scales_mm,
+            rows_s,
+            quant_format=self.engram_quant_format,
+            group_size=self.engram_group_size,
+            out_dtype=np.float16,
+        )
+        e23_f[s0:s1] = vals_s.reshape(s1 - s0, self.engram_dim_23)
+
+    n_workers = self.gather_workers
+    if n_workers > 1 and n_tok >= 4096:
+      if self._gather_pool is None:
+        self._gather_pool = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="loom-gather")
+      chunk = (n_tok + n_workers - 1) // n_workers
+      slices = [(i, min(i + chunk, n_tok)) for i in range(0, n_tok, chunk)]
+      list(self._gather_pool.map(_fill_slice, slices))
+    else:
+      _fill_slice((0, n_tok))
+
+    donor_emb = donor_emb_f.reshape(lead + (self.donor_embed_dim if do_de else 1,))
+    e23 = e23_f.reshape(lead + (self.engram_dim_23 if do_eg else 1,))
+    return donor_emb, e23
 
   def summary(self) -> str:
     if not self.manifests:
       return "No donor manifest mounted (falling back to trainable embeddings + zero Engram)"
-    parts = [f"manifests={len(self.manifests)}"]
+    parts = [f"manifests={len(self.manifests)}", f"gather_workers={self.gather_workers}"]
     if self.over_tok is not None:
       parts.append(f"OverTokenizer({self.over_tok.small_bpe.vocab_size:,d}->{self.over_tok.donor_bpe.vocab_size:,d})")
     if self.has_engram:
@@ -898,10 +961,11 @@ class _SyntheticLoomSampler:
 
 
 class LoomDonorPrefetchLoader:
-  """Dedicated background CPU thread prefetching `(x, y, donor_embeds, engram_23, engram_2)`.
+  """Dedicated background CPU thread prefetching `(x, y, donor_embeds, engram_23)`.
 
   Completely hides `.bin` reads, live HF streaming + parallel OverTokenizer, Qwen4 PLE row
-  hashing, INT4 Engram gather/dequantization, and FP16 donor_embed gathers behind TPU steps!
+  hashing, multi-threaded 4-bit Engram gather/dequantization, and FP16 donor_embed gathers
+  behind TPU steps! Bigram `engram_2` is sliced from `engram_23` directly on device.
   """
 
   def __init__(
@@ -947,10 +1011,10 @@ class LoomDonorPrefetchLoader:
     u2 = u2.reshape(self.grad_accum, self.global_batch, seq_len)
     u1 = u1.reshape(self.grad_accum, self.global_batch, seq_len)
     u0 = u0.reshape(self.grad_accum, self.global_batch, seq_len)
-    de, e23, e2 = self.donor.gather_donor_tensors(
+    de, e23 = self.donor.gather_donor_tensors(
         u2, u1, u0, want_donor_embed=self.want_donor_embed, want_engram=self.want_engram
     )
-    return (x, y, de, e23, e2)
+    return (x, y, de, e23)
 
   def _worker(self) -> None:
     try:
@@ -1176,20 +1240,20 @@ def make_loom_eval_step(
         out_shardings=replicated,
     )
 
-  def _eval_donor(params_fp32, xb, yb, deb, e23b, e2b):
+  def _eval_donor(params_fp32, xb, yb, deb, e23b):
     p_comp = jax.tree.map(
         lambda x: jax.lax.with_sharding_constraint(
             x.astype(jnp.float32 if x.size <= 65_536 else cfg.dtype), replicated
         ),
         params_fp32,
     )
-    def _local(p, x_l, y_l, de_l, e23_l, e2_l):
+    def _local(p, x_l, y_l, de_l, e23_l):
       loss = model.apply(
           {"params": p},
           x_l,
           targets=y_l,
           engram_23=e23_l if cfg.use_external_engram else None,
-          engram_2=e2_l if cfg.use_external_engram else None,
+          engram_2=None,
           donor_embeds=de_l if cfg.donor_embed_dim > 0 else None,
       )
       return jax.lax.pmean(loss, "data") if mesh.size > 1 else loss
@@ -1202,10 +1266,9 @@ def make_loom_eval_step(
             P("data", None),
             P("data", None, None),
             P("data", None, None),
-            P("data", None, None),
         ),
         out_specs=P(),
-    )(p_comp, xb, yb, deb, e23b, e2b)
+    )(p_comp, xb, yb, deb, e23b)
 
   return jax.jit(
       _eval_donor,
@@ -1213,7 +1276,6 @@ def make_loom_eval_step(
           param_shardings,
           eval_batch_sharding,
           eval_batch_sharding,
-          eval_donor_sharding,
           eval_donor_sharding,
           eval_donor_sharding,
       ),
@@ -1281,7 +1343,7 @@ else:
             flush=True,
         )
       if _use_donor_inputs:
-        x_np, y_np, de_np, e23_np, e2_np = batch
+        x_np, y_np, de_np, e23_np = batch
         step, params, opt_state, metrics = train_step(
             step,
             params,
@@ -1290,7 +1352,6 @@ else:
             jax.device_put(y_np, batch_sharding),
             jax.device_put(de_np, donor_sharding),
             jax.device_put(e23_np, donor_sharding),
-            jax.device_put(e2_np, donor_sharding),
         )
       else:
         x_np, y_np = batch
@@ -1338,7 +1399,7 @@ else:
         for _ in range(EVAL_STEPS):
           vx, vy, vu2, vu1, vu0 = val_sampler.sample_windows(global_batch)
           if _use_donor_inputs:
-            vde, ve23, ve2 = donor_bundle.gather_donor_tensors(
+            vde, ve23 = donor_bundle.gather_donor_tensors(
                 vu2, vu1, vu0, want_donor_embed=model_cfg.donor_embed_dim > 0, want_engram=model_cfg.use_external_engram
             )
             vl = eval_step(
@@ -1347,7 +1408,6 @@ else:
                 jax.device_put(vy, eval_batch_sharding),
                 jax.device_put(vde, eval_donor_sharding),
                 jax.device_put(ve23, eval_donor_sharding),
-                jax.device_put(ve2, eval_donor_sharding),
             )
           else:
             vl = eval_step(
@@ -1493,13 +1553,13 @@ if RUN_GEN_SANITY_CHECK:
   _gen_model = LoomYAMModel(_gen_cfg)
 
   @jax.jit
-  def _forward_logits(p, ids, de, e23, e2):
+  def _forward_logits(p, ids, de, e23):
     return _gen_model.apply(
         {"params": p},
         ids,
         targets=None,
         engram_23=e23 if _gen_cfg.use_external_engram else None,
-        engram_2=e2 if _gen_cfg.use_external_engram else None,
+        engram_2=None,
         donor_embeds=de if _gen_cfg.donor_embed_dim > 0 else None,
     )
 
@@ -1518,8 +1578,8 @@ if RUN_GEN_SANITY_CHECK:
     else:
       _s_ids = [b % model_cfg.vocab_size for b in _prompt.encode("utf-8")][:_max_prompt]
       _u0_l = list(_s_ids)
-      _u1_l = [0] + _u0_l[:-1]
-      _u2_l = [0, 0] + _u0_l[:-2]
+      _u1_l = ([0] + _u0_l[:-1])[:len(_u0_l)]
+      _u2_l = ([0, 0] + _u0_l[:-2])[:len(_u0_l)]
       _st = None
 
     if not _s_ids:
@@ -1534,7 +1594,7 @@ if RUN_GEN_SANITY_CHECK:
       u1_np = np.asarray(_u1_l + [0] * pad_n, dtype=np.int32)[None, :]
       u2_np = np.asarray(_u2_l + [0] * pad_n, dtype=np.int32)[None, :]
       if _use_donor_inputs:
-        de_np, e23_np, e2_np = donor_bundle.gather_donor_tensors(
+        de_np, e23_np = donor_bundle.gather_donor_tensors(
             u2_np,
             u1_np,
             u0_np,
@@ -1544,14 +1604,12 @@ if RUN_GEN_SANITY_CHECK:
       else:
         de_np = np.zeros((1, _gen_seq_len, max(1, _gen_cfg.donor_embed_dim)), dtype=np.float16)
         e23_np = np.zeros((1, _gen_seq_len, _gen_cfg.external_engram_dim_23), dtype=np.float16)
-        e2_np = np.zeros((1, _gen_seq_len, _gen_cfg.external_engram_dim_2), dtype=np.float16)
 
       logits = _forward_logits(
           _params_gen,
           jnp.asarray(ids_np),
           jnp.asarray(de_np),
           jnp.asarray(e23_np),
-          jnp.asarray(e2_np),
       )
       next_id = int(jnp.argmax(logits[0, cur_len - 1, :]))
       _s_ids.append(next_id)
@@ -1572,6 +1630,8 @@ if RUN_GEN_SANITY_CHECK:
     )
     generated_samples.append({"prompt": _prompt, "token_ids": _s_ids, "text": _decoded})
     print(f"\\n[gen] Prompt: {_prompt!r}\\n[gen] Output: {_decoded!r}", flush=True)
+
+donor_bundle.close()
 '''
 
 
@@ -1595,12 +1655,15 @@ def build_loom_v2_train_notebook() -> dict:
           "## Loom-YAM v2 — 2-Pass Vertically Looped Kaggle TPU v5e-8 Training Notebook\n\n"
           "Self-contained JAX/Flax training notebook for **2-Pass Vertically Looped Loom-YAM v2** "
           "(`small_150m`, `TRUNK_BLOCK_SCHEDULE = (0, 1, 2, 1, 2)` → **12 physical / 18 effective layers**, "
-          "`~65.5M` non-embed, pruned `V_out = 16,384` `lm_head`, `fused_full` FFN → M, `loom_d_k = 32`):\n"
+          "`~79.5M` non-embed backbone / `~96.3M` total incl. untied `V_out = 16,384` `lm_head` & `embed`, "
+          "`fused_full` FFN → M, `loom_d_k = 32`):\n"
           "1. **Zero-Config Donor Handoff**: Attach the Kaggle Dataset(s) created by "
           "`yam_loom_v2_cpu_prep_kaggle.ipynb` under `/kaggle/input/`; Cell 10 auto-discovers "
-          "`qwen4_donor_manifest.json` and mmaps INT4 Engram + FP16 `embed_tokens` in **CPU host RAM (0 GiB HBM)**.\n"
-          "2. **Background CPU Prefetcher**: `LoomDonorPrefetchLoader` overlaps `.bin` / live HF streaming + "
-          "parallel Over-Tokenization + bit-exact Qwen4 PLE row hashing + INT4 dequantization with TPU steps.\n"
+          "`qwen4_donor_manifest.json` and loads grouped-NF4 Engram (`~10.13 GiB`) + FP16 `embed_tokens` "
+          "in **CPU host RAM (0 GiB HBM)**.\n"
+          "2. **Multi-Threaded Background CPU Prefetcher**: `LoomDonorPrefetchLoader` overlaps `.bin` / live HF "
+          "streaming + parallel Over-Tokenization + bit-exact Qwen4 PLE row hashing + multi-threaded 4-bit "
+          "dequantization with TPU steps (and slices bigram `engram_2` on device to avoid duplicate H2D traffic).\n"
           "3. **Full Multi-Session Safety**: `.jax_cache` persistence, weekly TPU quota guard, "
           "`LoomYAMConfig`-safe Orbax auto-resume, SVD `lm_head` warm-start, val eval, plots & greedy generation.",
           "cell-01b-overview",

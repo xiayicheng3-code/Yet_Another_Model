@@ -4,10 +4,10 @@ Runs on a FREE Kaggle CPU session (0 TPU / 0 GPU quota used!) to prepare and pac
 all frozen Qwen4-35B-A3B donor artifacts for the TPU v5e-8 Loom-YAM v2 Training Notebook:
   1. Pruned lossless V_out = 16,384 BPE output subset (`qwen4_subset_16k.json`) + full
      donor tokenizer (`donor_tokenizer.json`) for two-pass Over-Tokenization.
-  2. Symmetric per-row INT4-quantized Layer-2 Qwen4 PLE/Engram table (~10.56 GB total:
-     `engram_int4.bin` uint8[N, 64] + `engram_scales.npy` float16[N]), streamed one
-     safetensors shard at a time so disk stays well under Kaggle's 20 GiB cap.
-  3. FP16 donor `embed_tokens` (~1.02 GB: `donor_embed_fp16.npy` float16[248320, 2048])
+  2. Grouped 4-bit NF4 (g=32) + 1-byte UE5M3 scales Layer-2 Qwen4 PLE/Engram table
+     (~10.13 GiB total: `engram_int4.bin` uint8[N, 64] + `engram_scales.npy` uint8[N, 4]),
+     streamed one safetensors shard at a time so disk stays well under Kaggle's 20 GiB cap.
+  3. FP16 donor `embed_tokens` (~0.95 GiB: `donor_embed_fp16.npy` float16[248320, 2048])
      + optional SVD-512 warm-start for the pruned 16k `lm_head` (`lm_head_init_16k.npy`).
   4. Optional parallel two-pass pre-tokenization of a web/code/math corpus into flat
      memmapped `.bin` files (`small_ids` uint16 + `donor_u0/u1/u2` int32) for zero-overhead
@@ -386,6 +386,8 @@ def _download_donor_tokenizer_json(repo_id: str, out_json: Path, tmp_dir: Path, 
   """Download HF `tokenizer.json` (trying root, `tokenizer-compat/`, or `vocab.json`+`merges.txt`)."""
   from huggingface_hub import hf_hub_download
 
+  last_err: Exception | None = None
+
   # 1. Try standard `tokenizer.json` and Qwen4's `tokenizer-compat/tokenizer.json`
   for rel in ("tokenizer.json", "tokenizer-compat/tokenizer.json"):
     try:
@@ -405,7 +407,8 @@ def _download_donor_tokenizer_json(repo_id: str, out_json: Path, tmp_dir: Path, 
       out_json.write_text(json.dumps(payload), encoding="utf-8")
       print(f"Downloaded donor tokenizer from {repo_id}/{rel}", flush=True)
       return out_json
-    except Exception:
+    except Exception as exc:
+      last_err = exc
       continue
 
   # 2. Fallback: assemble standard HF tokenizer.json from vocab.json + merges.txt
@@ -446,11 +449,13 @@ def _download_donor_tokenizer_json(repo_id: str, out_json: Path, tmp_dir: Path, 
       out_json.write_text(json.dumps(payload), encoding="utf-8")
       print(f"Assembled donor_tokenizer.json from {repo_id}/{prefix}(vocab.json + merges.txt)", flush=True)
       return out_json
-    except Exception:
+    except Exception as exc:
+      last_err = exc
       continue
 
   raise FileNotFoundError(
-      f"Could not find tokenizer.json, tokenizer-compat/tokenizer.json, or vocab.json+merges.txt in {repo_id}"
+      f"Could not find tokenizer.json, tokenizer-compat/tokenizer.json, or vocab.json+merges.txt in {repo_id} "
+      f"(last error: {last_err!r})"
   )
 
 
@@ -518,7 +523,11 @@ CELL_05_EXTRACT_WEIGHTS = '''\
 # =============================================================================
 # CELL 5: Stream Qwen4 Shards -> INT4 Engram + FP16 Embeds + SVD lm_head Init
 # =============================================================================
-def _dequant_fp8_tensor(w_f32: np.ndarray, scale_inv: np.ndarray | None) -> np.ndarray:
+def _dequant_fp8_tensor(
+    w_f32: np.ndarray,
+    scale_inv: np.ndarray | None,
+    block_size: tuple[int, int] | None = None,
+) -> np.ndarray:
   """Apply scalar, per-row, or 2D blockwise FP8 scale (`weight_scale` / `weight_scale_inv`) to `w_f32`."""
   if scale_inv is None:
     return w_f32
@@ -528,8 +537,11 @@ def _dequant_fp8_tensor(w_f32: np.ndarray, scale_inv: np.ndarray | None) -> np.n
   if sc.ndim == 1 and sc.shape[0] == w_f32.shape[0]:
     return w_f32 * sc[:, None]
   if sc.ndim == 2 and w_f32.ndim == 2:
-    r_rep = max(1, (w_f32.shape[0] + sc.shape[0] - 1) // sc.shape[0])
-    c_rep = max(1, (w_f32.shape[1] + sc.shape[1] - 1) // sc.shape[1])
+    if block_size is not None and len(block_size) == 2 and block_size[0] > 0 and block_size[1] > 0:
+      r_rep, c_rep = int(block_size[0]), int(block_size[1])
+    else:
+      r_rep = max(1, (w_f32.shape[0] + sc.shape[0] - 1) // sc.shape[0])
+      c_rep = max(1, (w_f32.shape[1] + sc.shape[1] - 1) // sc.shape[1])
     sc_full = np.repeat(np.repeat(sc, r_rep, axis=0), c_rep, axis=1)[: w_f32.shape[0], : w_f32.shape[1]]
     return w_f32 * sc_full
   return w_f32 * sc
@@ -541,6 +553,7 @@ def _load_tensor_f32_from_handle(
     available_keys: set[str],
     use_torch: bool,
     global_fp8_scale: float | None = None,
+    fp8_block_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
   """Read a tensor from an open safetensors handle (BF16/FP8/FP16/FP32 -> float32 numpy)."""
   t = handle.get_tensor(key)
@@ -552,7 +565,7 @@ def _load_tensor_f32_from_handle(
     if cand in available_keys and cand != key:
       sc_t = handle.get_tensor(cand)
       sc_arr = sc_t.float().cpu().numpy() if use_torch else np.asarray(sc_t, dtype=np.float32)
-      arr = _dequant_fp8_tensor(arr, sc_arr)
+      arr = _dequant_fp8_tensor(arr, sc_arr, block_size=fp8_block_size)
       scaled = True
       break
   if not scaled and is_fp8 and global_fp8_scale is not None:
@@ -715,6 +728,10 @@ else:
       if not (EXTRACT_QWEN4_ENGRAM_INT4 and _sf in _ple_by_file):
         _embed_lm_shards.setdefault(_sf, []).append(_meta_k)
 
+  _qcfg = _donor_config.get("quantization_config") or _donor_config.get("text_config", {}).get("quantization_config") or {}
+  _raw_bs = _qcfg.get("weight_block_size")
+  _fp8_block_size = (int(_raw_bs[0]), int(_raw_bs[1])) if isinstance(_raw_bs, (list, tuple)) and len(_raw_bs) == 2 else None
+
   _ckpt_mult = None
   _ckpt_hvoc = None
   _ckpt_hoff = None
@@ -728,7 +745,7 @@ else:
       with safe_open(_local_shard, framework=_ST_FW, device="cpu") as _f:
         _avail = set(_f.keys())
         if EXTRACT_QWEN4_EMBED and _embed_key in _keys_in_shard:
-          _emb_f32 = _load_tensor_f32_from_handle(_f, _embed_key, _avail, _USE_TORCH)
+          _emb_f32 = _load_tensor_f32_from_handle(_f, _embed_key, _avail, _USE_TORCH, fp8_block_size=_fp8_block_size)
           _emb_fp16 = _emb_f32.astype(np.float16)
           np.save(OUT_PATH / "donor_embed_fp16.npy", _emb_fp16)
           donor_embed_meta = {
@@ -741,7 +758,7 @@ else:
         if COMPUTE_SVD_LM_HEAD_DIM > 0:
           _target_lm = _lm_head_key or _embed_key
           if _target_lm in _keys_in_shard:
-            _lm_f32 = _load_tensor_f32_from_handle(_f, _target_lm, _avail, _USE_TORCH)
+            _lm_f32 = _load_tensor_f32_from_handle(_f, _target_lm, _avail, _USE_TORCH, fp8_block_size=_fp8_block_size)
             _lm_init = _compute_svd_lm_head_init(_lm_f32, over_tok.small_to_donor, COMPUTE_SVD_LM_HEAD_DIM)
             np.save(OUT_PATH / "lm_head_init_16k.npy", _lm_init)
             lm_head_init_meta = {
@@ -758,7 +775,7 @@ else:
         if _hoff_key and _hoff_key in _keys_in_shard:
           _ckpt_hoff = _load_tensor_i64_from_handle(_f, _hoff_key, _USE_TORCH)
         if _ple_global_scale_key and _ple_global_scale_key in _keys_in_shard:
-          _sc_arr = _load_tensor_f32_from_handle(_f, _ple_global_scale_key, _avail, _USE_TORCH)
+          _sc_arr = _load_tensor_f32_from_handle(_f, _ple_global_scale_key, _avail, _USE_TORCH, fp8_block_size=_fp8_block_size)
           _ple_global_scale = float(_sc_arr.reshape(-1)[0])
           print(f"  Loaded global FP8 PLE scale = {_ple_global_scale:.8f}", flush=True)
     finally:
@@ -766,9 +783,11 @@ else:
         os.remove(_local_shard)
       gc.collect()
 
-  # 3. Stream PLE/Engram shards one shard file at a time -> symmetric per-row INT4
+  # 3. Stream PLE/Engram shards one shard file at a time -> grouped 4-bit (default: NF4 g=32 + UE5M3)
   if EXTRACT_QWEN4_ENGRAM_INT4 and _ple_all_keys:
-    # Process the file containing `_ple_global_scale_key` FIRST so every FP8 shard gets scaled!
+    # Process the file containing `_ple_global_scale_key` FIRST so every FP8 shard gets scaled,
+    # while buffering out-of-order shards in `_deferred` so disk writes happen in strict shard order
+    # `0..N-1` with a running `_row_cursor` (safe for ragged / unequal shard row counts!).
     _ple_file_order = list(_ple_by_file.keys())
     if _ple_global_scale_key and _ple_global_scale_key in _weight_map:
       _scale_file = _weight_map[_ple_global_scale_key]
@@ -776,78 +795,82 @@ else:
         _ple_file_order.remove(_scale_file)
         _ple_file_order.insert(0, _scale_file)
 
-    _mm_packed = None
-    _scales_all = None
-    _rows_per_shard = None
-    _ple_head_dim = None
-    _total_rows = None
+    _ple_head_dim: int | None = None
+    _eff_group: int | None = None
+    _next_ord = 0
+    _row_cursor = 0
+    _deferred: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    _scales_chunks: list[np.ndarray] = []
     _shards_done = 0
     _t_ple0 = time.perf_counter()
 
-    for _file_idx, _shard_file in enumerate(_ple_file_order, start=1):
-      _ord_keys = _ple_by_file[_shard_file]
-      _local_shard = hf_hub_download(DONOR_REPO, _shard_file, token=HF_TOKEN, local_dir=str(TMP_PATH))
-      try:
-        with safe_open(_local_shard, framework=_ST_FW, device="cpu") as _f:
-          _avail = set(_f.keys())
-          if _ple_global_scale is None and _ple_global_scale_key and _ple_global_scale_key in _avail:
-            _sc_arr = _load_tensor_f32_from_handle(_f, _ple_global_scale_key, _avail, _USE_TORCH)
-            _ple_global_scale = float(_sc_arr.reshape(-1)[0])
-            print(f"  [PLE] Loaded global FP8 scale = {_ple_global_scale:.8f} from {_shard_file}", flush=True)
-          if _ckpt_mult is None and _mult_key and _mult_key in _avail:
-            _ckpt_mult = _load_tensor_i64_from_handle(_f, _mult_key, _USE_TORCH)
-          if _ckpt_hvoc is None and _hvoc_key and _hvoc_key in _avail:
-            _ckpt_hvoc = _load_tensor_i64_from_handle(_f, _hvoc_key, _USE_TORCH)
-          if _ckpt_hoff is None and _hoff_key and _hoff_key in _avail:
-            _ckpt_hoff = _load_tensor_i64_from_handle(_f, _hoff_key, _USE_TORCH)
+    with open(OUT_PATH / "engram_int4.bin", "wb") as _f_bin:
+      for _file_idx, _shard_file in enumerate(_ple_file_order, start=1):
+        _ord_keys = _ple_by_file[_shard_file]
+        _local_shard = hf_hub_download(DONOR_REPO, _shard_file, token=HF_TOKEN, local_dir=str(TMP_PATH))
+        try:
+          with safe_open(_local_shard, framework=_ST_FW, device="cpu") as _f:
+            _avail = set(_f.keys())
+            if _ple_global_scale is None and _ple_global_scale_key and _ple_global_scale_key in _avail:
+              _sc_arr = _load_tensor_f32_from_handle(_f, _ple_global_scale_key, _avail, _USE_TORCH, fp8_block_size=_fp8_block_size)
+              _ple_global_scale = float(_sc_arr.reshape(-1)[0])
+              print(f"  [PLE] Loaded global FP8 scale = {_ple_global_scale:.8f} from {_shard_file}", flush=True)
+            if _ckpt_mult is None and _mult_key and _mult_key in _avail:
+              _ckpt_mult = _load_tensor_i64_from_handle(_f, _mult_key, _USE_TORCH)
+            if _ckpt_hvoc is None and _hvoc_key and _hvoc_key in _avail:
+              _ckpt_hvoc = _load_tensor_i64_from_handle(_f, _hvoc_key, _USE_TORCH)
+            if _ckpt_hoff is None and _hoff_key and _hoff_key in _avail:
+              _ckpt_hoff = _load_tensor_i64_from_handle(_f, _hoff_key, _USE_TORCH)
 
-          for _ord_idx, _k in _ord_keys:
-            _w_f32 = _load_tensor_f32_from_handle(
-                _f, _k, _avail, _USE_TORCH, global_fp8_scale=_ple_global_scale
-            )
-            if _mm_packed is None:
-              _rows_per_shard, _ple_head_dim = int(_w_f32.shape[0]), int(_w_f32.shape[1])
-              _total_rows = _rows_per_shard * len(_ple_all_keys)
-              _eff_group = min(int(ENGRAM_GROUP_SIZE), _ple_head_dim)
-              _s0_rms = float(np.sqrt(np.mean(np.square(_w_f32[:4096]))))
-              print(
-                  f"Allocating {ENGRAM_QUANT_FORMAT} (g={_eff_group}) Engram memmap: "
-                  f"[{_total_rows:,d}, {_ple_head_dim // 2}] uint8 "
-                  f"({(_total_rows * (_ple_head_dim // 2)) / (1024**3):.2f} GiB) | sample RMS={_s0_rms:.4f}...",
-                  flush=True,
+            for _ord_idx, _k in _ord_keys:
+              _w_f32 = _load_tensor_f32_from_handle(
+                  _f,
+                  _k,
+                  _avail,
+                  _USE_TORCH,
+                  global_fp8_scale=_ple_global_scale,
+                  fp8_block_size=_fp8_block_size,
               )
-              _mm_packed = np.memmap(
-                  OUT_PATH / "engram_int4.bin",
-                  dtype=np.uint8,
-                  mode="w+",
-                  shape=(_total_rows, _ple_head_dim // 2),
+              if _ple_head_dim is None:
+                _ple_head_dim = int(_w_f32.shape[1])
+                _eff_group = min(int(ENGRAM_GROUP_SIZE), _ple_head_dim)
+                _s0_rms = float(np.sqrt(np.mean(np.square(_w_f32[:4096]))))
+                print(
+                    f"Streaming {ENGRAM_QUANT_FORMAT} (g={_eff_group}) Engram table "
+                    f"(head_dim={_ple_head_dim}, shards={len(_ple_all_keys)}) | sample RMS={_s0_rms:.4f}...",
+                    flush=True,
+                )
+              elif int(_w_f32.shape[1]) != _ple_head_dim:
+                raise ValueError(f"PLE shard {_k} head_dim={_w_f32.shape[1]} != expected {_ple_head_dim}")
+
+              _packed_chunk, _scales_chunk = pack_rows_4bit(
+                  _w_f32, quant_format=ENGRAM_QUANT_FORMAT, group_size=_eff_group
               )
-              if ENGRAM_QUANT_FORMAT == "int4_row":
-                _scales_all = np.zeros((_total_rows,), dtype=np.float16)
-              else:
-                _scales_all = np.zeros((_total_rows, _ple_head_dim // _eff_group), dtype=np.uint8)
+              _deferred[_ord_idx] = (_packed_chunk, _scales_chunk)
+              while _next_ord in _deferred:
+                _p_w, _s_w = _deferred.pop(_next_ord)
+                _f_bin.write(np.ascontiguousarray(_p_w).tobytes())
+                _scales_chunks.append(_s_w)
+                _row_cursor += int(_p_w.shape[0])
+                _next_ord += 1
+              _shards_done += 1
+              del _w_f32, _packed_chunk, _scales_chunk
+        finally:
+          if os.path.exists(_local_shard):
+            os.remove(_local_shard)
+          gc.collect()
 
-            _packed_chunk, _scales_chunk = pack_rows_4bit(
-                _w_f32, quant_format=ENGRAM_QUANT_FORMAT, group_size=_eff_group
-            )
-            _r0 = _ord_idx * _rows_per_shard
-            _r1 = _r0 + _packed_chunk.shape[0]
-            _mm_packed[_r0:_r1] = _packed_chunk
-            _scales_all[_r0:_r1] = _scales_chunk
-            _shards_done += 1
-            del _w_f32, _packed_chunk, _scales_chunk
-      finally:
-        if os.path.exists(_local_shard):
-          os.remove(_local_shard)
-        gc.collect()
+        if _file_idx % 2 == 0 or _file_idx == len(_ple_file_order):
+          _el = time.perf_counter() - _t_ple0
+          print(
+              f"  [PLE {ENGRAM_QUANT_FORMAT}] file {_file_idx}/{len(_ple_file_order)} | "
+              f"shards {_shards_done}/{len(_ple_all_keys)} | rows={_row_cursor:,d} | {_el:.1f}s elapsed",
+              flush=True,
+          )
 
-      if _file_idx % 2 == 0 or _file_idx == len(_ple_file_order):
-        _el = time.perf_counter() - _t_ple0
-        print(
-            f"  [PLE {ENGRAM_QUANT_FORMAT}] file {_file_idx}/{len(_ple_file_order)} | "
-            f"shards {_shards_done}/{len(_ple_all_keys)} | {_el:.1f}s elapsed",
-            flush=True,
-        )
+    assert not _deferred and _next_ord == len(_ple_all_keys), (
+        f"Incomplete PLE shard assembly: wrote {_next_ord}/{len(_ple_all_keys)}, deferred={sorted(_deferred)}"
+    )
 
     # Build/verify exact Qwen4 hash metadata using padded config vocab_size (248,320)
     _cfg_vocab_size = int(
@@ -861,18 +884,37 @@ else:
     _hvoc = _ckpt_hvoc if _ckpt_hvoc is not None else _ref_hvoc
     _hoff = _ckpt_hoff if _ckpt_hoff is not None else _ref_hoff
     if _ckpt_mult is not None and not np.array_equal(_ckpt_mult, _ref_mult):
-      print(f"[info] Using checkpoint multipliers {_ckpt_mult.tolist()} (formula ref was {_ref_mult.tolist()})")
+      print(
+          f"[WARNING] Checkpoint multipliers {_ckpt_mult.tolist()} differ from Qwen4 formula ref "
+          f"{_ref_mult.tolist()} — using checkpoint values!",
+          flush=True,
+      )
 
-    if _mm_packed is not None and _scales_all is not None:
-      _mm_packed.flush()
-      del _mm_packed
+    _min_required_rows = int(np.max(_hoff + _hvoc))
+    if _row_cursor < _min_required_rows:
+      raise ValueError(
+          f"Assembled PLE table has {_row_cursor:,d} rows, fewer than required {_min_required_rows:,d} "
+          f"for head_offsets + head_vocabs!"
+      )
+    if _ckpt_hvoc is None and _row_cursor != _ref_total_rows:
+      raise ValueError(
+          f"Assembled PLE rows {_row_cursor:,d} != expected Qwen4 ref {_ref_total_rows:,d} "
+          f"(and checkpoint had no heads_vocab_sizes buffer)."
+      )
+
+    if _ple_head_dim is not None and _scales_chunks:
+      _scales_all = np.concatenate(_scales_chunks, axis=0)
+      assert _scales_all.shape[0] == _row_cursor, (
+          f"Scales rows {_scales_all.shape[0]} != packed rows {_row_cursor}"
+      )
       np.save(OUT_PATH / "engram_scales.npy", _scales_all)
+      del _scales_chunks, _scales_all
       engram_int4_meta = {
           "packed_file": "engram_int4.bin",
           "scales_file": "engram_scales.npy",
           "quant_format": str(ENGRAM_QUANT_FORMAT),
           "group_size": int(_eff_group),
-          "num_rows": int(_total_rows),
+          "num_rows": int(_row_cursor),
           "head_dim": int(_ple_head_dim),
           "heads_per_ngram": int(len(_hvoc) // 2),
           "n_heads": int(len(_hvoc)),
@@ -882,7 +924,8 @@ else:
       }
       print(
           f"Finished {ENGRAM_QUANT_FORMAT} (g={_eff_group}) Engram extraction "
-          f"({_total_rows:,d} x {_ple_head_dim})!",
+          f"({_row_cursor:,d} x {_ple_head_dim}, "
+          f"{(_row_cursor * (_ple_head_dim // 2)) / (1024**3):.2f} GiB packed)!",
           flush=True,
       )
 '''
