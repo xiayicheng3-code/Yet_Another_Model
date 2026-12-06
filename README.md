@@ -81,7 +81,7 @@ Full preset (`YAMConfig.default_800m()`): **~421M dense hybrid backbone + ~399M 
 - `scripts/train_kaggle_tpu.py` — Ready-to-run Kaggle TPU v5e-8 CLI training script with quota-aware stop & safe auto-resume checkpointing
 - `scripts/generate_demo.py` — JIT-compiled FlashTPA single-token autoregressive decoding demo
 - `tests/` — Mamba-3 MIMO/SISO SSD vs. single-token decode & autodiff (`test_mamba3.py`), quota-aware stop & multi-dataset Orbax checkpoint discovery (`test_checkpoint.py`), two-pass Over-Tokenizer, bit-exact Qwen4 PLE hashing & 4-bit pack/dequant (`test_over_tokenizer.py`), Loom-YAM v2 causality, weight-shared vertical looping, donor-input training step, & full CPU Prep → TPU Training end-to-end notebook handoff (`test_loom_v2.py`), causality, FlashTPA single-token decode equivalence (backbone + zero-cache KVShare MTP-1), custom VJP vs. exact autodiff, chunked cross-entropy, Soft-MTP KL gradient recovery & KVShare A/B notebook, Splash vs. einsum, 8-device `shard_map` HLO & exact gradient equivalence, BF16 FP32-accumulation precision, unified HF/Kaggle streaming mixer & WSD Stage-2 prefetching (`test_data.py`), and builder-sync + standalone execution tests for all six Kaggle notebooks
-- `experiments/` — Logged Kaggle TPU v5e-8 ablation runs & analysis reports (starting with [`mtp_ab_small_150m_20261201/`](experiments/mtp_ab_small_150m_20261201/README.md))
+- `experiments/` — Logged Kaggle TPU v5e-8 ablation & pretraining runs ([`mtp_ab_small_150m_20261201/`](experiments/mtp_ab_small_150m_20261201/README.md), [`loom_v2_loop2_96m_20261206/`](experiments/loom_v2_loop2_96m_20261206/README.md))
 
 ---
 
