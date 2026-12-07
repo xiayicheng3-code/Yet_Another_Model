@@ -464,3 +464,165 @@ def test_loom_v2_cpu_prep_and_train_notebooks_end_to_end(tmp_path: Path):
   finally:
     sys.path = old_sys_path
 
+
+def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
+  """Full standalone execution of Notebook 3 (Step-5 Dual-Stream Similarity & Exact BPB Probe)."""
+  import sys
+  import flax
+  from yam.checkpoint import save_checkpoint
+
+  repo_root = Path(__file__).resolve().parent.parent
+  prep_nb_path = repo_root / "notebooks" / "yam_loom_v2_cpu_prep_kaggle.ipynb"
+  probe_nb_path = repo_root / "notebooks" / "yam_loom_v2_probe_kaggle.ipynb"
+  assert prep_nb_path.exists() and probe_nb_path.exists()
+
+  donor_out = tmp_path / "qwen4_donor_tiny"
+  tmp_cache = tmp_path / "shard_cache"
+  ckpt_out = tmp_path / "ckpts"
+  probe_out = tmp_path / "probe_out"
+
+  # 1. Build a real synthetic Qwen4 donor bundle via Notebook 1 (CPU Prep)
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]
+  try:
+    prep_nb = json.loads(prep_nb_path.read_text(encoding="utf-8"))
+    prep_cells = ["".join(c["source"]) for c in prep_nb["cells"] if c["cell_type"] == "code"]
+    ns_prep: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(prep_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src = src.replace('OUT_DIR = "/kaggle/working/qwen4_donor_16k"', f'OUT_DIR = "{donor_out}"')
+        src = src.replace('TEMP_SHARD_DIR = "/tmp/qwen4_shard_cache"', f'TEMP_SHARD_DIR = "{tmp_cache}"')
+        src += "\nPRETOKENIZE_CORPUS = False\n"
+      exec(compile(src, f"{prep_nb_path.name}#cell_{idx}", "exec"), ns_prep, ns_prep)
+  finally:
+    sys.path = old_sys_path
+
+  manifest = json.loads((donor_out / "qwen4_donor_manifest.json").read_text(encoding="utf-8"))
+  eg_meta = manifest["engram_int4"]
+  eg_dim_23 = int(eg_meta["n_heads"]) * int(eg_meta["head_dim"])
+  eg_dim_2 = int(eg_meta["heads_per_ngram"]) * int(eg_meta["head_dim"])
+  de_dim = int(manifest["donor_embed"]["shape"][1])
+
+  # 2. Initialize ZeRO-1 train state, activate zero-init donor/engram adapters, and save real Orbax checkpoint
+  cfg = LoomYAMConfig(
+      vocab_size=int(manifest["small_vocab_size"]),
+      seq_len=32,
+      chunk_size=8,
+      d_model=64,
+      n_layers=12,
+      n_blocks=4,
+      drop_last_block_from_kv=True,
+      trunk_block_schedule=(0, 1, 2, 1, 2),
+      loom_d_k=16,
+      loom_ctrl_rank=32,
+      use_mamba3_first_layer=True,
+      mamba3_d_state=16,
+      mamba3_headdim=16,
+      mamba3_chunk_size=4,
+      n_heads=4,
+      n_kv_heads=2,
+      head_dim=16,
+      d_ff=128,
+      tpa_rank_k=4,
+      tpa_rank_v=4,
+      use_external_engram=True,
+      external_engram_layer=2,
+      external_engram_dim_23=eg_dim_23,
+      external_engram_dim_2=eg_dim_2,
+      donor_embed_dim=de_dim,
+      tie_embeddings=False,
+      dtype_str="float32",
+  )
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  tcfg = TrainConfig(batch_size_per_device=2, grad_accum_steps=1, total_steps=4, warmup_steps=1)
+  state, _, _ = init_loom_train_state(cfg, tcfg, mesh)
+  trained_params = flax.core.unfreeze(state[1])
+  trained_params["donor_embed_proj"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(100), trained_params["donor_embed_proj"]["kernel"].shape, dtype=jnp.float32
+  ) * 0.05
+  trained_params["trunk"]["ext_engram"]["w_v23"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(101), trained_params["trunk"]["ext_engram"]["w_v23"]["kernel"].shape, dtype=jnp.float32
+  ) * 0.05
+  trained_params["trunk"]["ext_engram"]["w_v2"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(102), trained_params["trunk"]["ext_engram"]["w_v2"]["kernel"].shape, dtype=jnp.float32
+  ) * 0.05
+  save_checkpoint(ckpt_out, 3, trained_params, state[2], model_cfg=cfg)
+
+  # 3. Execute Notebook 3 (Probe & BPB) standalone with repo_root removed from sys.path
+  probe_nb = json.loads(probe_nb_path.read_text(encoding="utf-8"))
+  probe_cells = ["".join(c["source"]) for c in probe_nb["cells"] if c["cell_type"] == "code"]
+  for idx, src in enumerate(probe_cells):
+    assert "from yam" not in src and "import yam" not in src, f"Probe cell {idx} imports yam!"
+
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]
+  try:
+    ns_probe: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(probe_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src += (
+            f'\nDONOR_SEARCH_DIRS = ("{donor_out}",)\n'
+            f'CKPT_SEARCH_DIRS = ("{ckpt_out}",)\n'
+            f'OUT_DIR = "{probe_out}"\n'
+            "ALLOW_RANDOM_INIT_FALLBACK = False\n"
+        )
+      exec(compile(src, f"{probe_nb_path.name}#cell_{idx}", "exec"), ns_probe, ns_probe)
+  finally:
+    sys.path = old_sys_path
+
+  # Verify unmounted-donor fallback widths on an empty bundle as well
+  empty_bundle = ns_probe["DonorArtifactBundle"]()
+  empty_bundle.fallback_donor_dim = cfg.donor_embed_dim
+  empty_bundle.fallback_engram_dim = cfg.external_engram_dim_23
+  z_u = np.zeros((2, cfg.seq_len), dtype=np.int32)
+  fb_de, fb_e23 = empty_bundle.gather_donor_tensors(z_u, z_u, z_u, True, True)
+  assert fb_de.shape == (2, cfg.seq_len, cfg.donor_embed_dim)
+  assert fb_e23.shape == (2, cfg.seq_len, cfg.external_engram_dim_23)
+
+  import importlib.util
+
+  report_path = probe_out / "loom_v2_probe_report.json"
+  plot_path = probe_out / "loom_v2_probe_dashboard.png"
+  assert report_path.is_file()
+  if importlib.util.find_spec("matplotlib") is not None:
+    assert plot_path.is_file()
+
+  report = json.loads(report_path.read_text(encoding="utf-8"))
+  assert report["restored_step"] == 3
+  assert np.any(ns_probe["token_byte_lens"] > 1)
+
+  # All 5 single-doc BPB ablation modes finite & positive, with active counterfactual deltas
+  abl = report["heldout_bpb_ablations"]
+  for mode in ("full_2pass", "skip_pass2_1pass", "no_engram", "no_donor_embed", "swa_only_no_global_kv"):
+    bpb_val = abl[mode]["macro"]["bpb_all"]
+    assert np.isfinite(bpb_val) and bpb_val > 0.0
+  assert abl["full_2pass"]["macro"]["bpb_all"] != abl["skip_pass2_1pass"]["macro"]["bpb_all"]
+  assert abl["full_2pass"]["macro"]["bpb_all"] != abl["no_engram"]["macro"]["bpb_all"]
+  assert abl["full_2pass"]["macro"]["bpb_all"] != abl["no_donor_embed"]["macro"]["bpb_all"]
+
+  # Step-5 dual-stream closure, 18x18 / 36x36 cosine matrices, 6 looped pairs, and 100%-summing MRead attribution
+  assert len(report["loop_pairs"]) == 6
+  s5 = report["step5_similarity"]
+  assert s5["max_x_closure_err"] < 1e-3
+  assert s5["max_M_closure_err"] < 1e-3
+  assert abs(sum(s5["x_final_share"]) - 1.0) < 1e-3
+  assert abs(sum(s5["M_trunk_share"]) - 1.0) < 1e-3
+  assert abs(sum(s5["M_final_share"]) - 1.0) < 1e-3
+
+  cos_dx = np.asarray(s5["cos_dx_layer_18x18"])
+  cos_dM = np.asarray(s5["cos_dM_layer_18x18"])
+  assert cos_dx.shape == (18, 18) and np.allclose(np.diag(cos_dx), 1.0, atol=1e-4)
+  assert cos_dM.shape == (18, 18) and np.allclose(np.diag(cos_dM), 1.0, atol=1e-4)
+  assert np.asarray(s5["cos_dx_sub_36x36"]).shape == (36, 36)
+  assert np.asarray(s5["cos_dM_sub_36x36"]).shape == (36, 36)
+
+  mread_rows = np.asarray(s5["mread_attr_full"])
+  assert np.allclose(np.sum(mread_rows, axis=1), 1.0, atol=1e-3)
+  assert len(s5["logit_lens_bpb"]) == 20
+  assert all(np.isfinite(v) and v > 0.0 for v in s5["logit_lens_bpb"])
+
+
