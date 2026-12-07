@@ -91,7 +91,7 @@ DTYPE = "auto"
 
 # Batch & benchmark steps:
 # On TPU v5e-8 (8 chips): B/dev=8 x accum=1 = 64 seqs/step (or B/dev=16 x 1 = 128 seqs/step)
-# On CUDA T4x2 (2 GPUs):  auto-clamped to B/dev=2 if BATCH_PER_DEV > 4 and backend == "gpu"
+# On CUDA T4x2 (2 GPUs):  small_150m uses B/dev=8 (~7-9 GiB/16 GiB); full_400m auto-clamps to B/dev=2
 BATCH_PER_DEV = 8
 GRAD_ACCUM = 1
 WARMUP_BENCH_STEPS = 2
@@ -176,8 +176,8 @@ if DTYPE == "auto":
 else:
   ACTIVE_DTYPE = DTYPE
 
-if _backend == "gpu" and not QUICK_TINY_TEST and BATCH_PER_DEV > 4 and ("t4" in _dev_kind):
-  print(f"[T4 guard] Clamping BATCH_PER_DEV {BATCH_PER_DEV} -> 2 for 16 GB T4 VRAM", flush=True)
+if _backend == "gpu" and _active_preset == "full_400m" and BATCH_PER_DEV > 2 and ("t4" in _dev_kind):
+  print(f"[T4 guard] Clamping full_400m BATCH_PER_DEV {BATCH_PER_DEV} -> 2 for 16 GB T4 VRAM", flush=True)
   BATCH_PER_DEV = 2
 
 if not QUICK_TINY_TEST:

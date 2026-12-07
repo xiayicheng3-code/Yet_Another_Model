@@ -91,16 +91,32 @@ Mamba-3’s SSM state primarily injects *previous-token* (`0..t-1`) context, so 
 2. **Stolen Input Embedding + Clean Subset Output Unembedding:**
    - **Input:** Keep Qwen-4’s full `248,320` tokenizer + frozen `embed_tokens [248320, 2048]` (CPU-gathered or INT8 `~508 MB` on device) + trainable `[2048 → d_model]` linear adapter.
    - **Output (`V_out = 32,768` or `65,536`):** Slice Qwen-4’s `lm_head` to a clean subset (top English + Code + Math + Chat + all 256 raw UTF-8 byte tokens + special tokens), dropping ~180K+ dirty/rare multilingual tokens.
-   - **Handling out-of-subset targets cleanly:** During pretraining, mask out targets outside `V_out` via `chunked_linear_cross_entropy(..., token_mask=...)` (already supported in YAM!), or re-encode with a pruned BPE merge table that falls back to the 256 byte tokens in `V_out`.
+   - **Handling out-of-subset targets cleanly:** Use a **two-pass word-chunk-aligned Over-Tokenizer** (`yam/over_tokenizer.py`) so every output token stays inside the clean pruned `V_out` subset while every input embedding and Engram lookup aligns with Qwen4’s full 248k vocab!
+
+### 5.1 Two-Pass Word-Chunk-Aligned Over-Tokenizer (`yam/over_tokenizer.py`)
+- **Goal:** Predict from a small, clean output vocabulary (`V_out = 16,384` for T4×2 `small_150m` runs, or `32,768` English+code+math for TPU `full_400m` runs — zero rare/CJK/glitch tokens), while feeding **Qwen4’s full 248k input embeddings** and **exact Qwen4 2-gram & 3-gram Engram lookups** at every position.
+- **Key rule — shared word-chunk (pre-token) slicing:** Both the small output tokenizer (`V_out`) and Qwen4’s big 248k tokenizer use the **exact same pattern rule (regex)** to slice raw text into word chunks `w` (roughly one word with its leading space, or a punctuation/number piece) before BPE runs. Because BPE never merges across word chunks:
+  1. Small-vocab tokens **never straddle** a Qwen4 word-chunk boundary (zero future peeking / causal leakage).
+  2. Every word chunk `w` is processed independently → **embarrassingly parallel** across threads and **cacheable in a dictionary keyed by `w`**.
+- **Walkthrough (`"The Transformer works."`):**
+  - Word chunks: `["The", " Transformer", " works", "."]`.
+  - Suppose `V_out = 16k` splits `" Transformer"` into `[" Trans", "former"]`, while Qwen4 (248k) has `" Transformer"` as 1 single token:
+    - Step 0 (`"The"`): input `u_0 = Qwen4("The")`.
+    - Step 1 (`" Trans"` — mid-word, no peeking at `"former"`): input `u_0 = Qwen4(" Trans")`, 2-gram Engram `(Qwen4("The"), Qwen4(" Trans"))`.
+    - Step 2 (`"former"` — finishes the word!): input `u_0 = Qwen4(" Transformer")` (the full merged word!), 2-gram Engram `(Qwen4("The"), Qwen4(" Transformer"))` — **100% exact match to Qwen4’s own training data!**
+    - Step 3 (`" works"`): input `u_0 = Qwen4(" works")`, 2-gram `(Qwen4(" Transformer"), Qwen4(" works"))`, 3-gram `(Qwen4("The"), Qwen4(" Transformer"), Qwen4(" works"))`.
+- **Speed:** Caching `w → (small_ids, prefix_qwen_tails, full_qwen_tail)` turns both passes into a single word-chunk split + dictionary lookup (>95% cache hit rate on English/code text), plus exact O(1) streaming during single-token autoregressive decoding.
+- **Building the `V_out` subset cleanly (`prune_bpe_vocab`):** Keep all 256 base bytes + special tokens + top `V_out` English/code/math tokens from Qwen4’s BPE **with transitive merge closure** (if merge `A+B → AB` is kept, keep `A` and `B` too). This stays lossless (zero `<unk>`) and preserves a 1-to-1 `small_to_donor` row index so `lm_head` can even be warm-started from Qwen4’s own `lm_head`.
 
 ---
 
 ## 6. Fast Prototyping Workflow (Kaggle T4×2 vs. TPU v5e-8)
 
 - **While YAM v1 runs on TPU v5e-8** (background queue, 3–4 weeks through finals), use Kaggle’s separate **T4×2 GPU quota (30h/week, minimal queue)** for fast `50M–120M` Loom-YAM v2 + stolen-Qwen4-Engram toy experiments:
-  - **T4 gotcha:** Turing (`sm_75`) lacks native BF16 Tensor Cores — use **`float16`** compute (with FP32 norms/softmax/Mamba-3 scalars/grad accum) to get full `65 TFLOPS` Tensor Core speed.
+  - **T4 gotcha:** Turing (`sm_75`) lacks native BF16 Tensor Cores — use **`float16`** compute (with FP32 norms/softmax/Mamba-3 scalars/grad accum + `1024.0` power-of-2 FP16 loss scaling) to get full `65 TFLOPS` Tensor Core speed.
 - **Suggested v2 validation order (intuition + smoke runs over painful apples-to-apples):**
-  1. **T4×2 toy run (`~80M`):** Verify frozen Qwen-4 `embed` + INT4-mmapped Engram adapter + pruned `V_out = 32,768` `lm_head` loss convergence and generation quality.
+  1. **T4×2 toy run (`small_150m`, `V_out = 16,384`):** Verify two-pass `OverTokenizer` + frozen Qwen-4 `embed` + INT4-mmapped Engram adapter + pruned `lm_head` loss convergence and generation quality.
   2. **TPU v5e-8 kernel smoke bench:** Benchmark pure-XLA fused `MRead`/`MWrite` + shared `D_r=256` control bottleneck (`d_k = 32` vs. `64`) inside `RecurrentTrunkStep` (`W = 128`) for exact compile time, XLA peak HBM, and `tok/s`.
   3. **Long-context probe:** Short `small_150m` NIAH / retrieval check comparing Block AttnRes vs. Loom-YAM (`M → TPAGlobalKVWriter`).
+
 

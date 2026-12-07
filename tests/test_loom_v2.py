@@ -226,6 +226,67 @@ def test_full_seq_swa_non_divisible_seq_len():
     assert out.shape == q.shape and bool(jnp.all(jnp.isfinite(out)))
 
 
+def test_loom_v2_weight_shared_vertical_loop():
+  """Verify 2-pass weight-shared loop `(0, 1, 2, 1, 2)`: ~0 extra params, strict causality, finite grads."""
+  # 1. Confirm small_150m physical vs effective depth & zero extra block weights
+  base_150m = LoomYAMConfig.small_150m()
+  loop_150m = LoomYAMConfig.small_150m(trunk_block_schedule=(0, 1, 2, 1, 2))
+  assert loop_150m.n_layers == 12 and loop_150m.n_exec_layers == 18
+  dummy_150 = jnp.zeros((1, base_150m.seq_len), dtype=jnp.int32)
+  p_base = count_loom_parameters(jax.eval_shape(LoomYAMModel(base_150m).init, jax.random.PRNGKey(0), dummy_150)["params"])
+  p_loop = count_loom_parameters(jax.eval_shape(LoomYAMModel(loop_150m).init, jax.random.PRNGKey(0), dummy_150)["params"])
+  # Only extra params are the extra TPA A_K/A_V routing rows (~65.5k params vs ~65.5M!)
+  assert abs(p_loop["non_embed"] - p_base["non_embed"]) < 100_000
+
+  # Incomplete trunk_block_schedule coverage must fail fast (no dead/unexecuted blocks)
+  import pytest
+  with pytest.raises(ValueError, match="visit every physical write block"):
+    LoomYAMConfig.tiny_for_test(n_layers=8, n_blocks=4, trunk_block_schedule=(0, 1))
+
+  # Effective looped external_engram_layer in [n_write_layers, n_exec_write_layers) must create ext_engram
+  loop_ext_cfg = LoomYAMConfig.tiny_for_test(
+      n_layers=8,
+      n_blocks=4,
+      trunk_block_schedule=(0, 1, 2, 1, 2),  # n_write_layers=6, n_exec_write_layers=10
+      use_external_engram=True,
+      external_engram_layer=7,
+  )
+  loop_ext_shapes = jax.eval_shape(
+      LoomYAMModel(loop_ext_cfg).init, jax.random.PRNGKey(0), jnp.zeros((1, loop_ext_cfg.seq_len), dtype=jnp.int32)
+  )["params"]
+  assert "ext_engram" in loop_ext_shapes["trunk"]
+
+  # 2. Tiny 4-block (0=Prelude, 1-2=Shared Core x2, 3=Coda) causality + training step
+  cfg = LoomYAMConfig.tiny_for_test(
+      n_layers=8,
+      n_blocks=4,
+      trunk_block_schedule=(0, 1, 2, 1, 2),
+      ffn_m_mode="fused_full",
+  )
+  assert cfg.n_layers == 8 and cfg.n_exec_layers == 12
+  model = LoomYAMModel(cfg)
+  rng = jax.random.PRNGKey(55)
+  ids_a = jax.random.randint(rng, (2, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  params = model.init(rng, ids_a)["params"]
+
+  cut = cfg.chunk_size + 3
+  ids_b = ids_a.at[:, cut:].set((ids_a[:, cut:] + 11) % cfg.vocab_size)
+  logits_a = model.apply({"params": params}, ids_a)
+  logits_b = model.apply({"params": params}, ids_b)
+  assert float(jnp.max(jnp.abs(logits_a[:, :cut, :] - logits_b[:, :cut, :]))) < 1e-5
+  assert float(jnp.max(jnp.abs(logits_a[:, cut:, :] - logits_b[:, cut:, :]))) > 1e-3
+
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  tcfg = TrainConfig(batch_size_per_device=2, grad_accum_steps=1, total_steps=4, warmup_steps=1)
+  state, opt, sh = init_loom_train_state(cfg, tcfg, mesh)
+  step_fn = make_loom_train_step(cfg, tcfg, opt, mesh, sh)
+  targets = jnp.roll(ids_a, -1, axis=-1)
+  step, params, opt_state, metrics = step_fn(state[0], state[1], state[2], ids_a[None, ...], targets[None, ...])
+  assert int(step) == 1
+  assert np.isfinite(float(metrics["loss"])) and float(metrics["loss"]) > 0.0
+  assert np.isfinite(float(metrics["grad_norm"])) and float(metrics["grad_norm"]) > 0.0
+
+
 def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):
   """Parse and execute the self-contained Loom-YAM v2 benchmark notebook in QUICK_TINY_TEST mode."""
   assert LOOM_V2_NOTEBOOK.exists(), f"Missing generated notebook: {LOOM_V2_NOTEBOOK}"
@@ -259,3 +320,147 @@ def test_loom_v2_bench_notebook_standalone_execution(tmp_path: Path):
   assert report_path.exists()
   report = json.loads(report_path.read_text(encoding="utf-8"))
   assert len(report["cases"]) == 3
+
+
+def test_loom_v2_donor_inputs_train_step():
+  """Verify donor_embed_dim residual adapter, use_donor_inputs=True step, and LoomYAMConfig arch_signature."""
+  from yam.checkpoint import arch_signature, compare_arch_signatures
+
+  cfg = LoomYAMConfig.tiny_for_test(
+      n_layers=8,
+      n_blocks=4,
+      trunk_block_schedule=(0, 1, 2, 1, 2),
+      donor_embed_dim=16,
+      use_external_engram=True,
+      external_engram_dim_23=64,
+      external_engram_dim_2=32,
+      tie_embeddings=False,
+  )
+  # Check checkpoint arch_signature isolates trunk_block_schedule specifically
+  sig_a = arch_signature(cfg)
+  cfg_same_unlooped = LoomYAMConfig(**{**cfg.__dict__, "trunk_block_schedule": ()})
+  sig_b = arch_signature(cfg_same_unlooped)
+  assert sig_a["arch"] == "loom_yam_v2"
+  assert sig_a["trunk_block_schedule"] == [0, 1, 2, 1, 2]
+  diffs = compare_arch_signatures(sig_a, sig_b)
+  assert len(diffs) == 1 and diffs[0].startswith("trunk_block_schedule"), f"Unexpected sig diffs: {diffs}"
+
+  model = LoomYAMModel(cfg)
+  rng = jax.random.PRNGKey(19)
+  ids = jax.random.randint(rng, (2, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  params = model.init(rng, ids)["params"]
+
+  # Untied count_loom_parameters excludes both embed and lm_head from non_embed
+  p_counts = count_loom_parameters(params)
+  assert "lm_head" in p_counts and p_counts["lm_head"] == cfg.vocab_size * cfg.d_model
+  assert p_counts["non_embed"] == p_counts["total"] - p_counts["embed"] - p_counts["lm_head"]
+
+  # Zero-init step-0 identity for donor_embed_proj & ext_engram
+  de = jax.random.normal(jax.random.PRNGKey(20), (2, cfg.seq_len, cfg.donor_embed_dim))
+  e23 = jax.random.normal(jax.random.PRNGKey(21), (2, cfg.seq_len, cfg.external_engram_dim_23))
+  e2_prefix = e23[..., : cfg.external_engram_dim_2]
+  logits_no_donor = model.apply({"params": params}, ids)
+  logits_with_donor = model.apply({"params": params}, ids, engram_23=e23, engram_2=None, donor_embeds=de)
+  assert float(jnp.max(jnp.abs(logits_no_donor - logits_with_donor))) < 1e-5
+
+  # Full ZeRO-1 donor-input training step (7 args; engram_2 sliced on device from engram_23)
+  mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+  tcfg = TrainConfig(batch_size_per_device=2, grad_accum_steps=1, total_steps=4, warmup_steps=1)
+  state, opt, sh = init_loom_train_state(cfg, tcfg, mesh)
+  step_fn = make_loom_train_step(cfg, tcfg, opt, mesh, sh, use_donor_inputs=True)
+  targets = jnp.roll(ids, -1, axis=-1)
+  step, new_params, _, metrics = step_fn(
+      state[0],
+      state[1],
+      state[2],
+      ids[None, ...],
+      targets[None, ...],
+      de.astype(jnp.float16)[None, ...],
+      e23.astype(jnp.float16)[None, ...],
+  )
+  assert int(step) == 1
+  assert np.isfinite(float(metrics["loss"])) and float(metrics["loss"]) > 0.0
+  assert float(jnp.max(jnp.abs(new_params["donor_embed_proj"]["kernel"]))) > 0.0
+
+  # Verify on-device engram_2 auto-slicing matches explicit e23[..., :dim_2] with trained non-zero weights
+  logits_auto = model.apply({"params": new_params}, ids, engram_23=e23, engram_2=None, donor_embeds=de)
+  logits_explicit = model.apply({"params": new_params}, ids, engram_23=e23, engram_2=e2_prefix, donor_embeds=de)
+  assert float(jnp.max(jnp.abs(logits_auto - logits_explicit))) == 0.0
+
+
+def test_loom_v2_cpu_prep_and_train_notebooks_end_to_end(tmp_path: Path):
+  """Full standalone handoff: Notebook 1 (CPU Prep) -> manifest/INT4/.bin -> Notebook 2 (2-pass Looped Train)."""
+  import sys
+
+  repo_root = Path(__file__).resolve().parent.parent
+  prep_nb_path = repo_root / "notebooks" / "yam_loom_v2_cpu_prep_kaggle.ipynb"
+  train_nb_path = repo_root / "notebooks" / "yam_loom_v2_train_kaggle_tpu_v5e8.ipynb"
+  assert prep_nb_path.exists() and train_nb_path.exists()
+
+  donor_out = tmp_path / "qwen4_donor_tiny"
+  tmp_cache = tmp_path / "shard_cache"
+  ckpt_out = tmp_path / "ckpts"
+
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]
+  try:
+    # 1. Execute Notebook 1 (CPU Prep) standalone in QUICK_TINY_TEST mode
+    prep_nb = json.loads(prep_nb_path.read_text(encoding="utf-8"))
+    prep_cells = ["".join(c["source"]) for c in prep_nb["cells"] if c["cell_type"] == "code"]
+    for idx, src in enumerate(prep_cells):
+      assert "from yam" not in src and "import yam" not in src, f"Prep cell {idx} imports yam!"
+
+    ns_prep: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(prep_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src = src.replace('OUT_DIR = "/kaggle/working/qwen4_donor_16k"', f'OUT_DIR = "{donor_out}"')
+        src = src.replace('TEMP_SHARD_DIR = "/tmp/qwen4_shard_cache"', f'TEMP_SHARD_DIR = "{tmp_cache}"')
+      exec(compile(src, f"{prep_nb_path.name}#cell_{idx}", "exec"), ns_prep, ns_prep)
+
+    manifest_path = donor_out / "qwen4_donor_manifest.json"
+    assert manifest_path.exists()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["engram_int4"] is not None
+    assert manifest["donor_embed"] is not None
+    assert manifest["lm_head_init"] is not None
+    assert manifest["pretokenized"]["train"]["n_tokens"] == 8192
+    assert manifest["pretokenized"]["val"]["n_tokens"] == 1024
+
+    # 2. Execute Notebook 2 (2-Pass Looped TPU Training) pointed at Notebook 1's output!
+    train_nb = json.loads(train_nb_path.read_text(encoding="utf-8"))
+    train_cells = ["".join(c["source"]) for c in train_nb["cells"] if c["cell_type"] == "code"]
+    for idx, src in enumerate(train_cells):
+      assert "from yam" not in src and "import yam" not in src, f"Train cell {idx} imports yam!"
+
+    ns_train: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(train_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src = src.replace(
+            'DONOR_SEARCH_DIRS = (\n    "/kaggle/input",\n    "/kaggle/working/qwen4_donor_16k",\n)',
+            f'DONOR_SEARCH_DIRS = ("{donor_out}",)',
+        )
+        src = src.replace(
+            'CKPT_DIR = "/kaggle/working/checkpoints/loom_v2_loop2_16k"',
+            f'CKPT_DIR = "{ckpt_out}"',
+        )
+        src = src.replace("TOTAL_STEPS = 3", "TOTAL_STEPS = 2")
+      exec(compile(src, f"{train_nb_path.name}#cell_{idx}", "exec"), ns_train, ns_train)
+
+    assert ns_train["ACTIVE_DATA_MODE"] == "pretokenized"
+    assert ns_train["_use_donor_inputs"] is True
+    assert ns_train["model_cfg"].resolved_trunk_schedule == (0, 1, 2, 1, 2)
+    assert ns_train["model_cfg"].vocab_size == manifest["small_vocab_size"]
+    assert ns_train["model_cfg"].donor_embed_dim == 32
+    assert len(ns_train["history"]["loss"]) == 2
+    assert all(np.isfinite(v) and v > 0 for v in ns_train["history"]["loss"])
+    assert len(ns_train["history"]["val_loss"]) >= 1
+    assert all(np.isfinite(v) and v > 0 for v in ns_train["history"]["val_loss"])
+    assert len(ns_train["generated_samples"]) == 2
+    assert all(len(s["token_ids"]) > 1 for s in ns_train["generated_samples"])
+  finally:
+    sys.path = old_sys_path
+

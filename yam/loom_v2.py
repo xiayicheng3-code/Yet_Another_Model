@@ -63,6 +63,10 @@ class LoomYAMConfig:
   n_layers: int = 24
   n_blocks: int = 8  # 8 blocks x 3 layers (1 Mamba-3 + 2 Loom-Attn per block)
   drop_last_block_from_kv: bool = True
+  # Optional weight-shared vertical loop schedule over physical trunk blocks (0..n_write_blocks-1).
+  # Empty = standard 1x pass `(0, 1, ..., n_write_blocks - 1)`.
+  # Example (small_150m 4-block 2-pass loop): `(0, 1, 2, 1, 2)` -> 12 physical / 18 effective layers!
+  trunk_block_schedule: tuple[int, ...] = ()
 
   # Loom dual-stream parameters (all 128-aligned for TPU MXU!)
   loom_d_k: int = 32  # Matrix memory slots (32 or 64 -> [B, W, d_k, 128] = 0% padding)
@@ -108,6 +112,7 @@ class LoomYAMConfig:
   external_engram_dim_2: int = 1024  # Branch 2: 8 bigram x 128 fallback
   external_engram_m_writes: int = 4  # Denoised 128-dim slots written into M
   external_engram_conv_kernel: int = 4
+  donor_embed_dim: int = 0  # >0 (e.g. 2048) adds RMSNorm + zero-init adapter for CPU-gathered donor embeddings
 
   tie_embeddings: bool = True
   rms_norm_eps: float = 1e-6
@@ -126,6 +131,16 @@ class LoomYAMConfig:
       )
     if self.ffn_m_mode == "kronecker" and self.d_ff % self.head_dim != 0:
       raise ValueError(f"Kronecker FFN requires d_ff ({self.d_ff}) % head_dim ({self.head_dim}) == 0")
+    for blk in self.trunk_block_schedule:
+      if not (0 <= blk < self.n_write_blocks):
+        raise ValueError(
+            f"trunk_block_schedule entry {blk} out of range [0, {self.n_write_blocks})"
+        )
+    if self.trunk_block_schedule and set(self.trunk_block_schedule) != set(range(self.n_write_blocks)):
+      raise ValueError(
+          f"trunk_block_schedule {self.trunk_block_schedule} must visit every physical write block "
+          f"0..{self.n_write_blocks - 1}"
+      )
 
   @property
   def dtype(self) -> jnp.dtype:
@@ -152,6 +167,15 @@ class LoomYAMConfig:
     return self.n_blocks - 1 if self.drop_last_block_from_kv else self.n_blocks
 
   @property
+  def resolved_trunk_schedule(self) -> tuple[int, ...]:
+    """Execution order of physical trunk blocks (supports weight-shared vertical looping)."""
+    return self.trunk_block_schedule if self.trunk_block_schedule else tuple(range(self.n_write_blocks))
+
+  @property
+  def n_exec_write_blocks(self) -> int:
+    return len(self.resolved_trunk_schedule)
+
+  @property
   def n_coda_blocks(self) -> int:
     return self.n_blocks - self.n_write_blocks
 
@@ -160,12 +184,24 @@ class LoomYAMConfig:
     return self.n_write_blocks * self.layers_per_block
 
   @property
+  def n_exec_write_layers(self) -> int:
+    return self.n_exec_write_blocks * self.layers_per_block
+
+  @property
   def n_coda_layers(self) -> int:
     return self.n_layers - self.n_write_layers
 
   @property
+  def n_exec_layers(self) -> int:
+    return self.n_exec_write_layers + self.n_coda_layers
+
+  @property
   def n_write_mamba_layers(self) -> int:
     return self.n_write_blocks if self.use_mamba3_first_layer else 0
+
+  @property
+  def n_exec_write_mamba_layers(self) -> int:
+    return self.n_exec_write_blocks if self.use_mamba3_first_layer else 0
 
   @property
   def n_coda_mamba_layers(self) -> int:
@@ -176,12 +212,20 @@ class LoomYAMConfig:
     return self.n_write_layers - self.n_write_mamba_layers
 
   @property
+  def n_exec_write_attn_layers(self) -> int:
+    return self.n_exec_write_layers - self.n_exec_write_mamba_layers
+
+  @property
   def n_coda_attn_layers(self) -> int:
     return self.n_coda_layers - self.n_coda_mamba_layers
 
   @property
   def n_attn_layers(self) -> int:
     return self.n_write_attn_layers + self.n_coda_attn_layers
+
+  @property
+  def n_exec_attn_layers(self) -> int:
+    return self.n_exec_write_attn_layers + self.n_coda_attn_layers
 
   @property
   def attn_layers_per_block(self) -> int:
@@ -890,7 +934,8 @@ class LoomTPAGlobalKVWriter(nn.Module):
     cfg = self.cfg
     bsz, t_len, _ = x.shape
     r_k, r_v = cfg.tpa_rank_k, cfg.tpa_rank_v
-    n_layers = cfg.n_attn_layers
+    # Intentionally scales with n_exec_attn_layers so each looped pass gets its own global KV routing heads
+    n_layers = cfg.n_exec_attn_layers
     n_kv = cfg.n_kv_heads
     d_h = cfg.head_dim
     dtype = cfg.dtype
@@ -961,9 +1006,9 @@ class LoomTrunkBoundary(NamedTuple):
 
 def make_zero_loom_boundary(bsz: int, cfg: LoomYAMConfig) -> LoomTrunkBoundary:
   dtype = cfg.dtype
-  n_wa = cfg.n_write_attn_layers
-  n_wm = cfg.n_write_mamba_layers
-  n_wb = cfg.n_write_blocks
+  n_wa = cfg.n_exec_write_attn_layers
+  n_wm = cfg.n_exec_write_mamba_layers
+  n_wb = cfg.n_exec_write_blocks
   cp = cfg.kv_conv_kernel - 1
   ep = cfg.external_engram_conv_kernel - 1
   return LoomTrunkBoundary(
@@ -1006,7 +1051,7 @@ class LoomRecurrentTrunkStep(nn.Module):
         out_axes=(0, 0),
         methods=["init_layer_params"],
     )(cfg, name="attn_layers")
-    if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_write_layers:
+    if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_exec_write_layers:
       self.ext_engram = ExternalEngramGate(cfg, name="ext_engram")
     self.tpa_kv = LoomTPAGlobalKVWriter(cfg, name="tpa_kv")
 
@@ -1039,7 +1084,7 @@ class LoomRecurrentTrunkStep(nn.Module):
           jnp.zeros((n_wa, 1, 1, d_model), dtype=dtype),
           jnp.zeros((n_wa, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=dtype),
       )
-      if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_write_layers:
+      if cfg.use_external_engram and cfg.external_engram_layer < cfg.n_exec_write_layers:
         _ = self.ext_engram(
             jnp.zeros((1, 1, d_model), dtype=dtype),
             zm,
@@ -1056,9 +1101,12 @@ class LoomRecurrentTrunkStep(nn.Module):
     attn_eval = LoomAttentionLayer(cfg, parent=None)
     mamba_params = self.variables["params"]["mamba_layers"] if cfg.use_mamba3_first_layer else None
     mamba_eval = LoomMamba3Layer(cfg, parent=None) if cfg.use_mamba3_first_layer else None
-    has_ext = cfg.use_external_engram and cfg.external_engram_layer < cfg.n_write_layers
+    has_ext = cfg.use_external_engram and cfg.external_engram_layer < cfg.n_exec_write_layers
     ext_params = self.variables["params"]["ext_engram"] if has_ext else None
     ext_eval = ExternalEngramGate(cfg, parent=None) if has_ext else None
+
+    ext_on_mamba = has_ext and cfg.use_mamba3_first_layer and (cfg.external_engram_layer % lpb == 0)
+    ext_on_attn = has_ext and (not cfg.use_mamba3_first_layer or (cfg.external_engram_layer % lpb != 0))
 
     def _maybe_ext_engram(x_in, m_in, ec_in, l_glob):
       if not has_ext:
@@ -1074,7 +1122,8 @@ class LoomRecurrentTrunkStep(nn.Module):
     def _attn_body(carry, xs):
       x_c, m_c, ec_c = carry
       l_g, lp, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l = xs
-      x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_g)
+      if ext_on_attn:
+        x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_g)
       x_c, m_c, kl_n, vl_n, ck_n, cv_n = attn_eval.apply(
           {"params": lp},
           x_c,
@@ -1093,9 +1142,13 @@ class LoomRecurrentTrunkStep(nn.Module):
 
     def _group_blk(arr):
       sw = jnp.swapaxes(arr, 0, 1)
-      return sw.reshape((n_wb, attn_lpb) + sw.shape[1:])
+      return sw.reshape((n_eb, attn_lpb) + sw.shape[1:])
 
-    l_all = jnp.arange(cfg.n_write_layers, dtype=jnp.int32).reshape(n_wb, lpb)
+    sched = cfg.resolved_trunk_schedule
+    n_eb = cfg.n_exec_write_blocks
+    n_ea = cfg.n_exec_write_attn_layers
+    phys_blk_xs = jnp.array(sched, dtype=jnp.int32)
+    l_all = jnp.arange(cfg.n_exec_write_layers, dtype=jnp.int32).reshape(n_eb, lpb)
     layer_params_blk = jax.tree.map(
         lambda a: a.reshape((n_wb, attn_lpb) + a.shape[1:]), attn_params
     )
@@ -1103,8 +1156,8 @@ class LoomRecurrentTrunkStep(nn.Module):
     vl_blk = _group_blk(boundary.prev_loc_v)
     ck_blk = _group_blk(boundary.prev_conv_k)
     cv_blk = _group_blk(boundary.prev_conv_v)
-    kg_blk = _group_blk(k_glob_buf[:, :n_wa])
-    vg_blk = _group_blk(v_glob_buf[:, :n_wa])
+    kg_blk = _group_blk(k_glob_buf[:, :n_ea])
+    vg_blk = _group_blk(v_glob_buf[:, :n_ea])
 
     if cfg.use_mamba3_first_layer:
       l_m_xs = l_all[:, 0]
@@ -1114,8 +1167,11 @@ class LoomRecurrentTrunkStep(nn.Module):
 
       def _block_body(carry, bxs):
         x_c, m_c, ec_c = carry
-        l_m, mp, m_prev, ms_prev, l_a, lp_a, kl_a, vl_a, ck_a, cv_a, kg_a, vg_a = bxs
-        x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_m)
+        phys_b, l_m, m_prev, ms_prev, l_a, kl_a, vl_a, ck_a, cv_a, kg_a, vg_a = bxs
+        mp = jax.tree.map(lambda a: a[phys_b], mamba_params)
+        lp_a = jax.tree.map(lambda a: a[phys_b], layer_params_blk)
+        if ext_on_mamba:
+          x_c, m_c, ec_c = _maybe_ext_engram(x_c, m_c, ec_c, l_m)
         x_c, m_c, m_next, ms_next = mamba_eval.apply(
             {"params": mp}, x_c, m_c, m_prev, ms_prev, method=LoomMamba3Layer.forward_chunk
         )
@@ -1127,27 +1183,36 @@ class LoomRecurrentTrunkStep(nn.Module):
       (x_out, m_out, next_ec), (mamba_xs, ms_xs, (kl_b, vl_b, ck_b, cv_b)) = jax.lax.scan(
           _block_body,
           (x, m_stream, boundary.prev_engram_conv),
-          (l_m_xs, mamba_params, mamba_prev_xs, mshift_prev_xs, l_a_xs, layer_params_blk, kl_blk, vl_blk, ck_blk, cv_blk, kg_blk, vg_blk),
+          (phys_blk_xs, l_m_xs, mamba_prev_xs, mshift_prev_xs, l_a_xs, kl_blk, vl_blk, ck_blk, cv_blk, kg_blk, vg_blk),
       )
       next_mamba = jax.tree.map(lambda a: jnp.swapaxes(a, 0, 1), mamba_xs)
       next_mshift = jnp.swapaxes(ms_xs, 0, 1)
-      kl_out = kl_b.reshape((n_wa,) + kl_b.shape[2:])
-      vl_out = vl_b.reshape((n_wa,) + vl_b.shape[2:])
-      ck_out = ck_b.reshape((n_wa,) + ck_b.shape[2:])
-      cv_out = cv_b.reshape((n_wa,) + cv_b.shape[2:])
+      kl_out = kl_b.reshape((n_ea,) + kl_b.shape[2:])
+      vl_out = vl_b.reshape((n_ea,) + vl_b.shape[2:])
+      ck_out = ck_b.reshape((n_ea,) + ck_b.shape[2:])
+      cv_out = cv_b.reshape((n_ea,) + cv_b.shape[2:])
     else:
+      phys_attn_idx = jnp.concatenate(
+          [jnp.arange(attn_lpb, dtype=jnp.int32) + b * attn_lpb for b in sched]
+      )
+
+      def _attn_body_indexed(carry, xs):
+        p_idx, l_g, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l = xs
+        lp = jax.tree.map(lambda a: a[p_idx], attn_params)
+        return _attn_body(carry, (l_g, lp, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l))
+
       (x_out, m_out, next_ec), (kl_out, vl_out, ck_out, cv_out) = jax.lax.scan(
-          _attn_body,
+          _attn_body_indexed,
           (x, m_stream, boundary.prev_engram_conv),
           (
-              jnp.arange(n_wa, dtype=jnp.int32),
-              attn_params,
+              phys_attn_idx,
+              jnp.arange(n_ea, dtype=jnp.int32),
               jnp.swapaxes(boundary.prev_loc_k, 0, 1),
               jnp.swapaxes(boundary.prev_loc_v, 0, 1),
               jnp.swapaxes(boundary.prev_conv_k, 0, 1),
               jnp.swapaxes(boundary.prev_conv_v, 0, 1),
-              jnp.swapaxes(k_glob_buf[:, :n_wa], 0, 1),
-              jnp.swapaxes(v_glob_buf[:, :n_wa], 0, 1),
+              jnp.swapaxes(k_glob_buf[:, :n_ea], 0, 1),
+              jnp.swapaxes(v_glob_buf[:, :n_ea], 0, 1),
           ),
       )
       next_mamba = boundary.prev_mamba
@@ -1184,8 +1249,8 @@ def _loom_trunk_fwd(trunk_params, tok_chunks, e23_chunks, e2_chunks, cfg: LoomYA
   seq_len = m_chunks * w
   dtype = cfg.dtype
 
-  k_buf0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
-  v_buf0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  k_buf0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
   bnd0 = make_zero_loom_boundary(bsz, cfg)
 
   def _body(carry, xs):
@@ -1220,8 +1285,8 @@ def _loom_trunk_bwd(cfg: LoomYAMConfig, residuals, cotangents):
   def _rev(carry, xs):
     dp, dka, dva, dbnd_next = carry
     c, tok_c, e23_c, e2_c, bnd_c, dx_c, dm_c = xs
-    dnk_f32 = jax.lax.dynamic_slice(dka, (0, 0, 0, c * w, 0), (bsz, cfg.n_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
-    dnv_f32 = jax.lax.dynamic_slice(dva, (0, 0, 0, c * w, 0), (bsz, cfg.n_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
+    dnk_f32 = jax.lax.dynamic_slice(dka, (0, 0, 0, c * w, 0), (bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
+    dnv_f32 = jax.lax.dynamic_slice(dva, (0, 0, 0, c * w, 0), (bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, w, cfg.head_dim))
 
     def _one(p, tok, e23, e2, bnd, kb, vb):
       return trunk.apply({"params": p}, tok, e23, e2, bnd, kb, vb, c)
@@ -1291,6 +1356,9 @@ class LoomCodaChunkStep(nn.Module):
     cfg = self.cfg
     m_num, bsz, w, d_model = x_chunks.shape
     dtype = cfg.dtype
+
+    if self.is_initializing() and not cfg.tie_embeddings:
+      _ = self.lm_head(jnp.zeros((1, 1, d_model), dtype=dtype))
 
     if cfg.n_coda_layers == 0:
       return self.final_norm(x_chunks.swapaxes(0, 1).reshape(bsz, m_num * w, d_model))
@@ -1440,6 +1508,16 @@ class LoomYAMModel(nn.Module):
         embedding_init=nn.initializers.normal(stddev=0.02),
         name="embed",
     )
+    if self.cfg.donor_embed_dim > 0:
+      self.donor_embed_norm = RMSNorm(eps=self.cfg.rms_norm_eps, name="donor_embed_norm")
+      self.donor_embed_proj = nn.Dense(
+          self.cfg.d_model,
+          use_bias=False,
+          kernel_init=nn.initializers.zeros,
+          dtype=self.cfg.dtype,
+          param_dtype=jnp.float32,
+          name="donor_embed_proj",
+      )
     self.trunk = LoomRecurrentTrunkStep(self.cfg, name="trunk")
     self.coda_and_head = LoomCodaChunkStep(self.cfg, name="coda_and_head")
 
@@ -1449,6 +1527,7 @@ class LoomYAMModel(nn.Module):
       targets: jax.Array | None = None,
       engram_23: jax.Array | None = None,
       engram_2: jax.Array | None = None,
+      donor_embeds: jax.Array | None = None,
   ) -> jax.Array:
     cfg = self.cfg
     bsz, seq_len = input_ids.shape
@@ -1456,6 +1535,13 @@ class LoomYAMModel(nn.Module):
     m_chunks = seq_len // w
 
     tok_emb = self.embed(input_ids).astype(cfg.dtype)
+    if cfg.donor_embed_dim > 0:
+      de = (
+          jnp.zeros((bsz, seq_len, cfg.donor_embed_dim), dtype=cfg.dtype)
+          if donor_embeds is None
+          else donor_embeds.astype(cfg.dtype)
+      )
+      tok_emb = tok_emb + self.donor_embed_proj(self.donor_embed_norm(de))
     tok_chunks = tok_emb.reshape(bsz, m_chunks, w, cfg.d_model).swapaxes(0, 1)
 
     if cfg.use_external_engram:
@@ -1464,11 +1550,13 @@ class LoomYAMModel(nn.Module):
           if engram_23 is None
           else engram_23.astype(cfg.dtype)
       )
-      e2 = (
-          jnp.zeros((bsz, seq_len, cfg.external_engram_dim_2), dtype=cfg.dtype)
-          if engram_2 is None
-          else engram_2.astype(cfg.dtype)
-      )
+      if engram_2 is not None:
+        e2 = engram_2.astype(cfg.dtype)
+      elif engram_23 is not None and e23.shape[-1] >= cfg.external_engram_dim_2:
+        # Bigram heads (0..H-1) are a prefix of engram_23; slice on device to avoid duplicating H2D transfer
+        e2 = e23[..., : cfg.external_engram_dim_2]
+      else:
+        e2 = jnp.zeros((bsz, seq_len, cfg.external_engram_dim_2), dtype=cfg.dtype)
       e23_chunks = e23.reshape(bsz, m_chunks, w, cfg.external_engram_dim_23).swapaxes(0, 1)
       e2_chunks = e2.reshape(bsz, m_chunks, w, cfg.external_engram_dim_2).swapaxes(0, 1)
     else:
@@ -1477,8 +1565,8 @@ class LoomYAMModel(nn.Module):
 
     if self.is_initializing():
       bnd0 = make_zero_loom_boundary(bsz, cfg)
-      kb0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
-      vb0 = jnp.zeros((bsz, cfg.n_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+      kb0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+      vb0 = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
       x0, m0, _, _, _ = self.trunk(
           tok_chunks[0], e23_chunks[0], e2_chunks[0], bnd0, kb0, vb0, jnp.array(0, dtype=jnp.int32)
       )
@@ -1491,8 +1579,8 @@ class LoomYAMModel(nn.Module):
           trunk_params, tok_chunks, e23_chunks, e2_chunks, cfg
       )
 
-    k_coda = k_buf[:, cfg.n_write_attn_layers :]
-    v_coda = v_buf[:, cfg.n_write_attn_layers :]
+    k_coda = k_buf[:, cfg.n_exec_write_attn_layers :]
+    v_coda = v_buf[:, cfg.n_exec_write_attn_layers :]
     h_final = self.coda_and_head(x_chunks, m_chunks_out, k_coda, v_coda)
 
     if cfg.tie_embeddings:
@@ -1506,14 +1594,24 @@ class LoomYAMModel(nn.Module):
 
 
 def count_loom_parameters(params: Any) -> dict[str, int]:
-  """Summarize Loom-YAM v2 parameter counts by top-level component."""
+  """Summarize Loom-YAM v2 parameter counts by top-level component.
+
+  `non_embed` excludes both input `embed` and any untied output `lm_head` so it
+  always reflects pure backbone (trunk + coda + donor adapter) parameters.
+  """
   out: dict[str, int] = {}
   total = 0
   for k, v in params.items():
     n = sum(int(x.size) for x in jax.tree.leaves(v))
     out[k] = n
     total += n
-  out["non_embed"] = total - out.get("embed", 0)
+  lm_head_n = 0
+  coda = params.get("coda_and_head") if hasattr(params, "get") else None
+  if coda is not None and hasattr(coda, "__contains__") and "lm_head" in coda:
+    lm_head_n = sum(int(x.size) for x in jax.tree.leaves(coda["lm_head"]))
+    out["lm_head"] = lm_head_n
+    out["coda_only"] = out["coda_and_head"] - lm_head_n
+  out["non_embed"] = total - out.get("embed", 0) - lm_head_n
   out["total"] = total
   return out
 
@@ -1551,11 +1649,20 @@ def make_loom_train_step(
     optimizer: optax.GradientTransformation,
     mesh: Mesh,
     state_shardings: tuple[Any, Any, Any],
+    use_donor_inputs: bool = False,
 ):
-  """Explicit `shard_map` ZeRO-1 training step for Loom-YAM v2 (TPU v5e-8 & CUDA GPU)."""
+  """Explicit `shard_map` ZeRO-1 training step for Loom-YAM v2 (TPU v5e-8 & CUDA GPU).
+
+  When `use_donor_inputs=True`, the returned jitted step accepts
+  `(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23)`
+  where donor tensors have shape `[grad_accum, global_batch, seq_len, dim]` and are
+  sharded strictly across `"data"` with zero accelerator VRAM for frozen donor tables.
+  Bigram `engram_2` is sliced on device from `engram_23[..., :external_engram_dim_2]`.
+  """
   step_sharding, param_shardings, opt_shardings = state_shardings
   replicated = NamedSharding(mesh, P())
   batch_sharding = NamedSharding(mesh, P(None, "data", None))
+  donor_sharding = NamedSharding(mesh, P(None, "data", None, None))
   n_devices = mesh.size
   grad_out_specs = jax.tree.map(lambda s: s.spec, param_shardings)
   model = LoomYAMModel(model_cfg)
@@ -1576,7 +1683,21 @@ def make_loom_train_step(
       ) / float(n_devices)
     return jax.lax.psum(g_f32, "data") / float(n_devices)
 
-  def _step(step, params_fp32, opt_state, input_ids, targets):
+  def _zero_sharded_leaf(p: jax.Array, pspec: P) -> jax.Array:
+    shape = list(p.shape)
+    spec_tuple = tuple(pspec)
+    if n_devices > 1 and "data" in spec_tuple:
+      ax = spec_tuple.index("data")
+      shape[ax] = shape[ax] // n_devices
+    return jnp.zeros(tuple(shape), dtype=jnp.float32)
+
+  batch_specs = (
+      (P(None, "data", None), P(None, "data", None), P(None, "data", None, None), P(None, "data", None, None))
+      if use_donor_inputs
+      else (P(None, "data", None), P(None, "data", None))
+  )
+
+  def _run_step(step, params_fp32, opt_state, *batch_args):
     params_compute = jax.tree.map(
         lambda x: jax.lax.with_sharding_constraint(
             x.astype(jnp.float32 if x.size <= 65_536 else model_cfg.dtype), replicated
@@ -1585,38 +1706,50 @@ def make_loom_train_step(
     )
     params_in_specs = jax.tree.map(lambda _: P(), params_fp32)
 
-    def _local_microbatch_loop(p_comp, xs_local, ys_local):
-      def _loss_fn(p, xb, yb):
-        raw_loss = model.apply({"params": p}, xb, targets=yb)
+    def _local_microbatch_loop(p_comp, *local_args):
+      def _loss_fn(p, *mb_args):
+        if use_donor_inputs:
+          xb, yb, deb, e23b = mb_args
+          raw_loss = model.apply(
+              {"params": p},
+              xb,
+              targets=yb,
+              engram_23=e23b if model_cfg.use_external_engram else None,
+              engram_2=None,
+              donor_embeds=deb if model_cfg.donor_embed_dim > 0 else None,
+          )
+        else:
+          xb, yb = mb_args
+          raw_loss = model.apply({"params": p}, xb, targets=yb)
         return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
 
-      def _accum_body(carry, xy):
-        g_acc, loss_acc = carry
-        xb, yb = xy
-        (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xb, yb)
-        grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
-        return (jax.tree.map(jnp.add, g_acc, grads_sharded), loss_acc + loss_b), None
-
-      (_, loss0), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, xs_local[0], ys_local[0])
-      g_acc0 = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
-      if train_cfg.grad_accum_steps > 1:
-        (g_acc, loss_sum), _ = jax.lax.scan(
-            _accum_body, (g_acc0, loss0), (xs_local[1:], ys_local[1:])
+      if train_cfg.grad_accum_steps == 1:
+        (_, loss_mean), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(
+            p_comp, *(a[0] for a in local_args)
         )
-        inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
-        g_acc = jax.tree.map(lambda g: g * inv_ga, g_acc)
-        loss_mean = loss_sum * inv_ga
+        g_acc = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
       else:
-        g_acc, loss_mean = g_acc0, loss0
+        def _accum_body(carry, batch_slice):
+          g_acc_c, loss_acc = carry
+          (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, *batch_slice)
+          grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
+          return (jax.tree.map(jnp.add, g_acc_c, grads_sharded), loss_acc + loss_b), None
+
+        g_init = jax.tree.map(_zero_sharded_leaf, p_comp, grad_out_specs)
+        loss_init = jnp.asarray(0.0, dtype=jnp.float32)
+        (g_sum, loss_sum), _ = jax.lax.scan(_accum_body, (g_init, loss_init), local_args)
+        inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
+        g_acc = jax.tree.map(lambda g: g * inv_ga, g_sum)
+        loss_mean = loss_sum * inv_ga
       loss_global = jax.lax.pmean(loss_mean, "data") if n_devices > 1 else loss_mean
       return g_acc, loss_global
 
     grads_sharded, loss = _run_shard_map(
         _local_microbatch_loop,
         mesh=mesh,
-        in_specs=(params_in_specs, P(None, "data", None), P(None, "data", None)),
+        in_specs=(params_in_specs, *batch_specs),
         out_specs=(grad_out_specs, P()),
-    )(params_compute, input_ids, targets)
+    )(params_compute, *batch_args)
 
     sq_norm = sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(grads_sharded))
     grad_norm = jnp.sqrt(sq_norm + 1e-30)
@@ -1624,9 +1757,34 @@ def make_loom_train_step(
     new_params = optax.apply_updates(params_fp32, updates)
     return step + 1, new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm}
 
+  if use_donor_inputs:
+    def _step(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23):
+      return _run_step(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23)
+
+    in_shardings = (
+        step_sharding,
+        param_shardings,
+        opt_shardings,
+        batch_sharding,
+        batch_sharding,
+        donor_sharding,
+        donor_sharding,
+    )
+  else:
+    def _step(step, params_fp32, opt_state, input_ids, targets):
+      return _run_step(step, params_fp32, opt_state, input_ids, targets)
+
+    in_shardings = (
+        step_sharding,
+        param_shardings,
+        opt_shardings,
+        batch_sharding,
+        batch_sharding,
+    )
+
   return jax.jit(
       _step,
-      in_shardings=(step_sharding, param_shardings, opt_shardings, batch_sharding, batch_sharding),
+      in_shardings=in_shardings,
       out_shardings=(step_sharding, param_shardings, opt_shardings, replicated),
       donate_argnums=(1, 2),
   )
