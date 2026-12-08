@@ -678,6 +678,43 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   assert all(np.isfinite(v) and v > 0.0 for v in s5["dyn_over_stat_ports"])
   assert np.all(np.isfinite(np.asarray(s5["rope_vs_nope_rms"])))
 
+  # 3b. Verify sequential memmap streaming gather matches direct indexing on BOTH raw binary & .npy memmaps (offset>0)
+  seq_gather = ns_probe["_sequential_gather_rows"]
+  raw_mm_path = tmp_path / "test_raw_stream.bin"
+  raw_data = np.arange(64 * 16, dtype=np.uint8).reshape(64, 16)
+  raw_data.tofile(raw_mm_path)
+  raw_mm = np.memmap(raw_mm_path, dtype=np.uint8, mode="r", shape=(64, 16))
+  q_rows = np.array([0, 3, 17, 18, 41, 63], dtype=np.int64)
+  assert np.array_equal(seq_gather(raw_mm, q_rows, chunk_bytes=128), raw_data[q_rows])
+
+  npy_mm_path = tmp_path / "test_npy_stream.npy"
+  npy_data = np.linspace(-2.0, 2.0, 64 * 8, dtype=np.float16).reshape(64, 8)
+  np.save(npy_mm_path, npy_data)
+  npy_mm = np.load(npy_mm_path, mmap_mode="r")
+  assert npy_mm.offset > 0
+  assert np.array_equal(seq_gather(npy_mm, q_rows, chunk_bytes=128), npy_data[q_rows])
+
+  # Verify pre-gathered cached donor tensors match on-the-fly gather_donor_tensors bit-for-bit
+  sp0 = next(iter(ns_probe["eval_splits"].values()))
+  de_ref, e23_ref = ns_probe["donor_bundle"].gather_donor_tensors(
+      sp0.u2, sp0.u1, sp0.u0, want_donor_embed=True, want_engram=True
+  )
+  assert np.array_equal(sp0.donor_embeds, de_ref)
+  assert np.array_equal(sp0.engram_23, e23_ref)
+
+  # Verify early-exit on trailing all-pad chunks matches full-chunk eval on valid positions
+  nll_full_short = ns_probe["run_chunked_forward_eval"](
+      sp0.input_ids[1:2], sp0.targets[1:2], sp0.donor_embeds[1:2], sp0.engram_23[1:2],
+      mode="full_2pass", valid_mask_np=None,
+  )
+  nll_early_short = ns_probe["run_chunked_forward_eval"](
+      sp0.input_ids[1:2], sp0.targets[1:2], sp0.donor_embeds[1:2], sp0.engram_23[1:2],
+      mode="full_2pass", valid_mask_np=sp0.valid_mask[1:2],
+  )
+  vm_short = sp0.valid_mask[1:2]
+  assert np.allclose(nll_early_short[vm_short], nll_full_short[vm_short], atol=1e-6)
+  assert np.all(nll_early_short[:, 16:] == 0.0)
+
   # 4. Also verify bfloat16 probe mode passes the relative closure assertion cleanly
   old_sys_path = list(sys.path)
   sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]

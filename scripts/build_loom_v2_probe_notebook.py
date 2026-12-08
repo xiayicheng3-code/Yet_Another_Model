@@ -174,6 +174,7 @@ GATHER_WORKERS = 0
 EVAL_SEQS_PER_DOMAIN = 16       # 16 x 4 = 64 single-doc seqs (~131k tok) for held-out BPB & counterfactual ablations
 PROBE_SEQS_PER_DOMAIN = 4       # 4 x 4 = 16 single-doc seqs (~32.8k tok) for 18x18 & 36x36 dual-stream similarity
 EVAL_BATCH_SIZE = 4
+CPU_FAST_AUTO_SCALE = True      # On CPU backend, auto-cap to 8/2 seqs/domain (~15-20 min total on 4-vCPU Kaggle CPU)
 MIN_SINGLE_DOC_TOKENS = 512     # Strictly single-document eval (right-padded + masked; ZERO cross-doc packing!)
 EVAL_SHARD_SEED = 999_999       # Jumps to untouched HF Parquet/JSONL shards (zero overlap with shard-0 training)
 HF_TOKEN = None
@@ -309,6 +310,19 @@ else:
 OUT_PATH = Path(OUT_DIR)
 OUT_PATH.mkdir(parents=True, exist_ok=True)
 
+if _backend == "cpu" and not QUICK_TINY_TEST and CPU_FAST_AUTO_SCALE:
+  _orig_eval, _orig_probe = EVAL_SEQS_PER_DOMAIN, PROBE_SEQS_PER_DOMAIN
+  EVAL_SEQS_PER_DOMAIN = min(EVAL_SEQS_PER_DOMAIN, 8)
+  PROBE_SEQS_PER_DOMAIN = min(PROBE_SEQS_PER_DOMAIN, 2)
+  EVAL_BATCH_SIZE = min(EVAL_BATCH_SIZE, EVAL_SEQS_PER_DOMAIN)
+  if (EVAL_SEQS_PER_DOMAIN, PROBE_SEQS_PER_DOMAIN) != (_orig_eval, _orig_probe):
+    print(
+        f"[cpu] CPU_FAST_AUTO_SCALE active: EVAL_SEQS_PER_DOMAIN={EVAL_SEQS_PER_DOMAIN} "
+        f"(was {_orig_eval}), PROBE_SEQS_PER_DOMAIN={PROBE_SEQS_PER_DOMAIN} (was {_orig_probe}). "
+        "Set CPU_FAST_AUTO_SCALE = False for full GPU/TPU counts.",
+        flush=True,
+    )
+
 print(f"JAX {jax.__version__} | Flax {flax.__version__}")
 print(f"Backend: {_backend} | Device kind: {_dev_kind or 'cpu'} | Devices: {len(_devs)} | Probe dtype: {ACTIVE_DTYPE}")
 '''
@@ -331,6 +345,73 @@ def _should_preload_donor_ram() -> bool:
   except Exception:
     pass
   return False
+
+
+def _sequential_gather_rows(
+    arr: np.ndarray,
+    sorted_unique_rows: np.ndarray,
+    chunk_bytes: int = 64 * 1024 * 1024,
+    label: str = "",
+) -> np.ndarray:
+  """Gather `sorted_unique_rows` from `arr`, streaming 64 MiB sequential chunks if `arr` is a large memmap.
+
+  Avoids millions of random 4 KiB page faults on FUSE-mounted `/kaggle/input` datasets while keeping
+  peak temporary RAM bounded to `chunk_bytes` (~64 MiB).
+  """
+  rows = np.asarray(sorted_unique_rows, dtype=np.int64)
+  row_shape = arr.shape[1:]
+  if rows.size == 0:
+    return np.empty((0,) + row_shape, dtype=arr.dtype)
+
+  if (
+      not isinstance(arr, np.memmap)
+      or arr.nbytes <= chunk_bytes
+      or not arr.flags.c_contiguous
+      or getattr(arr, "filename", None) is None
+  ):
+    return np.asarray(arr[rows])
+
+  n_rows = int(arr.shape[0])
+  row_bytes = (int(np.prod(row_shape)) if row_shape else 1) * int(arr.dtype.itemsize)
+  rows_per_chunk = max(1, int(chunk_bytes) // max(row_bytes, 1))
+  base_offset = int(getattr(arr, "offset", 0))
+  out = np.empty((int(rows.size),) + row_shape, dtype=arr.dtype)
+
+  t0 = time.perf_counter()
+  bytes_read = 0
+  next_log_bytes = 2 * 1024 * 1024 * 1024  # log every ~2 GiB streamed
+  with open(arr.filename, "rb") as f:
+    for r0 in range(0, n_rows, rows_per_chunk):
+      r1 = min(r0 + rows_per_chunk, n_rows)
+      i0 = int(np.searchsorted(rows, r0, side="left"))
+      i1 = int(np.searchsorted(rows, r1, side="left"))
+      if i0 >= i1:
+        continue
+      n_read = (r1 - r0) * row_bytes
+      f.seek(base_offset + r0 * row_bytes)
+      buf = f.read(n_read)
+      if len(buf) != n_read:
+        raise EOFError(f"Short read on {arr.filename}: expected {n_read} bytes, got {len(buf)}")
+      chunk_arr = np.frombuffer(buf, dtype=arr.dtype).reshape((r1 - r0,) + row_shape)
+      out[i0:i1] = chunk_arr[rows[i0:i1] - r0]
+      bytes_read += n_read
+      if label and bytes_read >= next_log_bytes:
+        dt = max(time.perf_counter() - t0, 1e-6)
+        print(
+            f"[donor] Sequential stream {label}: {bytes_read / (1024 ** 3):.1f}/{arr.nbytes / (1024 ** 3):.1f} GiB "
+            f"({bytes_read / (1024 ** 2 * dt):.0f} MiB/s, {dt:.1f}s)",
+            flush=True,
+        )
+        next_log_bytes += 2 * 1024 * 1024 * 1024
+
+  if label:
+    dt = max(time.perf_counter() - t0, 1e-6)
+    print(
+        f"[donor] Streamed {label}: {int(rows.size):,d} unique rows from {bytes_read / (1024 ** 3):.2f} GiB "
+        f"in {dt:.1f}s ({bytes_read / (1024 ** 2 * dt):.0f} MiB/s)",
+        flush=True,
+    )
+  return out
 
 
 class DonorArtifactBundle:
@@ -534,6 +615,103 @@ class DonorArtifactBundle:
         e23_f.reshape(lead + (eg_w,)),
     )
 
+  def pregather_eval_splits(
+      self,
+      splits: dict[str, Any],
+      want_donor_embed: bool,
+      want_engram: bool,
+      chunk_bytes: int = 64 * 1024 * 1024,
+  ) -> None:
+    """Gather & cache float16 donor tensors for every eval split in ONE sequential pass.
+
+    Eliminates repeated random page-fault storms across FUSE-mounted `/kaggle/input` memmaps
+    when running 5 ablation modes + the Step-5 probe (caching ~512 MiB-1 GiB total in host RAM).
+    """
+    t0 = time.perf_counter()
+    do_de = bool(want_donor_embed and self.has_donor_embed)
+    do_eg = bool(want_engram and self.has_engram)
+    de_w = self.donor_embed_dim if do_de else max(1, int(self.fallback_donor_dim))
+    eg_w = self.engram_dim_23 if do_eg else max(1, int(self.fallback_engram_dim))
+
+    dom_names = list(splits.keys())
+    shapes = {d: splits[d].u0.shape for d in dom_names}
+    tok_counts = {d: int(splits[d].u0.size) for d in dom_names}
+
+    if do_de:
+      max_emb_id = self.donor_embed_mm.shape[0] - 1
+      all_u0 = np.concatenate(
+          [np.clip(np.asarray(splits[d].u0, dtype=np.int64).reshape(-1), 0, max_emb_id) for d in dom_names],
+          axis=0,
+      )
+      uniq_u0, inv_u0 = np.unique(all_u0, return_inverse=True)
+      u_de = _sequential_gather_rows(
+          self.donor_embed_mm, uniq_u0, chunk_bytes=chunk_bytes, label="donor_embed"
+      ).astype(np.float16, copy=False)
+      off = 0
+      for d in dom_names:
+        nt = tok_counts[d]
+        splits[d].donor_embeds = u_de[inv_u0[off : off + nt]].reshape(shapes[d] + (de_w,))
+        off += nt
+      del all_u0, uniq_u0, inv_u0, u_de
+    else:
+      for d in dom_names:
+        splits[d].donor_embeds = np.zeros(shapes[d] + (de_w,), dtype=np.float16)
+
+    uniq_eg_str = "disabled"
+    if do_eg:
+      rows_parts = []
+      for d in dom_names:
+        sp = splits[d]
+        rows_parts.append(
+            compute_qwen4_ple_rows(
+                np.asarray(sp.u2, dtype=np.int64).reshape(-1),
+                np.asarray(sp.u1, dtype=np.int64).reshape(-1),
+                np.asarray(sp.u0, dtype=np.int64).reshape(-1),
+                multipliers=self.engram_multipliers,
+                head_vocabs=self.engram_head_vocabs,
+                head_offsets=self.engram_head_offsets,
+                heads_per_ngram=self.engram_heads_per_ngram,
+            )
+        )
+      all_rows = np.concatenate(rows_parts, axis=0)  # [N_all_tok, n_heads]
+      del rows_parts
+      n_heads = int(all_rows.shape[1])
+      uniq_rows, inv_rows = np.unique(all_rows.reshape(-1), return_inverse=True)
+      uniq_eg_str = f"{int(uniq_rows.size):,d}/{int(all_rows.size):,d}"
+      del all_rows
+      u_packed = _sequential_gather_rows(
+          self.engram_packed_mm, uniq_rows, chunk_bytes=chunk_bytes, label="engram_4bit"
+      )
+      u_scales = _sequential_gather_rows(
+          self.engram_scales_mm, uniq_rows, chunk_bytes=chunk_bytes, label="engram_scales"
+      )
+      u_vals = gather_dequant_4bit_rows(
+          u_packed, u_scales, np.arange(int(uniq_rows.size), dtype=np.int64),
+          quant_format=self.engram_quant_format,
+          group_size=self.engram_group_size,
+          out_dtype=np.float16,
+      )
+      del u_packed, u_scales, uniq_rows
+      off = 0
+      for d in dom_names:
+        nt = tok_counts[d]
+        n_idx = nt * n_heads
+        splits[d].engram_23 = u_vals[inv_rows[off : off + n_idx]].reshape(shapes[d] + (eg_w,))
+        off += n_idx
+      del u_vals, inv_rows
+    else:
+      for d in dom_names:
+        splits[d].engram_23 = np.zeros(shapes[d] + (eg_w,), dtype=np.float16)
+
+    cached_mib = sum(
+        int(splits[d].donor_embeds.nbytes) + int(splits[d].engram_23.nbytes) for d in dom_names
+    ) / (1024 ** 2)
+    print(
+        f"[donor] Pre-gathered & cached all eval splits in {time.perf_counter() - t0:.1f}s "
+        f"({cached_mib:.1f} MiB float16 RAM | unique engram rows={uniq_eg_str})",
+        flush=True,
+    )
+
 
 donor_bundle = DonorArtifactBundle.discover(DONOR_SEARCH_DIRS)
 print(
@@ -641,11 +819,6 @@ probe_mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
 rep_sharding = NamedSharding(probe_mesh, P())
 _model = LoomYAMModel(model_cfg)
 
-@jax.jit(out_shardings=rep_sharding)
-def _init_replicated_params(rng_key):
-  return _model.init(rng_key, jnp.zeros((1, model_cfg.seq_len), dtype=jnp.int32))["params"]
-
-params_fp32 = _init_replicated_params(jax.random.PRNGKey(SEED))
 ckpt_cand = resolve_resume_checkpoint(
     resume_ckpt_path=CKPT_PATH,
     auto_resume_latest=True,
@@ -654,6 +827,16 @@ ckpt_cand = resolve_resume_checkpoint(
     verbose=True,
 )
 if ckpt_cand is not None:
+  _t_ck0 = time.perf_counter()
+  # Build target pytree via jax.eval_shape (<1s) instead of full PRNG init (~85s on CPU)
+  _param_shapes = jax.eval_shape(
+      lambda k: _model.init(k, jnp.zeros((1, model_cfg.seq_len), dtype=jnp.int32))["params"],
+      jax.random.PRNGKey(SEED),
+  )
+  params_fp32 = jax.tree.map(
+      lambda s: jax.device_put(jnp.zeros(s.shape, dtype=s.dtype), rep_sharding),
+      _param_shapes,
+  )
   _, params_fp32, _ = restore_checkpoint(
       ckpt_cand.path,
       jnp.array(0, dtype=jnp.int32),
@@ -663,8 +846,17 @@ if ckpt_cand is not None:
   )
   restored_step = int(ckpt_cand.step)
   restored_ckpt_path = str(ckpt_cand.path)
-  print(f"[ckpt] Restored weights from {restored_ckpt_path} (step={restored_step})!", flush=True)
+  print(
+      f"[ckpt] Restored weights from {restored_ckpt_path} (step={restored_step}) "
+      f"in {time.perf_counter() - _t_ck0:.1f}s!",
+      flush=True,
+  )
 elif ALLOW_RANDOM_INIT_FALLBACK:
+  @jax.jit(out_shardings=rep_sharding)
+  def _init_replicated_params(rng_key):
+    return _model.init(rng_key, jnp.zeros((1, model_cfg.seq_len), dtype=jnp.int32))["params"]
+
+  params_fp32 = _init_replicated_params(jax.random.PRNGKey(SEED))
   restored_step = 0
   restored_ckpt_path = "random_init_fallback"
   print("[ckpt] WARNING: No checkpoint found; running on freshly initialized weights (fallback enabled).", flush=True)
@@ -704,6 +896,8 @@ class DomainEvalSplit:
   stream_mean_doc_tokens: float
   stream_mean_doc_bytes: float
   stream_bytes_per_tok: float
+  donor_embeds: np.ndarray | None = None  # [N, T, D_de] float16 (pre-gathered once!)
+  engram_23: np.ndarray | None = None     # [N, T, D_eg] float16 (pre-gathered once!)
 
 
 def _count_raw_doc_tokens_and_bytes(text: str) -> tuple[int, int]:
@@ -907,6 +1101,11 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
 
 
 eval_splits = _collect_heldout_single_doc_splits(EVAL_SEQS_PER_DOMAIN)
+donor_bundle.pregather_eval_splits(
+    eval_splits,
+    want_donor_embed=model_cfg.donor_embed_dim > 0,
+    want_engram=model_cfg.use_external_engram,
+)
 
 # --- Part A: Calibrate Historical Experiment-02 Logged Training Tails to BPB ---
 # Exact token-share weighting for `_LiveOverTokStreamSampler`: E[bytes/tok] = sum(w_d * E[B_d]) / sum(w_d * E[L_d])
@@ -949,7 +1148,7 @@ print(
 )
 
 
-# --- Lean Eval-Only JIT Kernels (Zero discarded probe work!) + Diagnostic Probe JIT Kernels ---
+# --- Fused Single-Chunk Eval Kernel + Per-Layer Diagnostic Probe JIT Kernels ---
 _mamba_mod = LoomMamba3Layer(model_cfg, parent=None) if model_cfg.use_mamba3_first_layer else None
 _attn_mod = LoomAttentionLayer(model_cfg, parent=None)
 _ffn_mod = LoomFFN(model_cfg, parent=None)
@@ -986,16 +1185,7 @@ def _strictly_causal_swa_only_chunk_attn(
   return out.reshape(bsz, n_heads, w, head_dim).astype(q.dtype)
 
 
-if model_cfg.use_mamba3_first_layer:
-  @jax.jit
-  def _jit_mamba_eval_step(lp, x_in, m_in, prev_mamba, prev_m_last):
-    return _mamba_mod.apply(
-        {"params": lp}, x_in, m_in, prev_mamba, prev_m_last, method=LoomMamba3Layer.forward_chunk
-    )
-
-
-@partial(jax.jit, static_argnames=("disable_global_kv",))
-def _jit_attn_eval_step(
+def _attn_eval_body(
     lp, x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l, disable_global_kv: bool = False
 ):
   if not disable_global_kv:
@@ -1036,21 +1226,6 @@ def _jit_attn_eval_step(
   x_mid = x_in + jnp.einsum("btd,df->btf", o_heads.reshape(bsz, w, hq * dh), lp["w_o"]["kernel"].astype(cfg.dtype))
   x_out, m_out = _ffn_mod.apply({"params": lp["ffn"]}, x_mid, m_mid)
   return x_out, m_out, kl_n, vl_n, next_ck, next_cv
-
-
-if model_cfg.use_external_engram:
-  @jax.jit
-  def _jit_ext_engram_eval_step(ep, x_in, m_in, e23_c, e2_c, prev_ec):
-    return _ext_mod.apply({"params": ep}, x_in, m_in, e23_c, e2_c, prev_ec)
-
-
-@jax.jit
-def _jit_tpa_eval_step(tp, x_in, m_in, positions, prev_cbk, prev_cbv):
-  (a_k, b_k, a_v, b_v), (next_cbk, next_cbv) = _tpa_mod.apply(
-      {"params": tp}, x_in, m_in, positions, prev_cbk, prev_cbv
-  )
-  nk, nv = expand_tpa_factors_to_gqa(a_k, b_k, a_v, b_v)
-  return nk, nv, next_cbk, next_cbv
 
 
 def _trace_port_gen(port_params: Any, x_in: jax.Array, n_ports: int) -> tuple[jax.Array, jax.Array]:
@@ -1251,23 +1426,19 @@ def _slice_idx(tree, idx: int):
   return jax.tree.map(lambda a: a[idx], tree)
 
 
-def run_chunked_forward_eval(
-    ids_np: np.ndarray,
-    targets_np: np.ndarray,
-    de_np: np.ndarray,
-    e23_np: np.ndarray,
-    mode: str = "full_2pass",
-) -> np.ndarray:
-  """Execute lean chunk-by-chunk forward pass under `mode`, returning per-token `nll [B, T]`."""
+@partial(jax.jit, static_argnames=("mode",), donate_argnums=(1,))
+def _jit_eval_one_chunk(p_comp, state, ids_c, y_c, de_c, e23_c, c_arr, mode: str):
+  """Fused single-chunk eval kernel (embed + all 18 layers + TPA + coda + LM head in 1 XLA call)."""
+  bnd, k_buf, v_buf, coda_kl, coda_vl, coda_ck, coda_cv, coda_m, coda_ms = state
   cfg = model_cfg
-  bsz, seq_len = ids_np.shape
-  w = cfg.chunk_size
-  m_chunks = seq_len // w
+  bsz, w = ids_c.shape
+  s0 = c_arr * w
+  positions = s0 + jnp.arange(w, dtype=jnp.int32)
+
   sched = cfg.resolved_trunk_schedule
   lpb = cfg.layers_per_block
   attn_lpb = cfg.attn_layers_per_block
   n_ea = cfg.n_exec_write_attn_layers
-  n_ca = cfg.n_coda_attn_layers
 
   use_de = (mode != "no_donor_embed") and (cfg.donor_embed_dim > 0)
   use_eg = (mode != "no_engram") and cfg.use_external_engram and (cfg.external_engram_layer < cfg.n_exec_write_layers)
@@ -1280,160 +1451,218 @@ def run_chunked_forward_eval(
     eb_is_repeat.append(pb in seen_phys)
     seen_phys.add(pb)
 
-  bnd = make_zero_loom_boundary(bsz, cfg)
-  k_buf = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
-  v_buf = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+  e2_c = (
+      e23_c[..., : cfg.external_engram_dim_2]
+      if e23_c.shape[-1] >= cfg.external_engram_dim_2
+      else jnp.zeros((bsz, w, cfg.external_engram_dim_2), dtype=cfg.dtype)
+  )
 
+  tok_e = p_comp["embed"]["embedding"][ids_c].astype(cfg.dtype)
+  if use_de:
+    de_n = rms_norm_with_scale(de_c.astype(cfg.dtype), p_comp["donor_embed_norm"]["scale"], eps=cfg.rms_norm_eps)
+    tok_e = tok_e + jnp.einsum("bwd,df->bwf", de_n, p_comp["donor_embed_proj"]["kernel"].astype(cfg.dtype))
+  x_c = tok_e
+  m_c = jnp.einsum(
+      "bwd,df->bwf", tok_e, p_comp["trunk"]["m_init_proj"]["kernel"].astype(cfg.dtype)
+  ).reshape(bsz, w, cfg.loom_d_k, cfg.head_dim)
+
+  trunk_p = p_comp["trunk"]
+  coda_p = p_comp["coda_and_head"]
+
+  next_ec = bnd.prev_engram_conv
+  next_kl_list, next_vl_list, next_ck_list, next_cv_list = [], [], [], []
+  next_mamba_list, next_ms_list = [], []
+
+  for eb, phys_b in enumerate(sched):
+    bypass_blk = skip_pass2 and eb_is_repeat[eb]
+    if cfg.use_mamba3_first_layer:
+      l_m = eb * lpb
+      if use_eg and l_m == cfg.external_engram_layer and not bypass_blk:
+        x_c, m_c, next_ec = _ext_mod.apply({"params": trunk_p["ext_engram"]}, x_c, m_c, e23_c, e2_c, next_ec)
+      m_prev_eb = jax.tree.map(lambda a: a[:, eb], bnd.prev_mamba)
+      ms_prev_eb = bnd.prev_m_shift[:, eb]
+      if bypass_blk:
+        next_mamba_list.append(m_prev_eb)
+        next_ms_list.append(ms_prev_eb)
+      else:
+        x_c, m_c, nm, nms = _mamba_mod.apply(
+            {"params": _slice_idx(trunk_p["mamba_layers"], phys_b)},
+            x_c, m_c, m_prev_eb, ms_prev_eb,
+            method=LoomMamba3Layer.forward_chunk,
+        )
+        next_mamba_list.append(nm)
+        next_ms_list.append(nms)
+
+    for a_i in range(attn_lpb):
+      ea_idx = eb * attn_lpb + a_i
+      phys_a = phys_b * attn_lpb + a_i
+      l_a = eb * lpb + (1 if cfg.use_mamba3_first_layer else 0) + a_i
+      if use_eg and l_a == cfg.external_engram_layer and not bypass_blk:
+        x_c, m_c, next_ec = _ext_mod.apply({"params": trunk_p["ext_engram"]}, x_c, m_c, e23_c, e2_c, next_ec)
+      if bypass_blk:
+        next_kl_list.append(bnd.prev_loc_k[:, ea_idx])
+        next_vl_list.append(bnd.prev_loc_v[:, ea_idx])
+        next_ck_list.append(bnd.prev_conv_k[:, ea_idx])
+        next_cv_list.append(bnd.prev_conv_v[:, ea_idx])
+      else:
+        x_c, m_c, kl_n, vl_n, ck_n, cv_n = _attn_eval_body(
+            _slice_idx(trunk_p["attn_layers"], phys_a),
+            x_c, m_c, positions, c_arr,
+            bnd.prev_loc_k[:, ea_idx], bnd.prev_loc_v[:, ea_idx],
+            bnd.prev_conv_k[:, ea_idx], bnd.prev_conv_v[:, ea_idx],
+            k_buf[:, ea_idx], v_buf[:, ea_idx],
+            disable_global_kv=disable_global_kv,
+        )
+        next_kl_list.append(kl_n)
+        next_vl_list.append(vl_n)
+        next_ck_list.append(ck_n)
+        next_cv_list.append(cv_n)
+
+  if not disable_global_kv:
+    (a_k, b_k, a_v, b_v), (next_cbk, next_cbv) = _tpa_mod.apply(
+        {"params": trunk_p["tpa_kv"]}, x_c, m_c, positions, bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
+    )
+    nk, nv = expand_tpa_factors_to_gqa(a_k, b_k, a_v, b_v)
+    k_buf = jax.lax.dynamic_update_slice(k_buf, nk, (0, 0, 0, s0, 0))
+    v_buf = jax.lax.dynamic_update_slice(v_buf, nv, (0, 0, 0, s0, 0))
+  else:
+    next_cbk, next_cbv = bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
+
+  bnd = LoomTrunkBoundary(
+      prev_loc_k=jnp.stack(next_kl_list, axis=1),
+      prev_loc_v=jnp.stack(next_vl_list, axis=1),
+      prev_conv_k=jnp.stack(next_ck_list, axis=1),
+      prev_conv_v=jnp.stack(next_cv_list, axis=1),
+      prev_glob_conv_bk=next_cbk,
+      prev_glob_conv_bv=next_cbv,
+      prev_mamba=jax.tree.map(lambda *xs: jnp.stack(xs, axis=1), *next_mamba_list) if next_mamba_list else bnd.prev_mamba,
+      prev_m_shift=jnp.stack(next_ms_list, axis=1) if next_ms_list else bnd.prev_m_shift,
+      prev_engram_conv=next_ec,
+  )
+
+  if cfg.n_coda_layers > 0:
+    c_kl_n, c_vl_n, c_ck_n, c_cv_n, c_m_n, c_ms_n = [], [], [], [], [], []
+    for cb in range(cfg.n_coda_blocks):
+      if cfg.use_mamba3_first_layer:
+        cm_prev = jax.tree.map(lambda a: a[:, cb], coda_m)
+        cms_prev = coda_ms[:, cb]
+        x_c, m_c, nm_c, nms_c = _mamba_mod.apply(
+            {"params": _slice_idx(coda_p["mamba_layers"], cb)},
+            x_c, m_c, cm_prev, cms_prev,
+            method=LoomMamba3Layer.forward_chunk,
+        )
+        c_m_n.append(nm_c)
+        c_ms_n.append(nms_c)
+      for a_i in range(attn_lpb):
+        ca_idx = cb * attn_lpb + a_i
+        x_c, m_c, kl_n, vl_n, ck_n, cv_n = _attn_eval_body(
+            _slice_idx(coda_p["attn_layers"], ca_idx),
+            x_c, m_c, positions, c_arr,
+            coda_kl[:, ca_idx], coda_vl[:, ca_idx], coda_ck[:, ca_idx], coda_cv[:, ca_idx],
+            k_buf[:, n_ea + ca_idx], v_buf[:, n_ea + ca_idx],
+            disable_global_kv=disable_global_kv,
+        )
+        c_kl_n.append(kl_n); c_vl_n.append(vl_n); c_ck_n.append(ck_n); c_cv_n.append(cv_n)
+    coda_kl = jnp.stack(c_kl_n, axis=1)
+    coda_vl = jnp.stack(c_vl_n, axis=1)
+    coda_ck = jnp.stack(c_ck_n, axis=1)
+    coda_cv = jnp.stack(c_cv_n, axis=1)
+    if c_m_n:
+      coda_m = jax.tree.map(lambda *xs: jnp.stack(xs, axis=1), *c_m_n)
+      coda_ms = jnp.stack(c_ms_n, axis=1)
+
+  h_n = rms_norm_with_scale(x_c, coda_p["final_norm"]["scale"], eps=cfg.rms_norm_eps)
+  lm_w = p_comp["embed"]["embedding"] if cfg.tie_embeddings else coda_p["lm_head"]["kernel"].T
+  logits = jnp.einsum("bwd,vd->bwv", h_n.astype(jnp.float32), lm_w.astype(jnp.float32))
+  log_probs = jax.nn.log_softmax(logits, axis=-1)
+  t_nll = -jnp.take_along_axis(log_probs, y_c[..., None], axis=-1)[..., 0]
+  return (bnd, k_buf, v_buf, coda_kl, coda_vl, coda_ck, coda_cv, coda_m, coda_ms), t_nll
+
+
+def run_chunked_forward_eval(
+    ids_np: np.ndarray,
+    targets_np: np.ndarray,
+    de_np: np.ndarray,
+    e23_np: np.ndarray,
+    mode: str = "full_2pass",
+    valid_mask_np: np.ndarray | None = None,
+) -> np.ndarray:
+  """Execute fused chunk-by-chunk forward pass under `mode`, returning per-token `nll [B, T]`."""
+  cfg = model_cfg
+  bsz, seq_len = ids_np.shape
+  w = cfg.chunk_size
+  m_chunks = seq_len // w
+  n_ca = cfg.n_coda_attn_layers
   cp = cfg.kv_conv_kernel - 1
-  coda_kl = jnp.zeros((bsz, n_ca, cfg.n_kv_heads, w, cfg.head_dim), dtype=cfg.dtype)
-  coda_vl = jnp.zeros((bsz, n_ca, cfg.n_kv_heads, w, cfg.head_dim), dtype=cfg.dtype)
-  coda_ck = jnp.zeros((bsz, n_ca, cp, cfg.n_kv_heads, cfg.head_dim), dtype=cfg.dtype)
-  coda_cv = jnp.zeros((bsz, n_ca, cp, cfg.n_kv_heads, cfg.head_dim), dtype=cfg.dtype)
-  coda_m = make_zero_mamba3_state(bsz, cfg.n_coda_mamba_layers, cfg.to_mamba_yam_cfg())
-  coda_ms = jnp.zeros((bsz, cfg.n_coda_blocks, cfg.loom_d_k, cfg.head_dim), dtype=cfg.dtype)
 
-  trunk_p = params_compute["trunk"]
-  coda_p = params_compute["coda_and_head"]
-  trunk_mamba_p = [_slice_idx(trunk_p["mamba_layers"], b) for b in range(cfg.n_write_blocks)] if cfg.use_mamba3_first_layer else []
-  trunk_attn_p = [_slice_idx(trunk_p["attn_layers"], i) for i in range(cfg.n_write_attn_layers)]
-  coda_mamba_p = [_slice_idx(coda_p["mamba_layers"], b) for b in range(cfg.n_coda_blocks)] if (cfg.n_coda_layers > 0 and cfg.use_mamba3_first_layer) else []
-  coda_attn_p = [_slice_idx(coda_p["attn_layers"], i) for i in range(n_ca)] if cfg.n_coda_layers > 0 else []
+  state = (
+      make_zero_loom_boundary(bsz, cfg),
+      jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype),
+      jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype),
+      jnp.zeros((bsz, n_ca, cfg.n_kv_heads, w, cfg.head_dim), dtype=cfg.dtype),
+      jnp.zeros((bsz, n_ca, cfg.n_kv_heads, w, cfg.head_dim), dtype=cfg.dtype),
+      jnp.zeros((bsz, n_ca, cp, cfg.n_kv_heads, cfg.head_dim), dtype=cfg.dtype),
+      jnp.zeros((bsz, n_ca, cp, cfg.n_kv_heads, cfg.head_dim), dtype=cfg.dtype),
+      make_zero_mamba3_state(bsz, cfg.n_coda_mamba_layers, cfg.to_mamba_yam_cfg()),
+      jnp.zeros((bsz, cfg.n_coda_blocks, cfg.loom_d_k, cfg.head_dim), dtype=cfg.dtype),
+  )
 
-  nll_chunks: list[np.ndarray] = []
-
+  nll_out = np.zeros((bsz, seq_len), dtype=np.float64)
   for c in range(m_chunks):
     s0, s1 = c * w, (c + 1) * w
-    c_arr = jnp.array(c, dtype=jnp.int32)
-    positions = c_arr * w + jnp.arange(w, dtype=jnp.int32)
-
+    # Strictly causal: once every sequence in the batch is past its last valid token, trailing pad chunks are skipped!
+    if valid_mask_np is not None and not np.any(valid_mask_np[:, s0:]):
+      break
     ids_c = jax.device_put(ids_np[:, s0:s1], rep_sharding)
     y_c = jax.device_put(targets_np[:, s0:s1], rep_sharding)
     de_c = jax.device_put(de_np[:, s0:s1], rep_sharding)
     e23_c = jax.device_put(e23_np[:, s0:s1], rep_sharding)
-    e2_c = e23_c[..., : cfg.external_engram_dim_2] if e23_c.shape[-1] >= cfg.external_engram_dim_2 else jnp.zeros((bsz, w, cfg.external_engram_dim_2), dtype=cfg.dtype)
-
-    x_c, m_c = _jit_embed_and_m0(params_compute, ids_c, de_c, use_de)
-    next_ec = bnd.prev_engram_conv
-    next_kl_list, next_vl_list, next_ck_list, next_cv_list = [], [], [], []
-    next_mamba_list, next_ms_list = [], []
-
-    for eb, phys_b in enumerate(sched):
-      bypass_blk = skip_pass2 and eb_is_repeat[eb]
-      if cfg.use_mamba3_first_layer:
-        l_m = eb * lpb
-        if use_eg and l_m == cfg.external_engram_layer and not bypass_blk:
-          x_c, m_c, next_ec = _jit_ext_engram_eval_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
-        m_prev_eb = jax.tree.map(lambda a: a[:, eb], bnd.prev_mamba)
-        ms_prev_eb = bnd.prev_m_shift[:, eb]
-        if bypass_blk:
-          next_mamba_list.append(m_prev_eb)
-          next_ms_list.append(ms_prev_eb)
-        else:
-          x_c, m_c, nm, nms = _jit_mamba_eval_step(trunk_mamba_p[phys_b], x_c, m_c, m_prev_eb, ms_prev_eb)
-          next_mamba_list.append(nm)
-          next_ms_list.append(nms)
-
-      for a_i in range(attn_lpb):
-        ea_idx = eb * attn_lpb + a_i
-        phys_a = phys_b * attn_lpb + a_i
-        l_a = eb * lpb + (1 if cfg.use_mamba3_first_layer else 0) + a_i
-        if use_eg and l_a == cfg.external_engram_layer and not bypass_blk:
-          x_c, m_c, next_ec = _jit_ext_engram_eval_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
-        if bypass_blk:
-          next_kl_list.append(bnd.prev_loc_k[:, ea_idx])
-          next_vl_list.append(bnd.prev_loc_v[:, ea_idx])
-          next_ck_list.append(bnd.prev_conv_k[:, ea_idx])
-          next_cv_list.append(bnd.prev_conv_v[:, ea_idx])
-        else:
-          x_c, m_c, kl_n, vl_n, ck_n, cv_n = _jit_attn_eval_step(
-              trunk_attn_p[phys_a], x_c, m_c, positions, c_arr,
-              bnd.prev_loc_k[:, ea_idx], bnd.prev_loc_v[:, ea_idx],
-              bnd.prev_conv_k[:, ea_idx], bnd.prev_conv_v[:, ea_idx],
-              k_buf[:, ea_idx], v_buf[:, ea_idx],
-              disable_global_kv,
-          )
-          next_kl_list.append(kl_n)
-          next_vl_list.append(vl_n)
-          next_ck_list.append(ck_n)
-          next_cv_list.append(cv_n)
-
-    if not disable_global_kv:
-      nk, nv, next_cbk, next_cbv = _jit_tpa_eval_step(
-          trunk_p["tpa_kv"], x_c, m_c, positions, bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
-      )
-      k_buf = jax.lax.dynamic_update_slice(k_buf, nk, (0, 0, 0, s0, 0))
-      v_buf = jax.lax.dynamic_update_slice(v_buf, nv, (0, 0, 0, s0, 0))
-    else:
-      next_cbk, next_cbv = bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
-
-    bnd = LoomTrunkBoundary(
-        prev_loc_k=jnp.stack(next_kl_list, axis=1),
-        prev_loc_v=jnp.stack(next_vl_list, axis=1),
-        prev_conv_k=jnp.stack(next_ck_list, axis=1),
-        prev_conv_v=jnp.stack(next_cv_list, axis=1),
-        prev_glob_conv_bk=next_cbk,
-        prev_glob_conv_bv=next_cbv,
-        prev_mamba=jax.tree.map(lambda *xs: jnp.stack(xs, axis=1), *next_mamba_list) if next_mamba_list else bnd.prev_mamba,
-        prev_m_shift=jnp.stack(next_ms_list, axis=1) if next_ms_list else bnd.prev_m_shift,
-        prev_engram_conv=next_ec,
+    state, t_nll = _jit_eval_one_chunk(
+        params_compute, state, ids_c, y_c, de_c, e23_c, jnp.array(c, dtype=jnp.int32), mode
     )
-
-    # Run Parallel Coda Block(s) on chunk c
-    if cfg.n_coda_layers > 0:
-      c_kl_n, c_vl_n, c_ck_n, c_cv_n, c_m_n, c_ms_n = [], [], [], [], [], []
-      for cb in range(cfg.n_coda_blocks):
-        if cfg.use_mamba3_first_layer:
-          cm_prev = jax.tree.map(lambda a: a[:, cb], coda_m)
-          cms_prev = coda_ms[:, cb]
-          x_c, m_c, nm_c, nms_c = _jit_mamba_eval_step(coda_mamba_p[cb], x_c, m_c, cm_prev, cms_prev)
-          c_m_n.append(nm_c)
-          c_ms_n.append(nms_c)
-        for a_i in range(attn_lpb):
-          ca_idx = cb * attn_lpb + a_i
-          x_c, m_c, kl_n, vl_n, ck_n, cv_n = _jit_attn_eval_step(
-              coda_attn_p[ca_idx], x_c, m_c, positions, c_arr,
-              coda_kl[:, ca_idx], coda_vl[:, ca_idx], coda_ck[:, ca_idx], coda_cv[:, ca_idx],
-              k_buf[:, n_ea + ca_idx], v_buf[:, n_ea + ca_idx],
-              disable_global_kv,
-          )
-          c_kl_n.append(kl_n); c_vl_n.append(vl_n); c_ck_n.append(ck_n); c_cv_n.append(cv_n)
-      coda_kl = jnp.stack(c_kl_n, axis=1)
-      coda_vl = jnp.stack(c_vl_n, axis=1)
-      coda_ck = jnp.stack(c_ck_n, axis=1)
-      coda_cv = jnp.stack(c_cv_n, axis=1)
-      if c_m_n:
-        coda_m = jax.tree.map(lambda *xs: jnp.stack(xs, axis=1), *c_m_n)
-        coda_ms = jnp.stack(c_ms_n, axis=1)
-
-    t_nll = _jit_token_nll_from_x(params_compute, x_c, y_c)
-    nll_chunks.append(np.asarray(t_nll, dtype=np.float64))
-
-  return np.concatenate(nll_chunks, axis=1)
+    nll_out[:, s0:s1] = np.asarray(t_nll, dtype=np.float64)
+  return nll_out
 
 
-# Self-check: verify chunked layer-by-layer runner matches `LoomYAMModel.apply` bit-for-bit / <5e-3!
+# Self-check: verify fused chunked eval runner matches JIT-compiled `LoomYAMModel.apply` (<5e-3)!
+_t_sc0 = time.perf_counter()
 _chk_sp = next(iter(eval_splits.values()))
-_chk_de, _chk_e23 = donor_bundle.gather_donor_tensors(
-    _chk_sp.u2[:1], _chk_sp.u1[:1], _chk_sp.u0[:1],
-    want_donor_embed=model_cfg.donor_embed_dim > 0,
-    want_engram=model_cfg.use_external_engram,
-)
+_chk_de = _chk_sp.donor_embeds[:1]
+_chk_e23 = _chk_sp.engram_23[:1]
 _nll_tr = run_chunked_forward_eval(
-    _chk_sp.input_ids[:1], _chk_sp.targets[:1], _chk_de, _chk_e23, mode="full_2pass"
+    _chk_sp.input_ids[:1], _chk_sp.targets[:1], _chk_de, _chk_e23, mode="full_2pass", valid_mask_np=None
 )
+
+@jax.jit
+def _jit_ref_apply(p_comp, ids_1, tgt_1, e23_1, de_1):
+  return _model.apply(
+      {"params": p_comp},
+      ids_1,
+      targets=tgt_1,
+      engram_23=e23_1 if (model_cfg.use_external_engram and donor_bundle.has_engram) else None,
+      engram_2=None,
+      donor_embeds=de_1 if (model_cfg.donor_embed_dim > 0 and donor_bundle.has_donor_embed) else None,
+  )
+
 _ref_loss = float(
-    _model.apply(
-        {"params": params_compute},
+    _jit_ref_apply(
+        params_compute,
         jax.device_put(_chk_sp.input_ids[:1], rep_sharding),
-        targets=jax.device_put(_chk_sp.targets[:1], rep_sharding),
-        engram_23=jax.device_put(_chk_e23, rep_sharding) if (model_cfg.use_external_engram and donor_bundle.has_engram) else None,
-        engram_2=None,
-        donor_embeds=jax.device_put(_chk_de, rep_sharding) if (model_cfg.donor_embed_dim > 0 and donor_bundle.has_donor_embed) else None,
+        jax.device_put(_chk_sp.targets[:1], rep_sharding),
+        jax.device_put(_chk_e23, rep_sharding),
+        jax.device_put(_chk_de, rep_sharding),
     )
 )
 _tr_loss_unmasked = float(np.mean(_nll_tr[0]))
+_chk_vm = _chk_sp.valid_mask[0]
+_tr_loss_valid = float(np.mean(_nll_tr[0][_chk_vm])) if np.any(_chk_vm) else float("nan")
 _parity_err = abs(_tr_loss_unmasked - _ref_loss)
-print(f"[self-check] Tracer vs LoomYAMModel.apply mean NLL: tracer={_tr_loss_unmasked:.6f}, ref={_ref_loss:.6f}, |diff|={_parity_err:.2e}", flush=True)
+print(
+    f"[self-check] Tracer vs LoomYAMModel.apply mean NLL ({time.perf_counter() - _t_sc0:.1f}s): "
+    f"tracer={_tr_loss_unmasked:.6f}, ref={_ref_loss:.6f}, |diff|={_parity_err:.2e} "
+    f"| valid-only NLL={_tr_loss_valid:.4f} ({int(_chk_vm.sum())}/{model_cfg.seq_len} tok)",
+    flush=True,
+)
 assert _parity_err < 5e-3, f"Tracer parity drift too large: {_parity_err}"
 
 
@@ -1443,20 +1672,35 @@ def evaluate_bpb_mode(mode: str) -> dict[str, Any]:
   pos_idx = np.arange(model_cfg.seq_len)[None, :]
   w = model_cfg.chunk_size
   far_cut = max(w, model_cfg.seq_len // 2)
+  n_doms = len(eval_splits)
 
-  for dname, sp in eval_splits.items():
+  for d_i, (dname, sp) in enumerate(eval_splits.items(), start=1):
+    t_d0 = time.perf_counter()
     n_seqs = sp.input_ids.shape[0]
-    nll_all_list = []
+    # Sort descending by valid doc length so shorter right-padded docs batch together and early-exit!
+    order = np.argsort(-sp.valid_mask.sum(axis=1), kind="stable")
+    nll = np.zeros((n_seqs, model_cfg.seq_len), dtype=np.float64)
+    active_chunks_run = 0
     for b0 in range(0, n_seqs, EVAL_BATCH_SIZE):
-      b1 = min(b0 + EVAL_BATCH_SIZE, n_seqs)
-      de_b, e23_b = donor_bundle.gather_donor_tensors(
-          sp.u2[b0:b1], sp.u1[b0:b1], sp.u0[b0:b1],
-          want_donor_embed=model_cfg.donor_embed_dim > 0,
-          want_engram=model_cfg.use_external_engram,
+      idx_b = order[b0 : min(b0 + EVAL_BATCH_SIZE, n_seqs)]
+      vm_b = sp.valid_mask[idx_b]
+      nll_b = run_chunked_forward_eval(
+          sp.input_ids[idx_b],
+          sp.targets[idx_b],
+          sp.donor_embeds[idx_b],
+          sp.engram_23[idx_b],
+          mode=mode,
+          valid_mask_np=vm_b,
       )
-      nll_b = run_chunked_forward_eval(sp.input_ids[b0:b1], sp.targets[b0:b1], de_b, e23_b, mode=mode)
-      nll_all_list.append(nll_b)
-    nll = np.concatenate(nll_all_list, axis=0)
+      nll[idx_b] = nll_b
+      last_valid = int(np.max(np.where(vm_b.any(axis=0))[0])) + 1 if vm_b.any() else 0
+      active_chunks_run += (last_valid + w - 1) // w
+    dt_d = max(time.perf_counter() - t_d0, 1e-6)
+    print(
+        f"  [BPB {mode}] ({d_i}/{n_doms}) {dname:11s}: {n_seqs} seqs in {dt_d:.1f}s "
+        f"({int(sp.valid_mask.sum()) / dt_d:.0f} valid tok/s, {active_chunks_run} active batch-chunks)",
+        flush=True,
+    )
 
     def _agg(mask: np.ndarray) -> tuple[float, float]:
       tot_tok = float(mask.sum())
@@ -1698,7 +1942,9 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
   max_rel_x_closure_err = 0.0
   max_rel_M_closure_err = 0.0
 
-  for dname, sp in eval_splits.items():
+  n_doms = len(eval_splits)
+  for d_i, (dname, sp) in enumerate(eval_splits.items(), start=1):
+    t_pd0 = time.perf_counter()
     n_probe = min(PROBE_SEQS_PER_DOMAIN, sp.input_ids.shape[0])
     dom_nats = logit_lens_nats_by_dom[dname]
     for b0 in range(0, n_probe, EVAL_BATCH_SIZE):
@@ -1708,11 +1954,8 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
       y_b = sp.targets[b0:b1]
       vm_b = sp.valid_mask[b0:b1]
       tb_b = sp.target_bytes[b0:b1]
-      de_b, e23_b = donor_bundle.gather_donor_tensors(
-          sp.u2[b0:b1], sp.u1[b0:b1], sp.u0[b0:b1],
-          want_donor_embed=cfg.donor_embed_dim > 0,
-          want_engram=cfg.use_external_engram,
-      )
+      de_b = sp.donor_embeds[b0:b1]
+      e23_b = sp.engram_23[b0:b1]
 
       bnd = make_zero_loom_boundary(bsz, cfg)
       k_buf = jnp.zeros((bsz, cfg.n_exec_attn_layers, cfg.n_kv_heads, cfg.seq_len, cfg.head_dim), dtype=cfg.dtype)
@@ -1727,6 +1970,8 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
 
       for c in range(m_chunks):
         s0, s1 = c * w, (c + 1) * w
+        if not np.any(vm_b[:, s0:]):
+          break
         vm_c = vm_b[:, s0:s1]
         n_v = float(vm_c.sum())
         c_arr = jnp.array(c, dtype=jnp.int32)
@@ -2028,6 +2273,12 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
           Mi_u = Min_L[li] / np.maximum(np.linalg.norm(Min_L[li], axis=-1, keepdims=True), 1e-12)
           Mj_u = Min_L[lj] / np.maximum(np.linalg.norm(Min_L[lj], axis=-1, keepdims=True), 1e-12)
           in_M_pair_cos_sum[p_idx] += float(np.sum(Mi_u * Mj_u))
+
+    print(
+        f"  [Step-5 probe] ({d_i}/{n_doms}) {dname:11s}: {n_probe} seqs in {time.perf_counter() - t_pd0:.1f}s "
+        f"(cum valid_tokens={int(total_valid_tok):,d})",
+        flush=True,
+    )
 
   inv_tok = 1.0 / max(total_valid_tok, 1.0)
   # Macro-averaged Logit-Lens BPB (matches Cell 9 4-domain macro headline) + micro-averaged reference
