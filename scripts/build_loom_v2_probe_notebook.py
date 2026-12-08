@@ -451,6 +451,13 @@ class DonorArtifactBundle:
           bundle.engram_n_heads = int(eg_meta.get("n_heads", len(bundle.engram_head_vocabs)))
           bundle.engram_head_dim = h_dim
 
+    if bundle.donor_embed_mm is not None and bundle.donor_vocab_size is not None:
+      if bundle.donor_embed_mm.shape[0] < bundle.donor_vocab_size:
+        raise ValueError(
+            f"donor_embed_fp16 rows ({bundle.donor_embed_mm.shape[0]:,d}) < donor_vocab_size "
+            f"({bundle.donor_vocab_size:,d}) — mismatched donor artifacts!"
+        )
+
     return bundle
 
   @property
@@ -541,11 +548,18 @@ _eff_vocab_size = (
     if (AUTO_SYNC_VOCAB_FROM_DONOR and donor_bundle.small_vocab_size is not None)
     else int(VOCAB_SIZE)
 )
+# Match train builder exactly: only enable donor_embed_proj when donor embeddings are actually mounted
 _eff_donor_embed_dim = (
     int(donor_bundle.donor_embed_dim)
     if (DONOR_EMBED_DIM > 0 and donor_bundle.has_donor_embed)
-    else int(DONOR_EMBED_DIM)
+    else 0
 )
+if DONOR_EMBED_DIM > 0 and not donor_bundle.has_donor_embed:
+  print(
+      "[donor] WARNING: DONOR_EMBED_DIM > 0 but no donor_embed_fp16.npy was found under "
+      f"{DONOR_SEARCH_DIRS}; setting effective donor_embed_dim=0 to match train builder.",
+      flush=True,
+  )
 _eff_engram_23 = (
     int(donor_bundle.engram_dim_23)
     if (USE_EXTERNAL_ENGRAM and donor_bundle.has_engram)
@@ -680,20 +694,34 @@ CELL_09_SINGLE_DOC_BPB_AND_ABLATIONS = '''\
 @dataclass
 class DomainEvalSplit:
   name: str
-  input_ids: np.ndarray    # [N, T] int32
-  targets: np.ndarray      # [N, T] int32
-  valid_mask: np.ndarray   # [N, T] bool (strictly single-doc valid positions; 0 cross-doc packing!)
-  target_bytes: np.ndarray # [N, T] int32 (exact UTF-8 byte count of each target token)
-  u2: np.ndarray           # [N, T] int32
-  u1: np.ndarray           # [N, T] int32
-  u0: np.ndarray           # [N, T] int32
+  input_ids: np.ndarray        # [N, T] int32
+  targets: np.ndarray          # [N, T] int32
+  valid_mask: np.ndarray       # [N, T] bool (strictly single-doc valid positions; 0 cross-doc packing!)
+  target_bytes: np.ndarray     # [N, T] int32 (exact UTF-8 byte count of each target token)
+  u2: np.ndarray               # [N, T] int32
+  u1: np.ndarray               # [N, T] int32
+  u0: np.ndarray               # [N, T] int32
+  stream_mean_doc_tokens: float
+  stream_mean_doc_bytes: float
+  stream_bytes_per_tok: float
+
+
+def _count_raw_doc_tokens_and_bytes(text: str) -> tuple[int, int]:
+  """Exact unfiltered document `(n_small_tokens, utf8_bytes)` matching training stream packing."""
+  if donor_bundle.over_tok is not None:
+    s_ids = donor_bundle.over_tok.encode(text, add_eos=False).small_ids
+    if s_ids.size == 0:
+      return 0, 0
+    return int(s_ids.shape[0]), int(np.sum(token_byte_lens[s_ids]))
+  n_b = len(text.encode("utf-8"))
+  return n_b, n_b
 
 
 def _encode_single_doc_window(
     text: str,
     seq_len: int,
     min_tok: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
   """Encode ONE document with zero cross-doc packing; right-pad if `min_tok <= L < seq_len + 1`."""
   if donor_bundle.over_tok is not None:
     enc = donor_bundle.over_tok.encode(text, add_eos=False)
@@ -745,13 +773,28 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
       dname = spec["name"]
       base_txt = synth_templates.get(dname, "Synthetic evaluation document. ")
       xs, ys, vms, tbs, u2s, u1s, u0s = [], [], [], [], [], [], []
+      raw_tok_sum, raw_byte_sum = 0, 0
       for i in range(n_seqs_per_domain):
-        doc = (base_txt * 8) + f" [domain={dname} doc={i} seed={d_idx}]"
+        # Mix full-length docs (i even) and right-padded shorter docs (i odd) so padding, all-pad chunks & cohort masks are exercised
+        if i % 2 == 1 and model_cfg.seq_len >= 24:
+          target_max_tok = max(MIN_SINGLE_DOC_TOKENS + 2, model_cfg.seq_len // 2)
+          doc = base_txt
+          while len(doc) > MIN_SINGLE_DOC_TOKENS + 1:
+            rt_try, _ = _count_raw_doc_tokens_and_bytes(doc)
+            if rt_try <= target_max_tok:
+              break
+            doc = doc[:-1]
+        else:
+          doc = (base_txt * 8) + f" [domain={dname} doc={i} seed={d_idx}]"
+        rt, rb = _count_raw_doc_tokens_and_bytes(doc)
+        raw_tok_sum += rt
+        raw_byte_sum += rb
         packed = _encode_single_doc_window(doc, model_cfg.seq_len, MIN_SINGLE_DOC_TOKENS)
         assert packed is not None
         x, y, vm, tb, u2, u1, u0 = packed
         xs.append(x); ys.append(y); vms.append(vm); tbs.append(tb)
         u2s.append(u2); u1s.append(u1); u0s.append(u0)
+      n_d = max(len(xs), 1)
       splits[dname] = DomainEvalSplit(
           name=dname,
           input_ids=np.stack(xs),
@@ -761,10 +804,16 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
           u2=np.stack(u2s),
           u1=np.stack(u1s),
           u0=np.stack(u0s),
+          stream_mean_doc_tokens=float(raw_tok_sum) / n_d,
+          stream_mean_doc_bytes=float(raw_byte_sum) / n_d,
+          stream_bytes_per_tok=float(raw_byte_sum) / max(float(raw_tok_sum), 1.0),
       )
     return splits
 
   from datasets import load_dataset
+
+  max_scan_docs = max(500, int(n_seqs_per_domain) * 200)
+  calib_doc_cap = max(64, int(n_seqs_per_domain) * 4)
 
   for d_idx, spec in enumerate(DATA_MIX):
     dname = spec["name"]
@@ -776,19 +825,41 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
         streaming=True,
         token=HF_TOKEN,
     )
-    # Permute underlying Parquet/JSONL shard order so we sample untouched shards (zero shard-0 train overlap!)
+    # Strictly isolate from sequential shard-0 training by selecting the LAST shard whenever multi-shard!
+    n_shards = int(getattr(ds, "n_shards", 1) or 1)
+    if n_shards > 1:
+      ds = ds.shard(num_shards=n_shards, index=n_shards - 1)
+      shard_note = f"shard={n_shards - 1}/{n_shards} (disjoint from shard-0)"
+    else:
+      ds = ds.skip(5_000)
+      shard_note = "single-shard (skipped first 5,000 docs)"
+      print(f"[eval data] WARNING: {dname} exposes only 1 shard; skipping first 5,000 docs.", flush=True)
+
     ds = ds.shuffle(seed=int(EVAL_SHARD_SEED) + d_idx * 97, buffer_size=64)
     it = iter(ds)
     field = spec.get("text_field", "text")
     min_chars = int(MIN_SINGLE_DOC_TOKENS * 2.2)
 
     xs, ys, vms, tbs, u2s, u1s, u0s = [], [], [], [], [], [], []
+    raw_tok_sum, raw_byte_sum, raw_doc_cnt = 0, 0, 0
     scanned = 0
-    while len(xs) < n_seqs_per_domain:
-      row = next(it)
+    while (len(xs) < n_seqs_per_domain or raw_doc_cnt < min(calib_doc_cap, max_scan_docs)) and scanned < max_scan_docs:
+      try:
+        row = next(it)
+      except StopIteration:
+        print(f"[eval data] WARNING: {dname} stream exhausted after {scanned} docs ({len(xs)}/{n_seqs_per_domain} seqs).", flush=True)
+        break
       scanned += 1
       txt = row.get(field, "")
-      if not isinstance(txt, str) or len(txt) < min_chars:
+      if not isinstance(txt, str) or not txt.strip():
+        continue
+      if raw_doc_cnt < calib_doc_cap:
+        rt, rb = _count_raw_doc_tokens_and_bytes(txt)
+        if rt > 0:
+          raw_tok_sum += rt
+          raw_byte_sum += rb
+          raw_doc_cnt += 1
+      if len(xs) >= n_seqs_per_domain or len(txt) < min_chars:
         continue
       packed = _encode_single_doc_window(txt, model_cfg.seq_len, MIN_SINGLE_DOC_TOKENS)
       if packed is None:
@@ -797,6 +868,19 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
       xs.append(x); ys.append(y); vms.append(vm); tbs.append(tb)
       u2s.append(u2); u1s.append(u1); u0s.append(u0)
 
+    if not xs:
+      raise RuntimeError(
+          f"Could not collect any single-doc eval sequences for domain {dname!r} "
+          f"(scanned={scanned} docs, MIN_SINGLE_DOC_TOKENS={MIN_SINGLE_DOC_TOKENS})."
+      )
+    if len(xs) < n_seqs_per_domain:
+      print(
+          f"[eval data] WARNING: {dname} collected {len(xs)}/{n_seqs_per_domain} seqs within scan cap ({max_scan_docs}).",
+          flush=True,
+      )
+
+    mean_tok = float(raw_tok_sum) / max(raw_doc_cnt, 1) if raw_doc_cnt > 0 else float(np.mean([int(v.sum()) for v in vms]))
+    mean_byt = float(raw_byte_sum) / max(raw_doc_cnt, 1) if raw_doc_cnt > 0 else float(np.mean([int(t.sum()) for t in tbs]))
     split_obj = DomainEvalSplit(
         name=dname,
         input_ids=np.stack(xs),
@@ -806,13 +890,17 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
         u2=np.stack(u2s),
         u1=np.stack(u1s),
         u0=np.stack(u0s),
+        stream_mean_doc_tokens=mean_tok,
+        stream_mean_doc_bytes=mean_byt,
+        stream_bytes_per_tok=mean_byt / max(mean_tok, 1.0),
     )
     splits[dname] = split_obj
     n_val_tok = int(split_obj.valid_mask.sum())
     n_val_bytes = int(split_obj.target_bytes.sum())
     print(
-        f"[eval data] {dname:11s}: {n_seqs_per_domain} single-doc seqs ({n_val_tok:,d} tok, "
-        f"{n_val_bytes / max(n_val_tok, 1):.3f} UTF-8 bytes/tok, scanned={scanned} docs, {time.perf_counter() - t_d0:.1f}s)",
+        f"[eval data] {dname:11s}: {len(xs)} single-doc seqs ({n_val_tok:,d} tok, "
+        f"eval={n_val_bytes / max(n_val_tok, 1):.3f} B/tok, stream={split_obj.stream_bytes_per_tok:.3f} B/tok "
+        f"[mean_doc={mean_tok:.0f} tok], {shard_note}, scanned={scanned}, {time.perf_counter() - t_d0:.1f}s)",
         flush=True,
     )
   return splits
@@ -821,37 +909,47 @@ def _collect_heldout_single_doc_splits(n_seqs_per_domain: int) -> dict[str, Doma
 eval_splits = _collect_heldout_single_doc_splits(EVAL_SEQS_PER_DOMAIN)
 
 # --- Part A: Calibrate Historical Experiment-02 Logged Training Tails to BPB ---
+# Exact token-share weighting for `_LiveOverTokStreamSampler`: E[bytes/tok] = sum(w_d * E[B_d]) / sum(w_d * E[L_d])
 domain_bytes_per_tok: dict[str, float] = {}
+domain_stream_bytes_per_tok: dict[str, float] = {}
+domain_mean_doc_tokens: dict[str, float] = {}
 for _dname, _sp in eval_splits.items():
   domain_bytes_per_tok[_dname] = float(_sp.target_bytes.sum()) / max(float(_sp.valid_mask.sum()), 1.0)
+  domain_stream_bytes_per_tok[_dname] = float(_sp.stream_bytes_per_tok)
+  domain_mean_doc_tokens[_dname] = float(_sp.stream_mean_doc_tokens)
 
 _w1 = np.array([float(s["weight"]) for s in DATA_MIX], dtype=np.float64)
 _w1 /= _w1.sum()
 _w2 = np.array([float(s.get("stage2_weight", s["weight"])) for s in DATA_MIX], dtype=np.float64)
 _w2 /= _w2.sum()
+_doc_tok_vec = np.array([eval_splits[s["name"]].stream_mean_doc_tokens for s in DATA_MIX], dtype=np.float64)
+_doc_byt_vec = np.array([eval_splits[s["name"]].stream_mean_doc_bytes for s in DATA_MIX], dtype=np.float64)
 _b_vec = np.array([domain_bytes_per_tok[s["name"]] for s in DATA_MIX], dtype=np.float64)
 
-# Note: E[bytes/tok] on a token-streamed mixture where document sampling weights are w_d:
-# In _LiveOverTokStreamSampler, documents are sampled with probability w_d; we report both
-# doc-weighted mean bytes/tok and per-domain range for full transparency.
-stage1_bytes_per_tok = float(np.sum(_w1 * _b_vec))
-stage2_bytes_per_tok = float(np.sum(_w2 * _b_vec))
+stage1_bytes_per_tok = float(np.sum(_w1 * _doc_byt_vec) / max(np.sum(_w1 * _doc_tok_vec), 1e-6))
+stage2_bytes_per_tok = float(np.sum(_w2 * _doc_byt_vec) / max(np.sum(_w2 * _doc_tok_vec), 1e-6))
+stage1_doc_weighted_bpt = float(np.sum(_w1 * _b_vec))
+stage2_doc_weighted_bpt = float(np.sum(_w2 * _b_vec))
 exp02_stage1_calibrated_bpb = float(EXP02_STAGE1_TAIL_NATS / (math.log(2.0) * max(stage1_bytes_per_tok, 1e-6)))
 exp02_stage2_calibrated_bpb = float(EXP02_STAGE2_TAIL_NATS / (math.log(2.0) * max(stage2_bytes_per_tok, 1e-6)))
 
-print("\\n=== Part A: Historical Experiment-02 Logged Train Tails (Calibrated via Measured Bytes/Tok) ===")
-print("  Per-domain UTF-8 bytes/token:", {k: round(v, 4) for k, v in domain_bytes_per_tok.items()})
+print("\\n=== Part A: Historical Experiment-02 Logged Train Tails (Token-Share Calibrated BPB) ===")
+print("  Per-domain eval B/tok   :", {k: round(v, 4) for k, v in domain_bytes_per_tok.items()})
+print("  Per-domain stream B/tok :", {k: round(v, 4) for k, v in domain_stream_bytes_per_tok.items()})
+print("  Per-domain mean doc tok :", {k: round(v, 1) for k, v in domain_mean_doc_tokens.items()})
 print(
     f"  Stage-1 tail (steps 4900..5400): {EXP02_STAGE1_TAIL_NATS:.4f} nats/tok | "
-    f"mix bytes/tok={stage1_bytes_per_tok:.3f} -> ~{exp02_stage1_calibrated_bpb:.4f} BPB"
+    f"token-weighted mix={stage1_bytes_per_tok:.3f} B/tok (doc-weighted={stage1_doc_weighted_bpt:.3f}) "
+    f"-> ~{exp02_stage1_calibrated_bpb:.4f} BPB"
 )
 print(
     f"  Stage-2 tail (steps 5900..6000): {EXP02_STAGE2_TAIL_NATS:.4f} nats/tok | "
-    f"mix bytes/tok={stage2_bytes_per_tok:.3f} -> ~{exp02_stage2_calibrated_bpb:.4f} BPB"
+    f"token-weighted mix={stage2_bytes_per_tok:.3f} B/tok (doc-weighted={stage2_doc_weighted_bpt:.3f}) "
+    f"-> ~{exp02_stage2_calibrated_bpb:.4f} BPB"
 )
 
 
-# --- Fast Single-Layer-JITted Dual-Stream Runner (compiles in <10s; supports counterfactuals & full probe!) ---
+# --- Lean Eval-Only JIT Kernels (Zero discarded probe work!) + Diagnostic Probe JIT Kernels ---
 _mamba_mod = LoomMamba3Layer(model_cfg, parent=None) if model_cfg.use_mamba3_first_layer else None
 _attn_mod = LoomAttentionLayer(model_cfg, parent=None)
 _ffn_mod = LoomFFN(model_cfg, parent=None)
@@ -859,8 +957,104 @@ _ext_mod = ExternalEngramGate(model_cfg, parent=None) if model_cfg.use_external_
 _tpa_mod = LoomTPAGlobalKVWriter(model_cfg, parent=None)
 
 
+def _strictly_causal_swa_only_chunk_attn(
+    q: jax.Array,
+    k_loc_prev: jax.Array,
+    v_loc_prev: jax.Array,
+    k_loc_curr: jax.Array,
+    v_loc_curr: jax.Array,
+    chunk_idx: jax.Array,
+    cfg: LoomYAMConfig,
+) -> jax.Array:
+  """Strictly causal (`s < t`, excluding `t`) Local SWA-W ONLY attention (global KV fully masked out)."""
+  bsz, n_heads, w, head_dim = q.shape
+  n_kv = cfg.n_kv_heads
+  g = cfg.kv_groups
+  scale = head_dim ** -0.5
+
+  q_g = q.reshape(bsz, n_kv, g, w, head_dim)
+  k_loc = jnp.concatenate([k_loc_prev, k_loc_curr], axis=2)  # [B, H_kv, 2W, d_h]
+  v_loc = jnp.concatenate([v_loc_prev, v_loc_curr], axis=2)
+
+  q_pos = chunk_idx * w + jnp.arange(w, dtype=jnp.int32)[:, None]
+  loc_pos = (chunk_idx - 1) * w + jnp.arange(2 * w, dtype=jnp.int32)[None, :]
+  loc_mask = (loc_pos >= 0) & (loc_pos < q_pos) & (loc_pos >= (q_pos - w + 1))
+  has_loc = jnp.any(loc_mask, axis=-1)[None, None, None, :]
+
+  out_loc, _ = _masked_sdpa_with_lse(q_g, k_loc, v_loc, loc_mask[None, None, None, :, :], scale)
+  out = jnp.where(has_loc[..., None], out_loc, 0.0)
+  return out.reshape(bsz, n_heads, w, head_dim).astype(q.dtype)
+
+
+if model_cfg.use_mamba3_first_layer:
+  @jax.jit
+  def _jit_mamba_eval_step(lp, x_in, m_in, prev_mamba, prev_m_last):
+    return _mamba_mod.apply(
+        {"params": lp}, x_in, m_in, prev_mamba, prev_m_last, method=LoomMamba3Layer.forward_chunk
+    )
+
+
+@partial(jax.jit, static_argnames=("disable_global_kv",))
+def _jit_attn_eval_step(
+    lp, x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l, disable_global_kv: bool = False
+):
+  if not disable_global_kv:
+    return _attn_mod.apply(
+        {"params": lp},
+        x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l,
+        method=LoomAttentionLayer.forward_chunk,
+    )
+  cfg = model_cfg
+  bsz, w, _ = x_in.shape
+  hq, hkv, dh = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+  x_n = rms_norm_with_scale(x_in, lp["attn_norm"]["scale"], eps=cfg.rms_norm_eps)
+  n_read = 2 * hq + 2 * hkv
+  all_ports = LoomPortGenerator(
+      n_ports=n_read + hq, d_k=cfg.loom_d_k, ctrl_rank=cfg.loom_ctrl_rank,
+      dtype=cfg.dtype, dyn_gate_init_bias=cfg.loom_dyn_gate_init_bias,
+      eps=cfg.rms_norm_eps, parent=None,
+  ).apply({"params": lp["ports"]}, x_n)
+  reads = loom_mread(m_in, all_ports[:, :, :n_read, :])
+  write_keys = all_ports[:, :, n_read:, :]
+  q = reads[:, :, :hq, :] + jnp.einsum("btd,df->btf", x_n, lp["w_q_ctrl"]["kernel"].astype(cfg.dtype)).reshape(bsz, w, hq, dh)
+  k_loc = reads[:, :, hq : hq + hkv, :] + jnp.einsum("btd,df->btf", x_n, lp["w_k_ctrl"]["kernel"].astype(cfg.dtype)).reshape(bsz, w, hkv, dh)
+  v_loc = reads[:, :, hq + hkv : hq + 2 * hkv, :]
+  o_bypass = reads[:, :, hq + 2 * hkv :, :]
+  gate_logits = jnp.einsum("btd,dh->bth", x_n, lp["w_gate"]["kernel"].astype(cfg.dtype))
+  k_loc, next_ck = causal_conv1d_short(k_loc, lp["conv_k_loc"], ck_p)
+  v_loc, next_cv = causal_conv1d_short(v_loc, lp["conv_v_loc"], cv_p)
+  q = apply_partial_rope(rms_norm_with_scale(q, lp["q_norm"]["scale"], eps=cfg.rms_norm_eps), positions, cfg.rope_fraction, cfg.rope_theta)
+  k_loc = apply_partial_rope(rms_norm_with_scale(k_loc, lp["k_loc_norm"]["scale"], eps=cfg.rms_norm_eps), positions, cfg.rope_fraction, cfg.rope_theta)
+  q_h = jnp.swapaxes(q, 1, 2)
+  kl_n = jnp.swapaxes(k_loc, 1, 2)
+  vl_n = jnp.swapaxes(v_loc, 1, 2)
+  attn_h = _strictly_causal_swa_only_chunk_attn(q_h, kl_p, vl_p, kl_n, vl_n, chunk_idx, cfg)
+  attn_t = jnp.swapaxes(attn_h, 1, 2)
+  g_sig = jax.nn.sigmoid(gate_logits.astype(jnp.float32))[..., None]
+  o_heads = (attn_t.astype(jnp.float32) * g_sig + o_bypass.astype(jnp.float32)).astype(x_in.dtype)
+  m_mid = loom_mwrite(m_in, write_keys, o_heads)
+  x_mid = x_in + jnp.einsum("btd,df->btf", o_heads.reshape(bsz, w, hq * dh), lp["w_o"]["kernel"].astype(cfg.dtype))
+  x_out, m_out = _ffn_mod.apply({"params": lp["ffn"]}, x_mid, m_mid)
+  return x_out, m_out, kl_n, vl_n, next_ck, next_cv
+
+
+if model_cfg.use_external_engram:
+  @jax.jit
+  def _jit_ext_engram_eval_step(ep, x_in, m_in, e23_c, e2_c, prev_ec):
+    return _ext_mod.apply({"params": ep}, x_in, m_in, e23_c, e2_c, prev_ec)
+
+
+@jax.jit
+def _jit_tpa_eval_step(tp, x_in, m_in, positions, prev_cbk, prev_cbv):
+  (a_k, b_k, a_v, b_v), (next_cbk, next_cbv) = _tpa_mod.apply(
+      {"params": tp}, x_in, m_in, positions, prev_cbk, prev_cbv
+  )
+  nk, nv = expand_tpa_factors_to_gqa(a_k, b_k, a_v, b_v)
+  return nk, nv, next_cbk, next_cbv
+
+
 def _trace_port_gen(port_params: Any, x_in: jax.Array, n_ports: int) -> tuple[jax.Array, jax.Array]:
-  """Exact `LoomPortGenerator` forward + dynamic-to-static port norm ratio."""
+  """Exact `LoomPortGenerator` forward + per-token `[B, W]` dynamic-to-static port norm ratio."""
   bsz, t_len, _ = x_in.shape
   eps = model_cfg.rms_norm_eps
   dtype = model_cfg.dtype
@@ -888,20 +1082,21 @@ def _trace_port_gen(port_params: Any, x_in: jax.Array, n_ports: int) -> tuple[ja
   stat_term = jax.nn.sigmoid(port_params["static_gate_logits"].astype(jnp.float32))[None, None, :, None] * stat_dir
   dyn_norm = jnp.sqrt(jnp.sum(jnp.square(dyn_term), axis=-1) + 1e-12)
   stat_norm = jnp.sqrt(jnp.sum(jnp.square(stat_term), axis=-1) + 1e-12)
-  dyn_over_stat = jnp.mean(dyn_norm / stat_norm)
-  return ports, dyn_over_stat
+  # Per-token [B, W] average over ports so padding tokens can be masked out cleanly in Cell 10!
+  dyn_over_stat_tok = jnp.mean(dyn_norm / stat_norm, axis=-1)
+  return ports, dyn_over_stat_tok
 
 
 def _trace_ffn(ffn_params: Any, x_in: jax.Array, m_in: jax.Array):
   x_out, m_out = _ffn_mod.apply({"params": ffn_params}, x_in, m_in)
   x_norm = rms_norm_with_scale(x_in, ffn_params["ffn_norm"]["scale"], eps=model_cfg.rms_norm_eps)
-  wk, dyn_ratio = _trace_port_gen(ffn_params["ffn_mwrite_ports"], x_norm, model_cfg.ffn_m_writes)
-  return x_out, m_out, (x_out - x_in), (m_out - m_in), wk, dyn_ratio
+  wk, dyn_ratio_tok = _trace_port_gen(ffn_params["ffn_mwrite_ports"], x_norm, model_cfg.ffn_m_writes)
+  return x_out, m_out, (x_out - x_in), (m_out - m_in), wk, dyn_ratio_tok
 
 
 if model_cfg.use_mamba3_first_layer:
   @jax.jit
-  def _jit_mamba_step(lp, x_in, m_in, prev_mamba, prev_m_last):
+  def _jit_mamba_probe_step(lp, x_in, m_in, prev_mamba, prev_m_last):
     x_n = rms_norm_with_scale(x_in, lp["mamba_norm"]["scale"], eps=model_cfg.rms_norm_eps)
     if model_cfg.loom_mshift_at_block_start:
       m_s, next_m_last = LoomMShift(d_k=model_cfg.loom_d_k, dtype=model_cfg.dtype, parent=None).apply(
@@ -932,7 +1127,7 @@ if model_cfg.use_mamba3_first_layer:
 
 
 @jax.jit
-def _jit_attn_step(lp, x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l):
+def _jit_attn_probe_step(lp, x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p, kg_l, vg_l):
   cfg = model_cfg
   bsz, w, _ = x_in.shape
   hq, hkv, dh = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
@@ -953,20 +1148,21 @@ def _jit_attn_step(lp, x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p,
   q_ctrl = jnp.einsum("btd,df->btf", x_n, lp["w_q_ctrl"]["kernel"].astype(cfg.dtype)).reshape(bsz, w, hq, dh)
   k_ctrl = jnp.einsum("btd,df->btf", x_n, lp["w_k_ctrl"]["kernel"].astype(cfg.dtype)).reshape(bsz, w, hkv, dh)
 
-  # Audit RoPE (0:rot_d) vs NoPE (rot_d:dh) pre-norm RMS of MRead vs Control-stream projections
-  def _rms(a):
-    return jnp.sqrt(jnp.mean(jnp.square(a.astype(jnp.float32))) + 1e-12)
+  # Per-token [B, W] mean-square stats so Cell 10 computes exact valid-token-masked RMS (zero padding bias!)
+  def _ms_tok(a):
+    return jnp.mean(jnp.square(a.astype(jnp.float32)), axis=(-2, -1))
 
-  rope_stats = jnp.stack([
-      _rms(q_m[..., :rot_d]) if rot_d > 0 else jnp.array(0.0),
-      _rms(q_ctrl[..., :rot_d]) if rot_d > 0 else jnp.array(0.0),
-      _rms(q_m[..., rot_d:]),
-      _rms(q_ctrl[..., rot_d:]),
-      _rms(k_m[..., :rot_d]) if rot_d > 0 else jnp.array(0.0),
-      _rms(k_ctrl[..., :rot_d]) if rot_d > 0 else jnp.array(0.0),
-      _rms(k_m[..., rot_d:]),
-      _rms(k_ctrl[..., rot_d:]),
-  ])
+  zeros_bw = jnp.zeros((bsz, w), dtype=jnp.float32)
+  rope_ms_tok = jnp.stack([
+      _ms_tok(q_m[..., :rot_d]) if rot_d > 0 else zeros_bw,
+      _ms_tok(q_ctrl[..., :rot_d]) if rot_d > 0 else zeros_bw,
+      _ms_tok(q_m[..., rot_d:]),
+      _ms_tok(q_ctrl[..., rot_d:]),
+      _ms_tok(k_m[..., :rot_d]) if rot_d > 0 else zeros_bw,
+      _ms_tok(k_ctrl[..., :rot_d]) if rot_d > 0 else zeros_bw,
+      _ms_tok(k_m[..., rot_d:]),
+      _ms_tok(k_ctrl[..., rot_d:]),
+  ], axis=-1)  # [B, W, 8]
 
   q = q_m + q_ctrl
   k_loc = k_m + k_ctrl
@@ -1002,19 +1198,19 @@ def _jit_attn_step(lp, x_in, m_in, positions, chunk_idx, kl_p, vl_p, ck_p, cv_p,
   return (
       x_out, m_out, kl_n, vl_n, next_ck, next_cv,
       dx_mix, dx_ffn, dM_mix, dM_ffn,
-      read_backproj, read_sq_norm, w_slot_prof, 0.5 * (dyn_r_a + dyn_r_f), rope_stats,
+      read_backproj, read_sq_norm, w_slot_prof, 0.5 * (dyn_r_a + dyn_r_f), rope_ms_tok,
   )
 
 
 if model_cfg.use_external_engram:
   @jax.jit
-  def _jit_ext_engram_step(ep, x_in, m_in, e23_c, e2_c, prev_ec):
+  def _jit_ext_engram_probe_step(ep, x_in, m_in, e23_c, e2_c, prev_ec):
     x_out, m_out, next_ec = _ext_mod.apply({"params": ep}, x_in, m_in, e23_c, e2_c, prev_ec)
     return x_out, m_out, next_ec, (x_out - x_in), (m_out - m_in)
 
 
 @jax.jit
-def _jit_tpa_step(tp, x_in, m_in, positions, prev_cbk, prev_cbv):
+def _jit_tpa_probe_step(tp, x_in, m_in, positions, prev_cbk, prev_cbv):
   (a_k, b_k, a_v, b_v), (next_cbk, next_cbv) = _tpa_mod.apply(
       {"params": tp}, x_in, m_in, positions, prev_cbk, prev_cbv
   )
@@ -1048,8 +1244,7 @@ def _jit_token_nll_from_x(p_comp, x_c, targets_c):
     lm_w = p_comp["coda_and_head"]["lm_head"]["kernel"].T
   logits = jnp.einsum("bwd,vd->bwv", h_n.astype(jnp.float32), lm_w.astype(jnp.float32))
   log_probs = jax.nn.log_softmax(logits, axis=-1)
-  t_nll = -jnp.take_along_axis(log_probs, targets_c[..., None], axis=-1)[..., 0]
-  return t_nll, h_n.astype(model_cfg.dtype)
+  return -jnp.take_along_axis(log_probs, targets_c[..., None], axis=-1)[..., 0]
 
 
 def _slice_idx(tree, idx: int):
@@ -1062,8 +1257,8 @@ def run_chunked_forward_eval(
     de_np: np.ndarray,
     e23_np: np.ndarray,
     mode: str = "full_2pass",
-) -> tuple[np.ndarray, np.ndarray]:
-  """Execute exact chunk-by-chunk forward pass under `mode`, returning `(nll [B, T], h_final [B, T, D])`."""
+) -> np.ndarray:
+  """Execute lean chunk-by-chunk forward pass under `mode`, returning per-token `nll [B, T]`."""
   cfg = model_cfg
   bsz, seq_len = ids_np.shape
   w = cfg.chunk_size
@@ -1077,9 +1272,8 @@ def run_chunked_forward_eval(
   use_de = (mode != "no_donor_embed") and (cfg.donor_embed_dim > 0)
   use_eg = (mode != "no_engram") and cfg.use_external_engram and (cfg.external_engram_layer < cfg.n_exec_write_layers)
   skip_pass2 = mode == "skip_pass2_1pass"
-  zero_global_kv = mode == "swa_only_no_global_kv"
+  disable_global_kv = mode == "swa_only_no_global_kv"
 
-  # Pass-1 covers the first occurrence of every physical trunk block (blocks 0, 1, 2 -> eb = 0, 1, 2 -> layers 0..8)
   seen_phys: set[int] = set()
   eb_is_repeat: list[bool] = []
   for pb in sched:
@@ -1106,7 +1300,6 @@ def run_chunked_forward_eval(
   coda_attn_p = [_slice_idx(coda_p["attn_layers"], i) for i in range(n_ca)] if cfg.n_coda_layers > 0 else []
 
   nll_chunks: list[np.ndarray] = []
-  h_chunks: list[np.ndarray] = []
 
   for c in range(m_chunks):
     s0, s1 = c * w, (c + 1) * w
@@ -1129,14 +1322,14 @@ def run_chunked_forward_eval(
       if cfg.use_mamba3_first_layer:
         l_m = eb * lpb
         if use_eg and l_m == cfg.external_engram_layer and not bypass_blk:
-          x_c, m_c, next_ec, _, _ = _jit_ext_engram_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
+          x_c, m_c, next_ec = _jit_ext_engram_eval_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
         m_prev_eb = jax.tree.map(lambda a: a[:, eb], bnd.prev_mamba)
         ms_prev_eb = bnd.prev_m_shift[:, eb]
         if bypass_blk:
           next_mamba_list.append(m_prev_eb)
           next_ms_list.append(ms_prev_eb)
         else:
-          x_c, m_c, nm, nms, *_ = _jit_mamba_step(trunk_mamba_p[phys_b], x_c, m_c, m_prev_eb, ms_prev_eb)
+          x_c, m_c, nm, nms = _jit_mamba_eval_step(trunk_mamba_p[phys_b], x_c, m_c, m_prev_eb, ms_prev_eb)
           next_mamba_list.append(nm)
           next_ms_list.append(nms)
 
@@ -1145,31 +1338,34 @@ def run_chunked_forward_eval(
         phys_a = phys_b * attn_lpb + a_i
         l_a = eb * lpb + (1 if cfg.use_mamba3_first_layer else 0) + a_i
         if use_eg and l_a == cfg.external_engram_layer and not bypass_blk:
-          x_c, m_c, next_ec, _, _ = _jit_ext_engram_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
+          x_c, m_c, next_ec = _jit_ext_engram_eval_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
         if bypass_blk:
           next_kl_list.append(bnd.prev_loc_k[:, ea_idx])
           next_vl_list.append(bnd.prev_loc_v[:, ea_idx])
           next_ck_list.append(bnd.prev_conv_k[:, ea_idx])
           next_cv_list.append(bnd.prev_conv_v[:, ea_idx])
         else:
-          kg_l = jnp.zeros_like(k_buf[:, ea_idx]) if zero_global_kv else k_buf[:, ea_idx]
-          vg_l = jnp.zeros_like(v_buf[:, ea_idx]) if zero_global_kv else v_buf[:, ea_idx]
-          x_c, m_c, kl_n, vl_n, ck_n, cv_n, *_ = _jit_attn_step(
+          x_c, m_c, kl_n, vl_n, ck_n, cv_n = _jit_attn_eval_step(
               trunk_attn_p[phys_a], x_c, m_c, positions, c_arr,
               bnd.prev_loc_k[:, ea_idx], bnd.prev_loc_v[:, ea_idx],
               bnd.prev_conv_k[:, ea_idx], bnd.prev_conv_v[:, ea_idx],
-              kg_l, vg_l,
+              k_buf[:, ea_idx], v_buf[:, ea_idx],
+              disable_global_kv,
           )
           next_kl_list.append(kl_n)
           next_vl_list.append(vl_n)
           next_ck_list.append(ck_n)
           next_cv_list.append(cv_n)
 
-    nk, nv, next_cbk, next_cbv, *_ = _jit_tpa_step(
-        trunk_p["tpa_kv"], x_c, m_c, positions, bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
-    )
-    k_buf = jax.lax.dynamic_update_slice(k_buf, nk, (0, 0, 0, s0, 0))
-    v_buf = jax.lax.dynamic_update_slice(v_buf, nv, (0, 0, 0, s0, 0))
+    if not disable_global_kv:
+      nk, nv, next_cbk, next_cbv = _jit_tpa_eval_step(
+          trunk_p["tpa_kv"], x_c, m_c, positions, bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
+      )
+      k_buf = jax.lax.dynamic_update_slice(k_buf, nk, (0, 0, 0, s0, 0))
+      v_buf = jax.lax.dynamic_update_slice(v_buf, nv, (0, 0, 0, s0, 0))
+    else:
+      next_cbk, next_cbv = bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
+
     bnd = LoomTrunkBoundary(
         prev_loc_k=jnp.stack(next_kl_list, axis=1),
         prev_loc_v=jnp.stack(next_vl_list, axis=1),
@@ -1189,17 +1385,16 @@ def run_chunked_forward_eval(
         if cfg.use_mamba3_first_layer:
           cm_prev = jax.tree.map(lambda a: a[:, cb], coda_m)
           cms_prev = coda_ms[:, cb]
-          x_c, m_c, nm_c, nms_c, *_ = _jit_mamba_step(coda_mamba_p[cb], x_c, m_c, cm_prev, cms_prev)
+          x_c, m_c, nm_c, nms_c = _jit_mamba_eval_step(coda_mamba_p[cb], x_c, m_c, cm_prev, cms_prev)
           c_m_n.append(nm_c)
           c_ms_n.append(nms_c)
         for a_i in range(attn_lpb):
           ca_idx = cb * attn_lpb + a_i
-          kg_c = jnp.zeros_like(k_buf[:, n_ea + ca_idx]) if zero_global_kv else k_buf[:, n_ea + ca_idx]
-          vg_c = jnp.zeros_like(v_buf[:, n_ea + ca_idx]) if zero_global_kv else v_buf[:, n_ea + ca_idx]
-          x_c, m_c, kl_n, vl_n, ck_n, cv_n, *_ = _jit_attn_step(
+          x_c, m_c, kl_n, vl_n, ck_n, cv_n = _jit_attn_eval_step(
               coda_attn_p[ca_idx], x_c, m_c, positions, c_arr,
               coda_kl[:, ca_idx], coda_vl[:, ca_idx], coda_ck[:, ca_idx], coda_cv[:, ca_idx],
-              kg_c, vg_c,
+              k_buf[:, n_ea + ca_idx], v_buf[:, n_ea + ca_idx],
+              disable_global_kv,
           )
           c_kl_n.append(kl_n); c_vl_n.append(vl_n); c_ck_n.append(ck_n); c_cv_n.append(cv_n)
       coda_kl = jnp.stack(c_kl_n, axis=1)
@@ -1210,21 +1405,20 @@ def run_chunked_forward_eval(
         coda_m = jax.tree.map(lambda *xs: jnp.stack(xs, axis=1), *c_m_n)
         coda_ms = jnp.stack(c_ms_n, axis=1)
 
-    t_nll, h_fin_c = _jit_token_nll_from_x(params_compute, x_c, y_c)
+    t_nll = _jit_token_nll_from_x(params_compute, x_c, y_c)
     nll_chunks.append(np.asarray(t_nll, dtype=np.float64))
-    h_chunks.append(np.asarray(h_fin_c, dtype=np.float32))
 
-  return np.concatenate(nll_chunks, axis=1), np.concatenate(h_chunks, axis=1)
+  return np.concatenate(nll_chunks, axis=1)
 
 
-# Self-check: verify chunked layer-by-layer runner matches `LoomYAMModel.apply` bit-for-bit / <1e-3!
+# Self-check: verify chunked layer-by-layer runner matches `LoomYAMModel.apply` bit-for-bit / <5e-3!
 _chk_sp = next(iter(eval_splits.values()))
 _chk_de, _chk_e23 = donor_bundle.gather_donor_tensors(
     _chk_sp.u2[:1], _chk_sp.u1[:1], _chk_sp.u0[:1],
     want_donor_embed=model_cfg.donor_embed_dim > 0,
     want_engram=model_cfg.use_external_engram,
 )
-_nll_tr, _ = run_chunked_forward_eval(
+_nll_tr = run_chunked_forward_eval(
     _chk_sp.input_ids[:1], _chk_sp.targets[:1], _chk_de, _chk_e23, mode="full_2pass"
 )
 _ref_loss = float(
@@ -1237,7 +1431,6 @@ _ref_loss = float(
         donor_embeds=jax.device_put(_chk_de, rep_sharding) if (model_cfg.donor_embed_dim > 0 and donor_bundle.has_donor_embed) else None,
     )
 )
-# Note: when no donor bundle is mounted, _chk_e23/_chk_de are zeros -> matches `None` identically
 _tr_loss_unmasked = float(np.mean(_nll_tr[0]))
 _parity_err = abs(_tr_loss_unmasked - _ref_loss)
 print(f"[self-check] Tracer vs LoomYAMModel.apply mean NLL: tracer={_tr_loss_unmasked:.6f}, ref={_ref_loss:.6f}, |diff|={_parity_err:.2e}", flush=True)
@@ -1246,7 +1439,7 @@ assert _parity_err < 5e-3, f"Tracer parity drift too large: {_parity_err}"
 
 def evaluate_bpb_mode(mode: str) -> dict[str, Any]:
   t_m0 = time.perf_counter()
-  per_dom: dict[str, dict[str, float]] = {}
+  per_dom: dict[str, dict[str, Any]] = {}
   pos_idx = np.arange(model_cfg.seq_len)[None, :]
   w = model_cfg.chunk_size
   far_cut = max(w, model_cfg.seq_len // 2)
@@ -1261,7 +1454,7 @@ def evaluate_bpb_mode(mode: str) -> dict[str, Any]:
           want_donor_embed=model_cfg.donor_embed_dim > 0,
           want_engram=model_cfg.use_external_engram,
       )
-      nll_b, _ = run_chunked_forward_eval(sp.input_ids[b0:b1], sp.targets[b0:b1], de_b, e23_b, mode=mode)
+      nll_b = run_chunked_forward_eval(sp.input_ids[b0:b1], sp.targets[b0:b1], de_b, e23_b, mode=mode)
       nll_all_list.append(nll_b)
     nll = np.concatenate(nll_all_list, axis=0)
 
@@ -1277,23 +1470,33 @@ def evaluate_bpb_mode(mode: str) -> dict[str, Any]:
 
     vm = sp.valid_mask
     n_all, bpb_all = _agg(vm)
-    n_loc, bpb_loc = _agg(vm & (pos_idx < w))
-    n_glob, bpb_glob = _agg(vm & (pos_idx >= w))
-    n_far, bpb_far = _agg(vm & (pos_idx >= far_cut))
+    _, bpb_loc = _agg(vm & (pos_idx < w))
+    _, bpb_glob = _agg(vm & (pos_idx >= w))
+    # Matched long-doc cohort (docs with >= far_cut + 1 valid tokens) eliminates doc-length selection bias!
+    long_doc_rows = np.any(vm & (pos_idx >= far_cut), axis=1, keepdims=True)
+    vm_long = vm & long_doc_rows
+    _, bpb_loc_matched = _agg(vm_long & (pos_idx < w))
+    _, bpb_glob_matched = _agg(vm_long & (pos_idx >= w))
+    _, bpb_far = _agg(vm_long & (pos_idx >= far_cut))
     per_dom[dname] = {
         "nats_all": n_all,
         "bpb_all": bpb_all,
         "bpb_lt_w": bpb_loc,
         "bpb_ge_w": bpb_glob,
+        "bpb_lt_w_matched": bpb_loc_matched,
+        "bpb_ge_w_matched": bpb_glob_matched,
         "bpb_far": bpb_far,
+        "n_docs": int(n_seqs),
+        "n_far_docs": int(np.sum(long_doc_rows)),
         "bytes_per_tok": domain_bytes_per_tok[dname],
         "valid_tokens": int(vm.sum()),
     }
 
-  macro = {
-      k: float(np.nanmean([per_dom[d][k] for d in per_dom]))
-      for k in ("nats_all", "bpb_all", "bpb_lt_w", "bpb_ge_w", "bpb_far")
-  }
+  macro_keys = ("nats_all", "bpb_all", "bpb_lt_w", "bpb_ge_w", "bpb_lt_w_matched", "bpb_ge_w_matched", "bpb_far")
+  macro: dict[str, float] = {}
+  for k in macro_keys:
+    vals = [per_dom[d][k] for d in per_dom if np.isfinite(per_dom[d][k])]
+    macro[k] = float(np.mean(vals)) if vals else float("nan")
   return {"mode": mode, "elapsed_s": time.perf_counter() - t_m0, "domains": per_dom, "macro": macro}
 
 
@@ -1312,7 +1515,8 @@ for _mode in ABLATION_MODES:
   print(
       f"[BPB {_mode:22s} ({_res['elapsed_s']:.1f}s)] 4-Dom Macro BPB={_m['bpb_all']:.4f} "
       f"(nats/tok={_m['nats_all']:.4f}) | <{model_cfg.chunk_size}={_m['bpb_lt_w']:.4f} | "
-      f">={model_cfg.chunk_size}={_m['bpb_ge_w']:.4f} | >={max(model_cfg.chunk_size, model_cfg.seq_len // 2)}={_m['bpb_far']:.4f}",
+      f">={model_cfg.chunk_size}={_m['bpb_ge_w']:.4f} | matched(<{model_cfg.chunk_size}={_m['bpb_lt_w_matched']:.4f} "
+      f"-> >={max(model_cfg.chunk_size, model_cfg.seq_len // 2)}={_m['bpb_far']:.4f})",
       flush=True,
   )
 
@@ -1320,8 +1524,9 @@ print("\\n=== Part B: Per-Domain Exact Single-Doc Held-Out BPB (`full_2pass`) ==
 for _dname, _d in bpb_ablation_results["full_2pass"]["domains"].items():
   print(
       f"  {_dname:11s} | BPB={_d['bpb_all']:.4f} (nats/tok={_d['nats_all']:.4f}, B/tok={_d['bytes_per_tok']:.3f}) | "
-      f"<{model_cfg.chunk_size} BPB={_d['bpb_lt_w']:.4f} | >={model_cfg.chunk_size} BPB={_d['bpb_ge_w']:.4f} | "
-      f"far BPB={_d['bpb_far']:.4f}",
+      f"<{model_cfg.chunk_size}={_d['bpb_lt_w']:.4f} | >={model_cfg.chunk_size}={_d['bpb_ge_w']:.4f} | "
+      f"long-cohort ({_d['n_far_docs']}/{_d['n_docs']} docs): <{model_cfg.chunk_size}={_d['bpb_lt_w_matched']:.4f} "
+      f"-> far={_d['bpb_far']:.4f}",
       flush=True,
   )
 '''
@@ -1333,15 +1538,20 @@ CELL_10_STEP5_SIMILARITY_PROBE = '''\
 # =============================================================================
 def _build_layer_catalog(cfg: LoomYAMConfig) -> list[dict[str, Any]]:
   sched = cfg.resolved_trunk_schedule
-  lpb = cfg.layers_per_block
   attn_lpb = cfg.attn_layers_per_block
+  has_any_loop = any(sched.count(b) > 1 for b in sched)
   seen_counts: dict[int, int] = {}
   catalog: list[dict[str, Any]] = []
   l_idx = 0
   for eb, pb in enumerate(sched):
     pass_num = seen_counts.get(pb, 0) + 1
     seen_counts[pb] = pass_num
-    stage = "prelude" if (pb == 0 and sched.count(pb) == 1) else f"loop_pass{pass_num}"
+    if sched.count(pb) > 1:
+      stage = f"loop_pass{pass_num}"
+    elif pb == 0 and has_any_loop:
+      stage = "prelude"
+    else:
+      stage = "trunk"
     if cfg.use_mamba3_first_layer:
       catalog.append({
           "l": l_idx, "stage": stage, "phys_block": pb, "pass_num": pass_num,
@@ -1430,7 +1640,6 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
   w = cfg.chunk_size
   m_chunks = cfg.seq_len // w
   sched = cfg.resolved_trunk_schedule
-  lpb = cfg.layers_per_block
   attn_lpb = cfg.attn_layers_per_block
   n_ea = cfg.n_exec_write_attn_layers
   n_ca = cfg.n_coda_attn_layers
@@ -1444,7 +1653,7 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
   coda_mamba_p = [_slice_idx(coda_p["mamba_layers"], b) for b in range(cfg.n_coda_blocks)] if (cfg.n_coda_layers > 0 and cfg.use_mamba3_first_layer) else []
   coda_attn_p = [_slice_idx(coda_p["attn_layers"], i) for i in range(n_ca)] if cfg.n_coda_layers > 0 else []
 
-  # Accumulators (strictly weighted by valid single-doc token mask!)
+  # Accumulators (strictly weighted by valid single-doc token mask — ZERO padding tokens!)
   total_valid_tok = 0.0
   total_valid_bytes = 0.0
 
@@ -1463,16 +1672,18 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
   M_trunk_share_sum = np.zeros((n_sources,), dtype=np.float64)
   M_final_share_sum = np.zeros((n_sources,), dtype=np.float64)
 
-  # Logit-lens total nats after each chronological stage
-  logit_lens_nats_sum = np.zeros((n_sources,), dtype=np.float64)
+  # Per-domain Logit-lens nats & bytes so headline Logit-lens BPB is 4-domain MACRO-averaged (matching Cell 9!)
+  logit_lens_nats_by_dom: dict[str, np.ndarray] = {
+      dname: np.zeros((n_sources,), dtype=np.float64) for dname in eval_splits
+  }
+  probe_bytes_by_dom: dict[str, float] = {dname: 0.0 for dname in eval_splits}
 
-  # Port dynamics & 32-slot write profile per execution layer
+  # Port dynamics & 32-slot write profile per execution layer (strictly valid-token masked!)
   w_slot_vecs_sum = np.zeros((n_exec_L, cfg.loom_d_k), dtype=np.float64)
   w_slot_pair_cos_sum = np.zeros((len(loop_pairs),), dtype=np.float64)
   in_x_pair_cos_sum = np.zeros((len(loop_pairs),), dtype=np.float64)
   in_M_pair_cos_sum = np.zeros((len(loop_pairs),), dtype=np.float64)
-  dyn_over_stat_sum = np.zeros((n_exec_L,), dtype=np.float64)
-  dyn_over_stat_batches = 0
+  dyn_over_stat_tok_sum = np.zeros((n_exec_L,), dtype=np.float64)
 
   # Exact causal MRead attribution: reader r in [attn layers + TPA writer] <- source s in [0..n_sources-1]
   attn_layer_indices = [c["l"] for c in layer_catalog if c["kind"] == "attn"]
@@ -1480,13 +1691,16 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
   tpa_reader_idx = len(reader_labels) - 1
   attn_l_to_reader = {l: r_i for r_i, l in enumerate(attn_layer_indices)}
   mread_attr_sum = np.zeros((len(reader_labels), n_sources), dtype=np.float64)
-  rope_stats_sum = np.zeros((len(attn_layer_indices), 8), dtype=np.float64)
+  rope_ms_tok_sum = np.zeros((len(attn_layer_indices), 8), dtype=np.float64)
 
   max_x_closure_err = 0.0
   max_M_closure_err = 0.0
+  max_rel_x_closure_err = 0.0
+  max_rel_M_closure_err = 0.0
 
   for dname, sp in eval_splits.items():
     n_probe = min(PROBE_SEQS_PER_DOMAIN, sp.input_ids.shape[0])
+    dom_nats = logit_lens_nats_by_dom[dname]
     for b0 in range(0, n_probe, EVAL_BATCH_SIZE):
       b1 = min(b0 + EVAL_BATCH_SIZE, n_probe)
       bsz = b1 - b0
@@ -1531,8 +1745,8 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
         dM_sources[0] = np.asarray(m_c, dtype=np.float32)
 
         if n_v > 0:
-          nll_0, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-          logit_lens_nats_sum[0] += float(np.sum(np.where(vm_c, np.asarray(nll_0, dtype=np.float64), 0.0)))
+          nll_0 = _jit_token_nll_from_x(params_compute, x_c, y_c)
+          dom_nats[0] += float(np.sum(np.where(vm_c, np.asarray(nll_0, dtype=np.float64), 0.0)))
 
         dx_sub_list: list[np.ndarray] = []
         dM_sub_list: list[np.ndarray] = []
@@ -1549,20 +1763,19 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
           if cfg.use_mamba3_first_layer:
             if has_eg and l_cur == cfg.external_engram_layer:
               assert engram_source_idx is not None
-              x_c, m_c, next_ec, dxe, dMe = _jit_ext_engram_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
+              x_c, m_c, next_ec, dxe, dMe = _jit_ext_engram_probe_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
               dx_sources[engram_source_idx] = np.asarray(dxe, dtype=np.float32)
               dM_sources[engram_source_idx] = np.asarray(dMe, dtype=np.float32)
               if n_v > 0:
-                nll_e, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-                logit_lens_nats_sum[engram_source_idx] += float(np.sum(np.where(vm_c, np.asarray(nll_e, dtype=np.float64), 0.0)))
+                nll_e = _jit_token_nll_from_x(params_compute, x_c, y_c)
+                dom_nats[engram_source_idx] += float(np.sum(np.where(vm_c, np.asarray(nll_e, dtype=np.float64), 0.0)))
 
-            x_in_np = np.asarray(x_c, dtype=np.float32)
-            M_in_np = np.asarray(m_c, dtype=np.float32)
-            x_in_layers.append(x_in_np); M_in_layers.append(M_in_np)
+            x_in_layers.append(np.asarray(x_c, dtype=np.float32))
+            M_in_layers.append(np.asarray(m_c, dtype=np.float32))
 
             m_prev_eb = jax.tree.map(lambda a: a[:, eb], bnd.prev_mamba)
             ms_prev_eb = bnd.prev_m_shift[:, eb]
-            x_c, m_c, nm, nms, dx_m, dx_f, dM_m, dM_f, wsp, dr = _jit_mamba_step(
+            x_c, m_c, nm, nms, dx_m, dx_f, dM_m, dM_f, wsp, dr_tok = _jit_mamba_probe_step(
                 trunk_mamba_p[phys_b], x_c, m_c, m_prev_eb, ms_prev_eb
             )
             next_mamba_list.append(nm); next_ms_list.append(nms)
@@ -1575,11 +1788,10 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
             dx_sources[s_cur] = dx_m_np + dx_f_np
             dM_sources[s_cur] = dM_m_np + dM_f_np
             w_slot_layers.append(np.asarray(wsp, dtype=np.float32))
-            dyn_over_stat_sum[l_cur] += float(dr)
-
             if n_v > 0:
-              nll_l, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-              logit_lens_nats_sum[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
+              dyn_over_stat_tok_sum[l_cur] += float(np.sum(np.where(vm_c, np.asarray(dr_tok, dtype=np.float64), 0.0)))
+              nll_l = _jit_token_nll_from_x(params_compute, x_c, y_c)
+              dom_nats[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
             l_cur += 1
 
           for a_i in range(attn_lpb):
@@ -1587,22 +1799,21 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
             phys_a = phys_b * attn_lpb + a_i
             if has_eg and l_cur == cfg.external_engram_layer:
               assert engram_source_idx is not None
-              x_c, m_c, next_ec, dxe, dMe = _jit_ext_engram_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
+              x_c, m_c, next_ec, dxe, dMe = _jit_ext_engram_probe_step(trunk_p["ext_engram"], x_c, m_c, e23_c, e2_c, next_ec)
               dx_sources[engram_source_idx] = np.asarray(dxe, dtype=np.float32)
               dM_sources[engram_source_idx] = np.asarray(dMe, dtype=np.float32)
               if n_v > 0:
-                nll_e, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-                logit_lens_nats_sum[engram_source_idx] += float(np.sum(np.where(vm_c, np.asarray(nll_e, dtype=np.float64), 0.0)))
+                nll_e = _jit_token_nll_from_x(params_compute, x_c, y_c)
+                dom_nats[engram_source_idx] += float(np.sum(np.where(vm_c, np.asarray(nll_e, dtype=np.float64), 0.0)))
 
-            x_in_np = np.asarray(x_c, dtype=np.float32)
-            M_in_np = np.asarray(m_c, dtype=np.float32)
-            x_in_layers.append(x_in_np); M_in_layers.append(M_in_np)
+            x_in_layers.append(np.asarray(x_c, dtype=np.float32))
+            M_in_layers.append(np.asarray(m_c, dtype=np.float32))
 
             (
                 x_c, m_c, kl_n, vl_n, ck_n, cv_n,
                 dx_m, dx_f, dM_m, dM_f,
-                r_bp, r_sq, wsp, dr, r_stats,
-            ) = _jit_attn_step(
+                r_bp, r_sq, wsp, dr_tok, r_ms_tok,
+            ) = _jit_attn_probe_step(
                 trunk_attn_p[phys_a], x_c, m_c, positions, c_arr,
                 bnd.prev_loc_k[:, ea_idx], bnd.prev_loc_v[:, ea_idx],
                 bnd.prev_conv_k[:, ea_idx], bnd.prev_conv_v[:, ea_idx],
@@ -1611,11 +1822,13 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
             next_kl_list.append(kl_n); next_vl_list.append(vl_n)
             next_ck_list.append(ck_n); next_cv_list.append(cv_n)
 
-            # Exact causal MRead attribution across all chronological upstream M sources 0..s_cur-1
+            # Exact causal MRead attribution + valid-token-masked RoPE/port stats
             s_cur = layer_to_source_idx[l_cur]
             r_idx = attn_l_to_reader[l_cur]
-            rope_stats_sum[r_idx] += np.asarray(r_stats, dtype=np.float64)
             if n_v > 0:
+              r_ms_np = np.asarray(r_ms_tok, dtype=np.float64)  # [B, W, 8]
+              rope_ms_tok_sum[r_idx] += np.sum(r_ms_np[vm_c], axis=0)
+              dyn_over_stat_tok_sum[l_cur] += float(np.sum(np.where(vm_c, np.asarray(dr_tok, dtype=np.float64), 0.0)))
               r_bp_np = np.asarray(r_bp, dtype=np.float32)
               r_sq_np = np.maximum(np.asarray(r_sq, dtype=np.float64), 1e-12)
               for s_i in range(s_cur):
@@ -1629,16 +1842,15 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
             dx_sources[s_cur] = dx_m_np + dx_f_np
             dM_sources[s_cur] = dM_m_np + dM_f_np
             w_slot_layers.append(np.asarray(wsp, dtype=np.float32))
-            dyn_over_stat_sum[l_cur] += float(dr)
 
             if n_v > 0:
-              nll_l, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-              logit_lens_nats_sum[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
+              nll_l = _jit_token_nll_from_x(params_compute, x_c, y_c)
+              dom_nats[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
             l_cur += 1
 
         # Trunk exit -> TPA Global KV Writer (capture M_trunk = m_c and exact TPA MRead attribution!)
         M_trunk_np = np.asarray(m_c, dtype=np.float32)
-        nk, nv, next_cbk, next_cbv, tpa_bp, tpa_sq, _ = _jit_tpa_step(
+        nk, nv, next_cbk, next_cbv, tpa_bp, tpa_sq, _ = _jit_tpa_probe_step(
             trunk_p["tpa_kv"], x_c, m_c, positions, bnd.prev_glob_conv_bk, bnd.prev_glob_conv_bv
         )
         if n_v > 0:
@@ -1671,7 +1883,7 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
               M_in_layers.append(np.asarray(m_c, dtype=np.float32))
               cm_prev = jax.tree.map(lambda a: a[:, cb], coda_m)
               cms_prev = coda_ms[:, cb]
-              x_c, m_c, nm_c, nms_c, dx_m, dx_f, dM_m, dM_f, wsp, dr = _jit_mamba_step(
+              x_c, m_c, nm_c, nms_c, dx_m, dx_f, dM_m, dM_f, wsp, dr_tok = _jit_mamba_probe_step(
                   coda_mamba_p[cb], x_c, m_c, cm_prev, cms_prev
               )
               c_m_n.append(nm_c); c_ms_n.append(nms_c)
@@ -1682,10 +1894,10 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
               dx_sources[s_cur] = dx_m_np + dx_f_np
               dM_sources[s_cur] = dM_m_np + dM_f_np
               w_slot_layers.append(np.asarray(wsp, dtype=np.float32))
-              dyn_over_stat_sum[l_cur] += float(dr)
               if n_v > 0:
-                nll_l, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-                logit_lens_nats_sum[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
+                dyn_over_stat_tok_sum[l_cur] += float(np.sum(np.where(vm_c, np.asarray(dr_tok, dtype=np.float64), 0.0)))
+                nll_l = _jit_token_nll_from_x(params_compute, x_c, y_c)
+                dom_nats[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
               l_cur += 1
 
             for a_i in range(attn_lpb):
@@ -1695,8 +1907,8 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
               (
                   x_c, m_c, kl_n, vl_n, ck_n, cv_n,
                   dx_m, dx_f, dM_m, dM_f,
-                  r_bp, r_sq, wsp, dr, r_stats,
-              ) = _jit_attn_step(
+                  r_bp, r_sq, wsp, dr_tok, r_ms_tok,
+              ) = _jit_attn_probe_step(
                   coda_attn_p[ca_idx], x_c, m_c, positions, c_arr,
                   coda_kl[:, ca_idx], coda_vl[:, ca_idx], coda_ck[:, ca_idx], coda_cv[:, ca_idx],
                   k_buf[:, n_ea + ca_idx], v_buf[:, n_ea + ca_idx],
@@ -1704,8 +1916,10 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
               c_kl_n.append(kl_n); c_vl_n.append(vl_n); c_ck_n.append(ck_n); c_cv_n.append(cv_n)
               s_cur = layer_to_source_idx[l_cur]
               r_idx = attn_l_to_reader[l_cur]
-              rope_stats_sum[r_idx] += np.asarray(r_stats, dtype=np.float64)
               if n_v > 0:
+                r_ms_np = np.asarray(r_ms_tok, dtype=np.float64)
+                rope_ms_tok_sum[r_idx] += np.sum(r_ms_np[vm_c], axis=0)
+                dyn_over_stat_tok_sum[l_cur] += float(np.sum(np.where(vm_c, np.asarray(dr_tok, dtype=np.float64), 0.0)))
                 r_bp_np = np.asarray(r_bp, dtype=np.float32)
                 r_sq_np = np.maximum(np.asarray(r_sq, dtype=np.float64), 1e-12)
                 for s_i in range(s_cur):
@@ -1717,10 +1931,9 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
               dx_sources[s_cur] = dx_m_np + dx_f_np
               dM_sources[s_cur] = dM_m_np + dM_f_np
               w_slot_layers.append(np.asarray(wsp, dtype=np.float32))
-              dyn_over_stat_sum[l_cur] += float(dr)
               if n_v > 0:
-                nll_l, _ = _jit_token_nll_from_x(params_compute, x_c, y_c)
-                logit_lens_nats_sum[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
+                nll_l = _jit_token_nll_from_x(params_compute, x_c, y_c)
+                dom_nats[s_cur] += float(np.sum(np.where(vm_c, np.asarray(nll_l, dtype=np.float64), 0.0)))
               l_cur += 1
 
           coda_kl = jnp.stack(c_kl_n, axis=1); coda_vl = jnp.stack(c_vl_n, axis=1)
@@ -1729,26 +1942,38 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
             coda_m = jax.tree.map(lambda *xs: jnp.stack(xs, axis=1), *c_m_n)
             coda_ms = jnp.stack(c_ms_n, axis=1)
 
-        dyn_over_stat_batches += 1
         if n_v <= 0:
           continue
 
+        chunk_bytes = float(np.sum(np.where(vm_c, tb_b[:, s0:s1], 0)))
         total_valid_tok += n_v
-        total_valid_bytes += float(np.sum(np.where(vm_c, tb_b[:, s0:s1], 0)))
+        total_valid_bytes += chunk_bytes
+        probe_bytes_by_dom[dname] += chunk_bytes
 
         x_fin_np = np.asarray(x_c, dtype=np.float32)
         M_fin_np = np.asarray(m_c, dtype=np.float32)
         dx_src_arr = np.stack(dx_sources, axis=0)  # [n_sources, B, W, D]
         dM_src_arr = np.stack(dM_sources, axis=0)  # [n_sources, B, W, d_k, d_h]
-        max_x_closure_err = max(max_x_closure_err, float(np.max(np.abs(x_fin_np - np.sum(dx_src_arr, axis=0)))))
-        max_M_closure_err = max(max_M_closure_err, float(np.max(np.abs(M_fin_np - np.sum(dM_src_arr, axis=0)))))
 
-        # Mask flattened valid tokens [N_valid, ...] for exact token-wise statistics
+        # Mask flattened valid tokens [N_valid, ...] for exact token-wise statistics & dtype-safe closure check
         dx_valid = dx_src_arr[:, vm_c]                   # [n_sources, N_v, D]
         dM_valid = dM_src_arr[:, vm_c].reshape(n_sources, -1, cfg.loom_d_k * cfg.head_dim)
         xf_valid = x_fin_np[vm_c]                        # [N_v, D]
         Mt_valid = M_trunk_np[vm_c].reshape(-1, cfg.loom_d_k * cfg.head_dim)
         Mf_valid = M_fin_np[vm_c].reshape(-1, cfg.loom_d_k * cfg.head_dim)
+
+        x_diff = xf_valid - np.sum(dx_valid, axis=0)
+        M_diff = Mf_valid - np.sum(dM_valid, axis=0)
+        max_x_closure_err = max(max_x_closure_err, float(np.max(np.abs(x_diff))))
+        max_M_closure_err = max(max_M_closure_err, float(np.max(np.abs(M_diff))))
+        max_rel_x_closure_err = max(
+            max_rel_x_closure_err,
+            float(np.max(np.linalg.norm(x_diff, axis=-1) / np.maximum(np.linalg.norm(xf_valid, axis=-1), 1e-6))),
+        )
+        max_rel_M_closure_err = max(
+            max_rel_M_closure_err,
+            float(np.max(np.linalg.norm(M_diff, axis=-1) / np.maximum(np.linalg.norm(Mf_valid, axis=-1), 1e-6))),
+        )
 
         abs_dx_norm_sum += np.sum(np.linalg.norm(dx_valid, axis=-1), axis=-1)
         abs_dM_norm_sum += np.sum(np.linalg.norm(dM_valid, axis=-1), axis=-1)
@@ -1805,14 +2030,30 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
           in_M_pair_cos_sum[p_idx] += float(np.sum(Mi_u * Mj_u))
 
   inv_tok = 1.0 / max(total_valid_tok, 1.0)
-  inv_batches = 1.0 / max(float(dyn_over_stat_batches), 1.0)
-  logit_lens_bpb = logit_lens_nats_sum / (math.log(2.0) * max(total_valid_bytes, 1.0))
+  # Macro-averaged Logit-Lens BPB (matches Cell 9 4-domain macro headline) + micro-averaged reference
+  logit_lens_bpb_by_dom = {
+      dname: (logit_lens_nats_by_dom[dname] / (math.log(2.0) * max(probe_bytes_by_dom[dname], 1.0)))
+      for dname in eval_splits
+      if probe_bytes_by_dom[dname] > 0.0
+  }
+  logit_lens_bpb_macro = (
+      np.mean(np.stack(list(logit_lens_bpb_by_dom.values()), axis=0), axis=0)
+      if logit_lens_bpb_by_dom
+      else np.full((n_sources,), float("nan"), dtype=np.float64)
+  )
+  logit_lens_nats_micro = sum(logit_lens_nats_by_dom.values())
+  logit_lens_bpb_micro = logit_lens_nats_micro / (math.log(2.0) * max(total_valid_bytes, 1.0))
+
+  # Exact valid-token-masked global RMS for RoPE vs NoPE MRead / Ctrl slices
+  rope_rms = np.sqrt(np.maximum(rope_ms_tok_sum * inv_tok, 0.0) + 1e-12)
 
   return {
       "valid_tokens": int(total_valid_tok),
       "valid_bytes": int(total_valid_bytes),
       "max_x_closure_err": max_x_closure_err,
       "max_M_closure_err": max_M_closure_err,
+      "max_rel_x_closure_err": max_rel_x_closure_err,
+      "max_rel_M_closure_err": max_rel_M_closure_err,
       "cos_dx_layer": cos_dx_layer_sum * inv_tok,
       "cos_dM_layer": cos_dM_layer_sum * inv_tok,
       "cos_dx_sub": cos_dx_sub_sum * inv_tok,
@@ -1824,30 +2065,40 @@ def run_step5_functional_similarity_probe() -> dict[str, Any]:
       "x_final_share": x_final_share_sum * inv_tok,
       "M_trunk_share": M_trunk_share_sum * inv_tok,
       "M_final_share": M_final_share_sum * inv_tok,
-      "logit_lens_bpb": logit_lens_bpb,
+      "logit_lens_bpb": logit_lens_bpb_macro,
+      "logit_lens_bpb_micro": logit_lens_bpb_micro,
+      "logit_lens_bpb_by_domain": {k: v.tolist() for k, v in logit_lens_bpb_by_dom.items()},
       "w_slot_vecs": w_slot_vecs_sum * inv_tok,
       "w_slot_pair_cos": w_slot_pair_cos_sum * inv_tok,
       "in_x_pair_cos": in_x_pair_cos_sum * inv_tok,
       "in_M_pair_cos": in_M_pair_cos_sum * inv_tok,
-      "dyn_over_stat": dyn_over_stat_sum * inv_batches,
+      "dyn_over_stat": dyn_over_stat_tok_sum * inv_tok,
       "reader_labels": reader_labels,
       "mread_attr": mread_attr_sum * inv_tok,
-      "rope_stats": rope_stats_sum * inv_batches,
+      "rope_stats": rope_rms,
   }
 
 
 t_pr0 = time.perf_counter()
 probe_stats = run_step5_functional_similarity_probe()
+_rel_closure_tol = 2e-2 if ACTIVE_DTYPE == "bfloat16" else 1e-3
 print(
     f"[probe] Completed Step-5 dual-stream probe over {probe_stats['valid_tokens']:,d} tokens "
-    f"in {time.perf_counter() - t_pr0:.1f}s | additive closure err: "
-    f"x={probe_stats['max_x_closure_err']:.2e}, M={probe_stats['max_M_closure_err']:.2e}",
+    f"in {time.perf_counter() - t_pr0:.1f}s | additive closure rel err: "
+    f"x={probe_stats['max_rel_x_closure_err']:.2e} (abs={probe_stats['max_x_closure_err']:.2e}), "
+    f"M={probe_stats['max_rel_M_closure_err']:.2e} (abs={probe_stats['max_M_closure_err']:.2e})",
     flush=True,
 )
-assert probe_stats["max_x_closure_err"] < 5e-2 and probe_stats["max_M_closure_err"] < 5e-2
+assert (
+    probe_stats["max_rel_x_closure_err"] < _rel_closure_tol
+    and probe_stats["max_rel_M_closure_err"] < _rel_closure_tol
+), (
+    f"Additive stream closure relative error exceeded {_rel_closure_tol} ({ACTIVE_DTYPE}): "
+    f"x={probe_stats['max_rel_x_closure_err']:.3e}, M={probe_stats['max_rel_M_closure_err']:.3e}"
+)
 
-# --- Table 1: Chronological Per-Source Stream Budget, Step Sizes, Adjacent Cosine & Logit-Lens BPB ---
-print("\\n=== Table 1: Chronological Stream Contributions, Adjacent Cosine & Logit-Lens BPB ===")
+# --- Table 1: Chronological Per-Source Stream Budget, Step Sizes, Adjacent Cosine & Macro Logit-Lens BPB ---
+print("\\n=== Table 1: Chronological Stream Contributions, Adjacent Cosine & Macro Logit-Lens BPB ===")
 print(
     f"{'Stage / Layer':28s} | {'x_fin %':>7s} | {'M_tpa %':>7s} | {'M_fin %':>7s} | "
     f"{'||dx||/|x|':>10s} | {'||dM||/|M|':>10s} | {'cos_adj(x)':>10s} | {'cos_adj(M)':>10s} | {'Lens BPB':>8s}"
@@ -1910,14 +2161,16 @@ if loop_pairs:
 def _stage_source_indices(stage_name: str) -> list[int]:
   return [idx for idx, s in enumerate(stage_catalog) if s["stage"] == stage_name]
 
-_src_groups = [
+_candidate_groups = [
     ("Init_M0", _stage_source_indices("init")),
     ("ExtEngram", _stage_source_indices("engram")),
     ("Prelude", _stage_source_indices("prelude")),
+    ("Trunk", _stage_source_indices("trunk")),
     ("Loop_Pass1", _stage_source_indices("loop_pass1")),
     ("Loop_Pass2", _stage_source_indices("loop_pass2")),
     ("Coda", _stage_source_indices("coda")),
 ]
+_src_groups = [(gn, idxs) for gn, idxs in _candidate_groups if idxs]
 
 print("\\n=== Table 3: Exact Causal `MRead` Source Attribution (Row Sum == 100%) ===")
 _hdr = " | ".join(f"{gn:>10s}" for gn, _ in _src_groups)
@@ -1936,7 +2189,7 @@ for _ri, _rname in enumerate(probe_stats["reader_labels"]):
   grouped_mread_attr[_rname] = _row_vals
   print(f"{_rname:26s} | " + " | ".join(_cells) + f" | {100.0 * _rsum:7.2f}%")
 
-# --- Table 4: RoPE vs NoPE Pre-Norm MRead/Control Ratio (v3 Pre-Add Scaler Diagnostic) ---
+# --- Table 4: RoPE vs NoPE Pre-Norm MRead/Control Ratio (v3 Pre-Add Scaler Diagnostic, Masked Valid Tokens) ---
 print("\\n=== Table 4: Attention Pre-Norm RMS Ratio `RMS(MRead) / RMS(Ctrl)` on RoPE vs. NoPE Slices ===")
 print(f"{'Attention Layer':26s} | {'Q RoPE M/x':>10s} | {'Q NoPE M/x':>10s} | {'K RoPE M/x':>10s} | {'K NoPE M/x':>10s} | {'Port dyn/stat':>13s}")
 print("-" * 96)
@@ -1956,8 +2209,26 @@ for _ri, _al in enumerate(_attn_ls):
 
 CELL_11_PLOT_AND_EXPORT = '''\
 # =============================================================================
-# CELL 11: 2x3 Visual Diagnostic Dashboard, Automated Verdict & JSON Export
+# CELL 11: 2x3 Visual Diagnostic Dashboard, Automated Verdict & Strict JSON Export
 # =============================================================================
+def _sanitize_json(obj: Any) -> Any:
+  """Recursively convert numpy types and replace non-finite floats (NaN/Inf) with None for RFC-8259 JSON."""
+  if isinstance(obj, dict):
+    return {str(k): _sanitize_json(v) for k, v in obj.items()}
+  if isinstance(obj, (list, tuple)):
+    return [_sanitize_json(v) for v in obj]
+  if isinstance(obj, np.ndarray):
+    return _sanitize_json(obj.tolist())
+  if isinstance(obj, (np.bool_, bool)):
+    return bool(obj)
+  if isinstance(obj, (np.integer, int)):
+    return int(obj)
+  if isinstance(obj, (np.floating, float)):
+    val = float(obj)
+    return val if math.isfinite(val) else None
+  return obj
+
+
 _full_bpb = bpb_ablation_results["full_2pass"]["macro"]["bpb_all"]
 _1pass_bpb = bpb_ablation_results["skip_pass2_1pass"]["macro"]["bpb_all"]
 _no_eg_bpb = bpb_ablation_results["no_engram"]["macro"]["bpb_all"]
@@ -1970,9 +2241,9 @@ _loop_dx_mean = float(np.mean([probe_stats["cos_dx_layer"][i, j] for i, j in loo
 _loop_dM_mean = float(np.mean([probe_stats["cos_dM_layer"][i, j] for i, j in loop_pairs])) if loop_pairs else float("nan")
 
 _p2_readers = [r for r in probe_stats["reader_labels"] if "loop_pass2" in r]
-_p2_from_p1 = float(np.mean([grouped_mread_attr[r]["Loop_Pass1"] for r in _p2_readers])) if _p2_readers else 0.0
-_tpa_from_p1 = grouped_mread_attr["TPA_GlobalKV_Writer"]["Loop_Pass1"]
-_tpa_from_p2 = grouped_mread_attr["TPA_GlobalKV_Writer"]["Loop_Pass2"]
+_p2_from_p1 = float(np.mean([grouped_mread_attr[r].get("Loop_Pass1", 0.0) for r in _p2_readers])) if _p2_readers else 0.0
+_tpa_from_p1 = grouped_mread_attr["TPA_GlobalKV_Writer"].get("Loop_Pass1", 0.0)
+_tpa_from_p2 = grouped_mread_attr["TPA_GlobalKV_Writer"].get("Loop_Pass2", 0.0)
 
 print("\\n================ AUTOMATED STEP-5 & BPB DIAGNOSTIC SUMMARY ================")
 print(f"1. Exact Held-Out 4-Domain Macro BPB (`full_2pass`): {_full_bpb:.4f} BPB")
@@ -1991,7 +2262,11 @@ print("=========================================================================
 
 try:
   import matplotlib.pyplot as plt
+except ImportError as exc:
+  plt = None
+  print(f"[plot] matplotlib unavailable ({exc}); skipping dashboard PNG.", flush=True)
 
+if plt is not None:
   fig, axes = plt.subplots(2, 3, figsize=(18, 10.5))
   short_lbls = [f"L{c['l']:02d}" for c in layer_catalog]
 
@@ -2038,9 +2313,9 @@ try:
   axes[1, 0].legend(fontsize=8)
   axes[1, 0].grid(True, alpha=0.3)
 
-  # Panel 5: Per-Layer Logit-Lens BPB Trajectory (Chronological)
+  # Panel 5: Per-Layer Macro Logit-Lens BPB Trajectory (Chronological)
   axes[1, 1].plot(x_pos, probe_stats["logit_lens_bpb"], "o-", color="tab:purple")
-  axes[1, 1].set_title("Chronological Logit-Lens BPB Trajectory")
+  axes[1, 1].set_title("Chronological Macro Logit-Lens BPB Trajectory")
   axes[1, 1].set_xticks(x_pos); axes[1, 1].set_xticklabels(src_short, rotation=90, fontsize=7)
   axes[1, 1].set_ylabel("Bits Per Byte (BPB)")
   axes[1, 1].grid(True, alpha=0.3)
@@ -2061,9 +2336,8 @@ try:
   plot_path = OUT_PATH / "loom_v2_probe_dashboard.png"
   plt.savefig(plot_path, dpi=160)
   plt.show()
+  plt.close(fig)
   print(f"[saved] Dashboard plot -> {plot_path}", flush=True)
-except Exception as exc:
-  print(f"[plot] Skipped dashboard rendering: {exc}", flush=True)
 
 probe_report = {
     "restored_step": restored_step,
@@ -2071,12 +2345,16 @@ probe_report = {
     "probe_dtype": ACTIVE_DTYPE,
     "param_counts": param_counts,
     "tokenizer_bytes_per_tok": domain_bytes_per_tok,
+    "stream_bytes_per_tok": domain_stream_bytes_per_tok,
+    "stream_mean_doc_tokens": domain_mean_doc_tokens,
     "exp02_historical_calibrated_bpb": {
         "stage1_tail_nats": EXP02_STAGE1_TAIL_NATS,
         "stage1_mix_bytes_per_tok": stage1_bytes_per_tok,
+        "stage1_doc_weighted_bytes_per_tok": stage1_doc_weighted_bpt,
         "stage1_calibrated_bpb": exp02_stage1_calibrated_bpb,
         "stage2_tail_nats": EXP02_STAGE2_TAIL_NATS,
         "stage2_mix_bytes_per_tok": stage2_bytes_per_tok,
+        "stage2_doc_weighted_bytes_per_tok": stage2_doc_weighted_bpt,
         "stage2_calibrated_bpb": exp02_stage2_calibrated_bpb,
     },
     "heldout_bpb_ablations": bpb_ablation_results,
@@ -2113,6 +2391,8 @@ probe_report = {
         "valid_bytes": probe_stats["valid_bytes"],
         "max_x_closure_err": probe_stats["max_x_closure_err"],
         "max_M_closure_err": probe_stats["max_M_closure_err"],
+        "max_rel_x_closure_err": probe_stats["max_rel_x_closure_err"],
+        "max_rel_M_closure_err": probe_stats["max_rel_M_closure_err"],
         "adjacent_dx_cos_mean": _adj_dx_mean,
         "adjacent_dM_cos_mean": _adj_dM_mean,
         "loop_pair_dx_cos_mean": _loop_dx_mean,
@@ -2127,6 +2407,8 @@ probe_report = {
         "M_trunk_share": probe_stats["M_trunk_share"].tolist(),
         "M_final_share": probe_stats["M_final_share"].tolist(),
         "logit_lens_bpb": probe_stats["logit_lens_bpb"].tolist(),
+        "logit_lens_bpb_micro": probe_stats["logit_lens_bpb_micro"].tolist(),
+        "logit_lens_bpb_by_domain": probe_stats["logit_lens_bpb_by_domain"],
         "dyn_over_stat_ports": probe_stats["dyn_over_stat"].tolist(),
         "w_slot_profiles": probe_stats["w_slot_vecs"].tolist(),
         "reader_labels": probe_stats["reader_labels"],
@@ -2137,7 +2419,10 @@ probe_report = {
 }
 
 report_json_path = OUT_PATH / "loom_v2_probe_report.json"
-report_json_path.write_text(json.dumps(probe_report, indent=2) + "\\n", encoding="utf-8")
+report_json_path.write_text(
+    json.dumps(_sanitize_json(probe_report), indent=2, allow_nan=False) + "\\n",
+    encoding="utf-8",
+)
 donor_bundle.close()
 print(f"[saved] Full probe report JSON -> {report_json_path}", flush=True)
 '''

@@ -476,9 +476,11 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   probe_nb_path = repo_root / "notebooks" / "yam_loom_v2_probe_kaggle.ipynb"
   assert prep_nb_path.exists() and probe_nb_path.exists()
 
-  donor_out = tmp_path / "qwen4_donor_tiny"
+  kaggle_input = tmp_path / "kaggle_input"
+  # Simulate deep Kaggle dataset mounts (depth 5 for donor, depth 6 for checkpoint!)
+  donor_out = kaggle_input / "datasets" / "alice" / "qwen4-donor-16k" / "artifacts" / "v1"
   tmp_cache = tmp_path / "shard_cache"
-  ckpt_out = tmp_path / "ckpts"
+  ckpt_out = kaggle_input / "datasets" / "alice" / "yam2small96m-base" / "checkpoints" / "loom_v2_loop2_16k"
   probe_out = tmp_path / "probe_out"
 
   # 1. Build a real synthetic Qwen4 donor bundle via Notebook 1 (CPU Prep)
@@ -550,7 +552,8 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   ) * 0.05
   save_checkpoint(ckpt_out, 3, trained_params, state[2], model_cfg=cfg)
 
-  # 3. Execute Notebook 3 (Probe & BPB) standalone with repo_root removed from sys.path
+  # 3. Execute Notebook 3 (Probe & BPB) standalone pointed ONLY at top-level `kaggle_input`!
+  # Use PROBE_SEQS_PER_DOMAIN = 2 so the probe sees both full-length and right-padded docs (with all-pad trailing chunks!)
   probe_nb = json.loads(probe_nb_path.read_text(encoding="utf-8"))
   probe_cells = ["".join(c["source"]) for c in probe_nb["cells"] if c["cell_type"] == "code"]
   for idx, src in enumerate(probe_cells):
@@ -565,16 +568,17 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
         src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
         src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
         src += (
-            f'\nDONOR_SEARCH_DIRS = ("{donor_out}",)\n'
-            f'CKPT_SEARCH_DIRS = ("{ckpt_out}",)\n'
+            f'\nDONOR_SEARCH_DIRS = ("{kaggle_input}",)\n'
+            f'CKPT_SEARCH_DIRS = ("{kaggle_input}",)\n'
             f'OUT_DIR = "{probe_out}"\n'
+            "PROBE_SEQS_PER_DOMAIN = 2\n"
             "ALLOW_RANDOM_INIT_FALLBACK = False\n"
         )
       exec(compile(src, f"{probe_nb_path.name}#cell_{idx}", "exec"), ns_probe, ns_probe)
   finally:
     sys.path = old_sys_path
 
-  # Verify unmounted-donor fallback widths on an empty bundle as well
+  # Verify unmounted-donor fallback widths on an empty bundle
   empty_bundle = ns_probe["DonorArtifactBundle"]()
   empty_bundle.fallback_donor_dim = cfg.donor_embed_dim
   empty_bundle.fallback_engram_dim = cfg.external_engram_dim_23
@@ -582,6 +586,40 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   fb_de, fb_e23 = empty_bundle.gather_donor_tensors(z_u, z_u, z_u, True, True)
   assert fb_de.shape == (2, cfg.seq_len, cfg.donor_embed_dim)
   assert fb_e23.shape == (2, cfg.seq_len, cfg.external_engram_dim_23)
+
+  # Verify donor_embed_fp16 vs donor_vocab_size consistency guard raises on truncated embeds
+  bad_donor_dir = tmp_path / "bad_donor"
+  bad_donor_dir.mkdir()
+  np.save(bad_donor_dir / "donor_embed_fp16.npy", np.zeros((4, de_dim), dtype=np.float16))
+  (bad_donor_dir / "qwen4_donor_manifest.json").write_text(
+      json.dumps({"donor_vocab_size": 512, "donor_embed": {"file": "donor_embed_fp16.npy"}}),
+      encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="donor_embed_fp16 rows"):
+    ns_probe["DonorArtifactBundle"].discover([bad_donor_dir])
+
+  # Verify unlooped schedule labels trunk blocks as "trunk" (never "loop_pass1")
+  unlooped_cfg = ns_probe["LoomYAMConfig"](
+      vocab_size=cfg.vocab_size, seq_len=32, chunk_size=8, d_model=64,
+      n_layers=12, n_blocks=4, drop_last_block_from_kv=True, trunk_block_schedule=(),
+      loom_d_k=16, loom_ctrl_rank=32, n_heads=4, n_kv_heads=2, head_dim=16, d_ff=128,
+      mamba3_d_state=16, mamba3_headdim=16, mamba3_chunk_size=4,
+  )
+  unlooped_cat = ns_probe["_build_layer_catalog"](unlooped_cfg)
+  assert all(c["stage"] == "trunk" for c in unlooped_cat[:9])
+  assert all(c["stage"] == "coda" for c in unlooped_cat[9:])
+
+  # Verify strict JSON sanitization removes bare NaN/Inf
+  sanitized_str = json.dumps(
+      ns_probe["_sanitize_json"]({"a": float("nan"), "b": [float("inf"), 1.5]}),
+      allow_nan=False,
+  )
+  assert json.loads(sanitized_str) == {"a": None, "b": [None, 1.5]}
+
+  # Verify right-padding was genuinely exercised (doc 0 full, doc 1 short -> trailing all-pad chunks!)
+  for sp in ns_probe["eval_splits"].values():
+    assert sp.valid_mask[0].all()
+    assert not sp.valid_mask[1, 16:].any()
 
   import importlib.util
 
@@ -591,7 +629,9 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   if importlib.util.find_spec("matplotlib") is not None:
     assert plot_path.is_file()
 
-  report = json.loads(report_path.read_text(encoding="utf-8"))
+  raw_report_txt = report_path.read_text(encoding="utf-8")
+  assert "NaN" not in raw_report_txt and "Infinity" not in raw_report_txt
+  report = json.loads(raw_report_txt)
   assert report["restored_step"] == 3
   assert np.any(ns_probe["token_byte_lens"] > 1)
 
@@ -603,12 +643,21 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   assert abl["full_2pass"]["macro"]["bpb_all"] != abl["skip_pass2_1pass"]["macro"]["bpb_all"]
   assert abl["full_2pass"]["macro"]["bpb_all"] != abl["no_engram"]["macro"]["bpb_all"]
   assert abl["full_2pass"]["macro"]["bpb_all"] != abl["no_donor_embed"]["macro"]["bpb_all"]
+  # Exact masking invariant for swa_only_no_global_kv: <W is identical (no global KV exists yet), >=W strictly differs!
+  assert abs(abl["full_2pass"]["macro"]["bpb_lt_w"] - abl["swa_only_no_global_kv"]["macro"]["bpb_lt_w"]) < 1e-6
+  assert abl["full_2pass"]["macro"]["bpb_ge_w"] != abl["swa_only_no_global_kv"]["macro"]["bpb_ge_w"]
+  assert abl["full_2pass"]["macro"]["bpb_all"] != abl["swa_only_no_global_kv"]["macro"]["bpb_all"]
+
+  # Matched long-doc cohort check (1 of 2 docs reaches far_cut = 16)
+  for d_info in abl["full_2pass"]["domains"].values():
+    assert d_info["n_docs"] == 2 and d_info["n_far_docs"] == 1
+    assert np.isfinite(d_info["bpb_lt_w_matched"]) and np.isfinite(d_info["bpb_far"])
 
   # Step-5 dual-stream closure, 18x18 / 36x36 cosine matrices, 6 looped pairs, and 100%-summing MRead attribution
   assert len(report["loop_pairs"]) == 6
   s5 = report["step5_similarity"]
-  assert s5["max_x_closure_err"] < 1e-3
-  assert s5["max_M_closure_err"] < 1e-3
+  assert s5["max_rel_x_closure_err"] < 1e-3
+  assert s5["max_rel_M_closure_err"] < 1e-3
   assert abs(sum(s5["x_final_share"]) - 1.0) < 1e-3
   assert abs(sum(s5["M_trunk_share"]) - 1.0) < 1e-3
   assert abs(sum(s5["M_final_share"]) - 1.0) < 1e-3
@@ -622,7 +671,49 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
 
   mread_rows = np.asarray(s5["mread_attr_full"])
   assert np.allclose(np.sum(mread_rows, axis=1), 1.0, atol=1e-3)
+  # Final macro Logit-Lens BPB must match full_2pass macro BPB identically (same 2 seqs/domain!)
   assert len(s5["logit_lens_bpb"]) == 20
   assert all(np.isfinite(v) and v > 0.0 for v in s5["logit_lens_bpb"])
+  assert abs(s5["logit_lens_bpb"][-1] - abl["full_2pass"]["macro"]["bpb_all"]) < 1e-4
+  assert all(np.isfinite(v) and v > 0.0 for v in s5["dyn_over_stat_ports"])
+  assert np.all(np.isfinite(np.asarray(s5["rope_vs_nope_rms"])))
+
+  # 4. Also verify bfloat16 probe mode passes the relative closure assertion cleanly
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]
+  try:
+    ns_bf16: dict = {"__name__": "__main__"}
+    bf16_out = tmp_path / "probe_out_bf16"
+    for idx, src in enumerate(probe_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src += (
+            f'\nDONOR_SEARCH_DIRS = ("{kaggle_input}",)\n'
+            f'CKPT_SEARCH_DIRS = ("{kaggle_input}",)\n'
+            f'OUT_DIR = "{bf16_out}"\n'
+            'PROBE_DTYPE = "bfloat16"\n'
+            "EVAL_SEQS_PER_DOMAIN = 1\n"
+            "PROBE_SEQS_PER_DOMAIN = 1\n"
+            "EVAL_BATCH_SIZE = 1\n"
+            "ALLOW_RANDOM_INIT_FALLBACK = False\n"
+        )
+      if "ABLATION_MODES = [" in src:
+        # Run only `full_2pass` in the bf16 smoke pass to keep CPU test runtime fast
+        src = src.replace(
+            'ABLATION_MODES = [\n    "full_2pass",\n    "skip_pass2_1pass",\n    "no_engram",\n    "no_donor_embed",\n    "swa_only_no_global_kv",\n]',
+            'ABLATION_MODES = ["full_2pass"]',
+        )
+      if "# CELL 11:" in src:
+        # Skip Cell 11 summary (which expects all 5 ablation keys) since we only ran full_2pass here
+        continue
+      exec(compile(src, f"{probe_nb_path.name}#bf16_cell_{idx}", "exec"), ns_bf16, ns_bf16)
+  finally:
+    sys.path = old_sys_path
+
+  assert ns_bf16["ACTIVE_DTYPE"] == "bfloat16"
+  assert ns_bf16["probe_stats"]["max_rel_x_closure_err"] < 2e-2
+  assert ns_bf16["probe_stats"]["max_rel_M_closure_err"] < 2e-2
+
 
 
