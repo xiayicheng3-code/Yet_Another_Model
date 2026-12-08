@@ -18,6 +18,13 @@ k_loc = apply_partial_rope(self.k_loc_norm(k_loc), positions, cfg.rope_fraction,
 
 Because `q_norm` and `k_loc_norm` sit **after** the addition, `q_norm.scale[0:d_rope]` scales `q_m` and `w_q_ctrl(x_n)` together — the model cannot suppress `M`'s contribution on the RoPE channels (`0:d_rope`) without also suppressing `w_q_ctrl` / `w_k_ctrl`. As a result, `M`'s first `d_rope` coordinates are pulled simultaneously by rotated `Q`/`K` gradients and unrotated `V` / `o_bypass` / `FFN` / `Mamba-3` semantic gradients.
 
+### Empirical Evidence from `step_006000` Probe (`96.3M` Loom-YAM v2)
+Inspecting the raw 8-column pre-norm RMS breakdown (`rope_vs_nope_rms`) across all 12 attention layers revealed two critical facts:
+1. **`MRead` is nearly uniform across RoPE vs. NoPE (`0.975×` for `Q`, `0.978×` for `K`), while `Ctrl` boosts RoPE (`1.41×` for `Q`, `1.75×` for `K`, up to `2.08×` at `L17`):** `W_q_ctrl` and `W_k_ctrl` actively allocate extra capacity to the rotated `0:32` coordinates relative to `32:128`.
+2. **The dominant failure mode is unnormalized `||M||` growth across depth:** Because `x_n = RMSNorm(x)` is normalized while `M` is not, `Q_ctrl` (`3.5–4.4`) and `K_ctrl` (`4.4–7.2`) stay flat from `L01 → L17`, whereas `Q_MRead` grows **5.3×** (`4.64 → 24.56`) and `K_MRead` grows **10.5×** (`2.74 → 28.69`). By `L13–L17`, unnormalized `MRead` swamps `Ctrl` by ~16× in variance even on the RoPE slice.
+
+Therefore, **stabilizing `||M||` via Depth-Scaled Sandwich Norm (Section 2 below) is the primary fix**, with the pre-add `2 * sigmoid(logit)` scaler as a lightweight companion if we still want per-channel RoPE/NoPE decoupling without forcing `W_q_ctrl`/`W_k_ctrl` to shout over `M`.
+
 ### Planned v3 Design
 Insert a learnable, bounded, per-channel pre-add scaler on `q_m` and `k_m` **before** the `+`:
 
@@ -43,7 +50,38 @@ In v2, `b_k` is read solely from `M` (no control-stream residual before `bk_norm
 
 ---
 
-## 2. TPU v6e Geometry: `HEAD_DIM = 256` with Separate K & V (No K=V Tying)
+## 2. Depth-Scaled Sandwich Norm & FP32 Dual-Stream (`x` and `M`) Stabilization
+
+### Empirical Motivation (`step_006000` Probe)
+1. **Unnormalized `M` scale explosion:** Without normalization on `M` writes/reads, `Q_MRead` RMS grows **5.3×** (`4.64 → 24.56`) and `K_MRead` RMS grows **10.5×** (`2.74 → 28.69`) from `L01 → L17`, drowning out `RMSNorm(x)`-fed `Ctrl` projections (`4.4 → 7.2`) in Pass 2 and Coda.
+2. **Late-layer overwrite on `x`:** In v2, the final 3 Coda layers supply **76.5% of `x_final`** (`L17` alone supplies **46.3%** with `||dx_17|| / ||x_16|| = 0.971`), while BF16 residual accumulation drift required a `2e-2` relative closure tolerance in the probe.
+3. **Looped Pass-2 norm inflation:** Pass-2 updates had **1.4×–2.4× larger norm** than Pass-1 updates (`|dM2/1| = 1.97–2.42` on `B1`/`B2` Mamba & Attn), amplifying `||M||` exponentially across passes.
+
+### Planned v3 Design (Adapted from Quark-150M's Variance-Preserving Sandwich Residual)
+Keep both residual streams (`x [B, W, D]` and `M [B, W, d_k, d_h]`) in **`float32`** even when matmul weights run in `bfloat16`, and wrap every sublayer (Mixer and FFN) in a **pre-norm + post-norm sandwich** with exact depth-indexed variance-preserving updates:
+
+1. **Vector Stream `x` (execution write index $n = 2, 3, \dots, 2 L_{\text{exec}} + 1$, with normed embedding as write $n = 1$):**
+   $$x_n = \sqrt{\frac{n - 1}{n}}\, x_{n-1} + \frac{1}{\sqrt{n}}\, \operatorname{RMSNorm}_{\text{post}}(h_n)$$
+   - `norm_emb.weight`, `post_mix.weight`, and `post_mlp.weight` initialized to $L_{\text{exec}}^{-1/2}$ (matching Quark's `QuarkDecoderLayer` init).
+   - **Critical detail for looped blocks:** Index $n$ by **chronological execution step**, NOT physical layer ID — so Pass 2 (`L09–L14`) automatically receives smaller, variance-preserving refinement weights ($1/\sqrt{n}$) using the exact same shared layer weights!
+   - When `ExternalEngramGate` injects at layer 2, either count it as a dedicated write step $n$ or apply a gated post-norm residual so `||x||` stays unit-scale.
+
+2. **Matrix Stream `M` (`[B, W, d_k, d_h]`):**
+   - Apply the same execution-indexed depth scaling on every `MWrite` (Mamba-3, Attention, FFN, and External Engram):
+     $$M_n = \sqrt{\frac{n - 1}{n}}\, M_{n-1} + \frac{1}{\sqrt{n}}\, \operatorname{RMSNorm}_{\text{head\_dim}}(\Delta M_n)$$
+     where `RMSNorm` normalizes each `M` slot's `head_dim` vector (or the `(d_k, d_h)` matrix Frobenius RMS, initialized to $L_{\text{exec}}^{-1/2}$).
+   - **Pre-`MRead` normalization (optional / complementary):** Normalize `M_in` per slot along `head_dim` (or Frobenius RMS) before `loom_mread` so `Q_MRead` and `K_MRead` are guaranteed to stay `O(1)` at every layer — directly matching `x_n = RMSNorm(x)` feeding `W_q_ctrl` / `W_k_ctrl`.
+   - **Interaction with `LoomMShift`:** Since `M` remains `O(1)` at every block boundary, `LoomMShift`'s gated shift `M + gate * M_shifted` won't suffer depth-dependent magnitude drift between Pass 1 and Pass 2.
+
+### Expected Payoffs
+- **Eliminates the 10× `MRead / Ctrl` depth drift:** `Q_MRead`, `K_MRead`, `Q_ctrl`, and `K_ctrl` stay comparable across all 18 layers (`L01 → L17`).
+- **Prevents late-layer `x` overwrite & Pass-2 norm blowup:** Keeps residual variance constant across depth and looped passes, improving gradient flow into Pass 1 and early trunk layers.
+- **Zero BF16 stream drift:** Keeping `x` and `M` in FP32 while weights/GEMMs stay in BF16 costs negligible FLOPs on TPU v6e (elementwise VMEM fusion) and prevents quantization drift across deep looped chains.
+- **Probe compatibility note:** With depth scaling $\alpha_n = \sqrt{(n-1)/n}$, the exact closed-form telescoping contribution of write $k$ to final state $x_N$ is simply weighted by $\prod_{j=k+1}^{N} \alpha_j = \sqrt{k / N}$ — preserving exact Step-5 additive decomposition!
+
+---
+
+## 3. TPU v6e Geometry: `HEAD_DIM = 256` with Separate K & V (No K=V Tying)
 
 - **Avoid K/V-shared Partial-RoPE MQA (`d_v = 192`):**
   - Tying `V = K_nope` forces `V` (and/or `M` width) to `192`, which is not a multiple of `128` or `256` — XLA pads `192 → 256`, wasting ~25% of MXU FLOPs and VMEM/HBM bandwidth across every `M` op.
@@ -58,7 +96,7 @@ In v2, `b_k` is read solely from `M` (no control-stream residual before `bk_norm
 
 ---
 
-## 3. Chunk Size & Scan HBM Bandwidth (`CHUNK_SIZE = 256`)
+## 4. Chunk Size & Scan HBM Bandwidth (`CHUNK_SIZE = 256`)
 
 At `T = 2048`, v2's `CHUNK_SIZE = 128` executes `M = T / W = 16` sequential trunk chunks, multiplying three HBM-heavy terms by `16×`:
 1. Global KV buffer re-reads (`k_glob_buf` + `v_glob_buf`) in forward and backward recomputation.
@@ -72,15 +110,19 @@ Moving to **`CHUNK_SIZE = 256` (`M = 8`)** on v6e (32 GiB HBM):
 
 ---
 
-## 4. Additional v3 Profiling / Ablation Backlog
+## 5. Additional v3 Profiling & Probe-Driven Ablation Backlog
 
+- **Per-pass `static_ports` (or per-pass port bias) on looped blocks:** The `step_006000` probe showed `slot_cos = +0.904..+0.939` between Pass 1 and Pass 2 because both passes share identical `static_ports` (`dyn/stat ≈ 0.77–0.88`). Adding tiny per-pass `static_ports` (`<0.05%` params) lets Pass 1 and Pass 2 write into distinct `M` registers.
+- **Exact LSE attention sink (from Quark):** Multiply attention output by `sigmoid(lse - sink)` (1 learned scalar per head, zero kernel changes) — exact zero-value softmax sink giving every head a clean "no-op / absorb excess mass" outlet across looped passes.
+- **Selective one-sided `XSA+` on `x` (and looped FFN updates):** The `step_006000` probe showed `M` is already orthogonal across adjacent layers (`cos_adj(M) = +0.0015`), while `x` has moderate Step-style redundancy (`cos_adj(x) = +0.2542`, peaking at `+0.30..+0.55` in `L00–L05` and Coda) and looped FFNs show `cos = +0.35..+0.63`. Test `XSA+` (`softplus` before dot product so negative components aren't stripped) selectively on `x` rather than blindly on `M`.
 - **Tiny-kernel profiling on v6e:** Verify XLA fusion of `loom_mread` / `loom_mwrite` and check whether small output projections (`w_dyn_gate`, `w_gate`) should be fused into adjacent GEMMs.
 - **Global attention kernel:** Check whether Pallas `splash_attention` (once on fresh GCP v6e `libtpu`) or dynamic prefix-length chunking eliminates wasted compute on zero-masked future slots of `k_glob_buf`.
 - **Competitive / matrix-conditioned routing (optional ablation):** Evaluate whether adding lightweight competitive routing across `M` slots or `M`-conditioned gating improves over purely `x`-conditioned `LoomPortGenerator`.
+- **North Star long-range binding eval:** Add quote-attribution and multi-hop state-tracking synthetic checks (Quark-150M's 0% failure mode) alongside BPB so v3 ablations measure long-context binding directly.
 
 ---
 
-## 5. Long-Context Stage (32k–256k+): YASA Tied Indexer vs. DSA vs. Dense TPA-KV
+## 6. Long-Context Stage (32k–256k+): YASA Tied Indexer vs. DSA vs. Dense TPA-KV
 
 - **Not for short-context pretraining (`2k–8k`):** YASA (Aleph Alpha Bienenelfe 1.1) selects `2,184` tokens (`8` sinks + `2,048` selected + `128` recent) from a `16,384`-token coarse pool; its own prefill speedup is `1.0×` at 16k and only pays off at `64k–1M` (and per-query irregular `topk` + gather is unfavorable on TPU XLA without a custom Pallas kernel).
 - **How YASA's tied indexer works:** Zero new indexer weights, zero separate indexer cache, and zero auxiliary KL loss — it reuses KV head 0 + its GQA query group directly via `mean_h ReLU(q_h · k_j)` (coarse 16-token mean-pooled blocks → fine token selection), trained via continued pretraining (805B tokens + long-context stage + NVFP4 KV QAT).
