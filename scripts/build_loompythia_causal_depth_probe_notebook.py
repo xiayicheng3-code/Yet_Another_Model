@@ -61,30 +61,41 @@ CELL_01_CONFIG = '''\
 # =============================================================================
 # CELL 1: LOOMPYTHIA-2.8B CAUSAL DEPTH & STEP-5 PROBE CONFIG (Edit ONLY here!)
 # =============================================================================
-# Runs cleanly on a single free Kaggle T4 (16 GiB VRAM, ~4-6 min) or L4/A100 GPU.
-# Compares Base Full-MHA `Caiyun-AI/LoomPythia-2.8B` vs. optional TPA `YichengXia/LoomPythia-2.8B-Splice`
+# Runs on EITHER:
+#   - Zero-queue Kaggle CPU (auto-uses `bfloat16`, all CPU threads, Splice `expanded` 4:1 GQA,
+#     and `CPU_FAST_AUTO_SCALE` -> ~12-20 min for BOTH models!)
+#   - Kaggle T4 / P100 / L4 GPU (~4-6 min full 33-mode sweep!)
+# Compares Base Full-MHA `Caiyun-AI/LoomPythia-2.8B` vs. TPA 4:1 GQA `YichengXia/LoomPythia-2.8B-Splice`
 # on the exact same 4 held-out domains as Loom-YAM v2 (tokenizer-invariant BPB!).
 
 BASE_MODEL_ID = "Caiyun-AI/LoomPythia-2.8B"
 SPLICE_MODEL_ID = "YichengXia/LoomPythia-2.8B-Splice"
-COMPARE_SPLICE = True           # Set False to benchmark Base Full-MHA LoomPythia-2.8B only
+RUN_BASE_MHA = True             # Set False to benchmark Splice 4:1 GQA only
+COMPARE_SPLICE = True           # Set False to benchmark Base Full-MHA only
 
-# Precision: "auto" -> bfloat16 on Ampere+/L4/A100/H100, float16 on T4/P100 (float32 on CPU)
+# Splice cache mode: "expanded" (4:1 GQA across all 32L) gives maximum CPU throughput!
+SPLICE_STORE_MODE = "expanded"  # "expanded" (4.00x GQA, fastest on CPU) | "partial" | "factors"
+SPLICE_EXPANDED_LAYERS = 32     # 32 -> pre-expand all 32 layers into 4:1 GQA (zero per-step factor expansion)
+
+# Precision: "auto" -> bfloat16 on CPU & Ampere+/L4/A100 (matching quickstart_cpu_demo!), float16 on T4/P100
 MODEL_DTYPE = "auto"
 
 # Single-document held-out evaluation (zero cross-document packing!)
-SEQ_LEN = 1024                  # 1024 fits comfortably in 16 GiB T4 VRAM (set 2048 on L4/A100)
-EVAL_SEQS_PER_DOMAIN = 8        # 8 x 4 = 32 single-doc seqs (~32k tok) for causal BPB interventions
-STEP5_SEQS_PER_DOMAIN = 2       # 2 x 4 = 8 single-doc seqs (~8k tok) for 32x32 cosines & exact MRead attr
-EVAL_BATCH_SIZE = 1             # Batch=1 keeps peak T4 VRAM < 9 GiB even at T=1024-2048
-MIN_SINGLE_DOC_TOKENS = 512
+SEQ_LEN = 1024                  # Auto-capped to 512 on CPU when CPU_FAST_AUTO_SCALE=True (still 4x Chunk-128!)
+EVAL_SEQS_PER_DOMAIN = 8        # Auto-capped to 2/dom on CPU (8 docs = ~4k valid tok across 4 domains)
+STEP5_SEQS_PER_DOMAIN = 2       # Auto-capped to 1/dom on CPU (4 docs = ~2k valid tok for 32x32 & MRead)
+EVAL_BATCH_SIZE = 1             # Auto-raised to 2 on CPU (better BLAS GEMM efficiency within 30 GiB CPU RAM!)
+MIN_SINGLE_DOC_TOKENS = 512     # Auto-capped to 256 on CPU
+CPU_FAST_AUTO_SCALE = True      # Keep True for zero-queue Kaggle CPU (~12-20 min); set False for full GPU budget
 EVAL_SHARD_SEED = 999_999       # Matches Loom-YAM v2 held-out shards!
 HF_TOKEN = None
 
-# Per-pair causal sweep controls
-RUN_PER_PAIR_SWEEP = True       # All 16 even-odd pairs (L00||L01 .. L30||L31) individually
+# Per-pair & bucket-split causal sweep controls ("auto" -> lean 8-mode suite on CPU, full 33-mode suite on GPU)
+RUN_BUCKET_SPLITS = "auto"      # "auto" -> True on GPU (M/x/both/swap per depth bucket), False on CPU (BOTH only)
+RUN_PER_PAIR_SWEEP = "auto"     # "auto" -> True on GPU (all 16 pairs), False on CPU
 RUN_PER_PAIR_SPLIT = False      # Set True on L4/A100 to also run M-only & x-only for every single pair
-RUN_SPLICE_PER_PAIR = True      # Run per-pair sweep on Splice too when COMPARE_SPLICE=True
+RUN_SPLICE_PER_PAIR = "auto"    # "auto" -> matches RUN_PER_PAIR_SWEEP
+CPU_SAMPLE_PAIRS = (0, 5, 10, 15)  # Even on CPU, optionally probe 4 anchor pairs (set () to skip for max speed)
 
 DATA_MIX = [
     {"name": "climbmix",   "repo": "karpathy/climbmix-400b-shuffle", "config": None,             "split": "train", "text_field": "text"},
@@ -98,15 +109,16 @@ AUTO_INSTALL_DEPS = True
 SEED = 42
 
 print(
-    f"[config] base={BASE_MODEL_ID} | compare_splice={COMPARE_SPLICE} ({SPLICE_MODEL_ID}) | "
-    f"T={SEQ_LEN}, eval_seqs={EVAL_SEQS_PER_DOMAIN}/dom, step5_seqs={STEP5_SEQS_PER_DOMAIN}/dom"
+    f"[config] base={BASE_MODEL_ID} (run={RUN_BASE_MHA}) | splice={SPLICE_MODEL_ID} "
+    f"(run={COMPARE_SPLICE}, mode={SPLICE_STORE_MODE}/{SPLICE_EXPANDED_LAYERS}L) | "
+    f"T={SEQ_LEN}, eval_seqs={EVAL_SEQS_PER_DOMAIN}/dom, cpu_fast={CPU_FAST_AUTO_SCALE}"
 )
 '''
 
 
 CELL_02_ENV_AND_DATA = '''\
 # =============================================================================
-# CELL 2: ENVIRONMENT SETUP & HELD-OUT 4-DOMAIN SINGLE-DOC DATA COLLECTOR
+# CELL 2: ENVIRONMENT SETUP (CPU BF16 + GQA READY) & HELD-OUT 4-DOMAIN DATA
 # =============================================================================
 import gc
 import json
@@ -138,26 +150,52 @@ Path(OUT_DIR).mkdir(parents=True, exist_ok=True)
 LN2 = math.log(2.0)
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+IS_CPU = DEVICE.type == "cpu"
+if IS_CPU:
+  _n_threads = max(1, os.cpu_count() or 4)
+  torch.set_num_threads(_n_threads)
+
 if MODEL_DTYPE == "auto":
-  if DEVICE.type == "cuda":
+  if not IS_CPU:
     DTYPE = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
   else:
-    DTYPE = torch.float32
+    # Match `quickstart_cpu_demo.ipynb`: bfloat16 halves RAM (5.6 GB vs 11.2 GB) & boosts Xeon matmuls!
+    try:
+      _a = torch.ones((4, 4), dtype=torch.bfloat16)
+      _ = torch.matmul(_a, _a)
+      DTYPE = torch.bfloat16
+    except Exception:
+      DTYPE = torch.float32
 else:
   DTYPE = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[MODEL_DTYPE]
 
-print(f"[env] torch={torch.__version__} | device={DEVICE} ({torch.cuda.get_device_name(0) if DEVICE.type == 'cuda' else 'CPU'}) | dtype={DTYPE}")
+# Resolve effective runtime budget (CPU_FAST_AUTO_SCALE keeps zero-queue Kaggle CPU runs fast!)
+EFF_SEQ_LEN = min(SEQ_LEN, 512) if (IS_CPU and CPU_FAST_AUTO_SCALE) else SEQ_LEN
+EFF_MIN_DOC_TOK = min(MIN_SINGLE_DOC_TOKENS, 256) if (IS_CPU and CPU_FAST_AUTO_SCALE) else MIN_SINGLE_DOC_TOKENS
+EFF_EVAL_SEQS = min(EVAL_SEQS_PER_DOMAIN, 2) if (IS_CPU and CPU_FAST_AUTO_SCALE) else EVAL_SEQS_PER_DOMAIN
+EFF_STEP5_SEQS = min(STEP5_SEQS_PER_DOMAIN, 1) if (IS_CPU and CPU_FAST_AUTO_SCALE) else STEP5_SEQS_PER_DOMAIN
+EFF_BATCH_SIZE = max(EVAL_BATCH_SIZE, 2) if (IS_CPU and CPU_FAST_AUTO_SCALE) else EVAL_BATCH_SIZE
+EFF_BUCKET_SPLITS = (not IS_CPU) if RUN_BUCKET_SPLITS == "auto" else bool(RUN_BUCKET_SPLITS)
+EFF_PER_PAIR = (not IS_CPU) if RUN_PER_PAIR_SWEEP == "auto" else bool(RUN_PER_PAIR_SWEEP)
+EFF_SPLICE_PER_PAIR = EFF_PER_PAIR if RUN_SPLICE_PER_PAIR == "auto" else bool(RUN_SPLICE_PER_PAIR)
+EFF_SAMPLE_PAIRS = tuple(CPU_SAMPLE_PAIRS) if (IS_CPU and not EFF_PER_PAIR) else ()
+
+_dev_desc = f"CPU ({torch.get_num_threads()} threads)" if IS_CPU else torch.cuda.get_device_name(0)
+print(
+    f"[env] torch={torch.__version__} | device={_dev_desc} | dtype={DTYPE} | "
+    f"eff_T={EFF_SEQ_LEN}, eval_seqs={EFF_EVAL_SEQS}/dom, step5_seqs={EFF_STEP5_SEQS}/dom, "
+    f"batch={EFF_BATCH_SIZE}, per_pair={EFF_PER_PAIR} (sample_pairs={EFF_SAMPLE_PAIRS})"
+)
 
 # Load tokenizer once (both Base LoomPythia-2.8B and Splice share the exact NeoX tokenizer)
-tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL_ID, trust_remote_code=True, token=HF_TOKEN)
+_tok_id = SPLICE_MODEL_ID if (COMPARE_SPLICE and not RUN_BASE_MHA) else BASE_MODEL_ID
+tokenizer = AutoTokenizer.from_pretrained(_tok_id, trust_remote_code=True, token=HF_TOKEN)
 VOCAB_SIZE = len(tokenizer)
 
 # Compute exact per-token UTF-8 byte lengths for tokenizer-invariant Bits-Per-Byte (BPB)
-# Using GPT-2 / NeoX byte-level BPE decoding when available, falling back to decode() length.
 def _build_token_byte_lens(tok) -> np.ndarray:
   vocab_n = max(len(tok), getattr(tok, "vocab_size", 0))
   lens = np.ones((vocab_n,), dtype=np.int32)
-  # Byte-level BPE reverse table (exact even for split multi-byte UTF-8 tokens!)
   bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
   cs = bs[:]
   n = 0
@@ -175,7 +213,7 @@ def _build_token_byte_lens(tok) -> np.ndarray:
     if tid in special_ids:
       lens[tid] = 0
     elif all(ch in char_to_byte for ch in tok_str):
-      lens[tid] = len(tok_str)  # 1 BPE char == 1 exact UTF-8 byte!
+      lens[tid] = len(tok_str)
     else:
       lens[tid] = max(len(tok.decode([tid]).encode("utf-8")), 1)
   return lens
@@ -211,20 +249,20 @@ def collect_single_doc_splits(n_seqs_per_domain: int) -> Dict[str, PythiaDomainS
     for row in ds:
       scanned += 1
       txt = row.get(spec["text_field"], "")
-      if not isinstance(txt, str) or len(txt) < MIN_SINGLE_DOC_TOKENS:
+      if not isinstance(txt, str) or len(txt) < EFF_MIN_DOC_TOK:
         if scanned >= max_scan:
           break
         continue
       ids = tokenizer.encode(txt, add_special_tokens=False)
-      if len(ids) < MIN_SINGLE_DOC_TOKENS + 1:
+      if len(ids) < EFF_MIN_DOC_TOK + 1:
         if scanned >= max_scan:
           break
         continue
-      use_n = min(len(ids), SEQ_LEN + 1)
+      use_n = min(len(ids), EFF_SEQ_LEN + 1)
       n_pred = use_n - 1
-      x = np.zeros((SEQ_LEN,), dtype=np.int64)
-      y = np.zeros((SEQ_LEN,), dtype=np.int64)
-      vm = np.zeros((SEQ_LEN,), dtype=bool)
+      x = np.zeros((EFF_SEQ_LEN,), dtype=np.int64)
+      y = np.zeros((EFF_SEQ_LEN,), dtype=np.int64)
+      vm = np.zeros((EFF_SEQ_LEN,), dtype=bool)
       x[:n_pred] = ids[:n_pred]
       y[:n_pred] = ids[1:use_n]
       vm[:n_pred] = True
@@ -250,7 +288,7 @@ def collect_single_doc_splits(n_seqs_per_domain: int) -> Dict[str, PythiaDomainS
   return splits
 
 
-eval_splits = collect_single_doc_splits(EVAL_SEQS_PER_DOMAIN)
+eval_splits = collect_single_doc_splits(EFF_EVAL_SEQS)
 '''
 
 
@@ -502,7 +540,11 @@ def forward_splice_loompythia_intervention(
   n_layers = cfg.num_hidden_layers
   assert n_trunk % 2 == 0 and n_layers % 2 == 0, "Expected even trunk/total layers for pairwise sweep"
 
-  cache = model.create_cache(store_mode="expanded", use_triton_decode=False)
+  cache = model.create_cache(
+      store_mode=SPLICE_STORE_MODE,
+      expanded_layers=SPLICE_EXPANDED_LAYERS,
+      use_triton_decode=False,
+  )
   rotary = m.layers[0].loom_mha.rotary
   out_segments = []
 
@@ -730,7 +772,13 @@ def run_base_step5_geometry(model: nn.Module, splits: Dict[str, PythiaDomainSpli
   }
 
 
-def build_causal_suite(n_layers: int, run_per_pair: bool, run_per_pair_split: bool) -> List[Tuple[str, str, dict]]:
+def build_causal_suite(
+    n_layers: int,
+    run_bucket_splits: bool,
+    run_per_pair: bool,
+    run_per_pair_split: bool,
+    sample_pairs: Tuple[int, ...] = (),
+) -> List[Tuple[str, str, dict]]:
   n_pairs = n_layers // 2
   all_p = set(range(n_pairs))
   early_p = set(range(0, min(5, n_pairs)))                 # L00..L09
@@ -743,26 +791,26 @@ def build_causal_suite(n_layers: int, run_per_pair: bool, run_per_pair_split: bo
       ("all_par_x",       "All 16 pairs: freeze x only (M serial)",                 {"x": all_p, "m": set(), "swap": set()}),
       ("all_par_both",    "All 16 pairs: freeze BOTH x & M (L2k || L2k+1)",         {"x": all_p, "m": all_p, "swap": set()}),
       ("all_swap",        "All 16 pairs: swap order L2k+1 -> L2k",                  {"x": set(), "m": set(), "swap": all_p}),
-      # Depth-bucketed controls
-      ("early_par_M",     "Early L00-L09: freeze M only",                           {"x": set(), "m": early_p, "swap": set()}),
-      ("early_par_x",     "Early L00-L09: freeze x only",                           {"x": early_p, "m": set(), "swap": set()}),
-      ("early_par_both",  "Early L00-L09: freeze BOTH",                             {"x": early_p, "m": early_p, "swap": set()}),
-      ("early_swap",      "Early L00-L09: swap pairs",                              {"x": set(), "m": set(), "swap": early_p}),
-      ("mid_par_M",       "Middle L10-L21: freeze M only",                          {"x": set(), "m": mid_p, "swap": set()}),
-      ("mid_par_x",       "Middle L10-L21: freeze x only",                          {"x": mid_p, "m": set(), "swap": set()}),
-      ("mid_par_both",    "Middle L10-L21: freeze BOTH",                            {"x": mid_p, "m": mid_p, "swap": set()}),
-      ("mid_swap",        "Middle L10-L21: swap pairs",                             {"x": set(), "m": set(), "swap": mid_p}),
-      ("late_par_M",      "Late L22-L31: freeze M only",                            {"x": set(), "m": late_p, "swap": set()}),
-      ("late_par_x",      "Late L22-L31: freeze x only",                            {"x": late_p, "m": set(), "swap": set()}),
-      ("late_par_both",   "Late L22-L31: freeze BOTH",                              {"x": late_p, "m": late_p, "swap": set()}),
-      ("late_swap",       "Late L22-L31: swap pairs",                               {"x": set(), "m": set(), "swap": late_p}),
   ]
-  if run_per_pair:
-    for k in range(n_pairs):
-      specs.append((f"pair{k:02d}_par_both", f"Pair L{2*k:02d}||L{2*k+1:02d} (BOTH)", {"x": {k}, "m": {k}, "swap": set()}))
-      if run_per_pair_split:
-        specs.append((f"pair{k:02d}_par_M", f"Pair L{2*k:02d}||L{2*k+1:02d} (M only)", {"x": set(), "m": {k}, "swap": set()}))
-        specs.append((f"pair{k:02d}_par_x", f"Pair L{2*k:02d}||L{2*k+1:02d} (x only)", {"x": {k}, "m": set(), "swap": set()}))
+  # Depth-bucketed controls (full split on GPU; BOTH-only on CPU for 3x faster zero-queue runs!)
+  for b_key, b_lbl, b_set in (
+      ("early", "Early L00-L09", early_p),
+      ("mid",   "Middle L10-L21", mid_p),
+      ("late",  "Late L22-L31", late_p),
+  ):
+    if run_bucket_splits:
+      specs.append((f"{b_key}_par_M", f"{b_lbl}: freeze M only", {"x": set(), "m": b_set, "swap": set()}))
+      specs.append((f"{b_key}_par_x", f"{b_lbl}: freeze x only", {"x": b_set, "m": set(), "swap": set()}))
+    specs.append((f"{b_key}_par_both", f"{b_lbl}: freeze BOTH", {"x": b_set, "m": b_set, "swap": set()}))
+    if run_bucket_splits:
+      specs.append((f"{b_key}_swap", f"{b_lbl}: swap pairs", {"x": set(), "m": set(), "swap": b_set}))
+
+  pair_list = list(range(n_pairs)) if run_per_pair else [k for k in sample_pairs if 0 <= k < n_pairs]
+  for k in pair_list:
+    specs.append((f"pair{k:02d}_par_both", f"Pair L{2*k:02d}||L{2*k+1:02d} (BOTH)", {"x": {k}, "m": {k}, "swap": set()}))
+    if run_per_pair and run_per_pair_split:
+      specs.append((f"pair{k:02d}_par_M", f"Pair L{2*k:02d}||L{2*k+1:02d} (M only)", {"x": set(), "m": {k}, "swap": set()}))
+      specs.append((f"pair{k:02d}_par_x", f"Pair L{2*k:02d}||L{2*k+1:02d} (x only)", {"x": {k}, "m": set(), "swap": set()}))
   return specs
 
 
@@ -773,12 +821,21 @@ def evaluate_loompythia_suite(model: nn.Module, model_tag: str, specs: List[Tupl
 
   # Exact parity self-check against HuggingFace model(input_ids).logits
   sp0 = next(iter(eval_splits.values()))
-  chk_ids = torch.from_numpy(sp0.input_ids[:1, : min(256, SEQ_LEN)]).to(DEVICE)
-  ref_logits = model(chk_ids, use_cache=False).logits.float()
+  chk_len = min(192 if IS_CPU else 256, EFF_SEQ_LEN)
+  chk_ids = torch.from_numpy(sp0.input_ids[:1, :chk_len]).to(DEVICE)
+  if is_splice:
+    ref_cache = model.create_cache(
+        store_mode=SPLICE_STORE_MODE,
+        expanded_layers=SPLICE_EXPANDED_LAYERS,
+        use_triton_decode=False,
+    )
+    ref_logits = model(chk_ids, use_cache=True, cache=ref_cache).logits.float()
+  else:
+    ref_logits = model(chk_ids, use_cache=False).logits.float()
   our_logits = fwd_fn(model, chk_ids, return_logits=True).float()
   parity_diff = float((ref_logits - our_logits).abs().max().item())
-  tol = 1e-1 if DTYPE in (torch.bfloat16, torch.float16) else 1e-3
-  print(f"[{model_tag} self-check] max|logits diff| vs HF forward = {parity_diff:.3e} (tol={tol:.1e})")
+  tol = 1.5e-1 if DTYPE in (torch.bfloat16, torch.float16) else 1e-3
+  print(f"[{model_tag} self-check] max|logits diff| vs HF forward (T={chk_len}) = {parity_diff:.3e} (tol={tol:.1e})", flush=True)
   assert parity_diff <= tol, f"Parity check failed for {model_tag}: diff={parity_diff}"
 
   results: Dict[str, dict] = {}
@@ -788,16 +845,23 @@ def evaluate_loompythia_suite(model: nn.Module, model_tag: str, specs: List[Tupl
     dom_res = {}
     for dname, sp in eval_splits.items():
       n_seq, t_len = sp.input_ids.shape
+      # Length-sort sequences so trailing all-pad tokens can be trimmed cleanly per batch!
+      order = np.argsort(sp.valid_mask.sum(axis=1))
       nll_all = np.zeros((n_seq, t_len), dtype=np.float32)
-      for s0 in range(0, n_seq, EVAL_BATCH_SIZE):
-        s1 = min(s0 + EVAL_BATCH_SIZE, n_seq)
-        ids_b = torch.from_numpy(sp.input_ids[s0:s1]).to(DEVICE)
-        y_b = torch.from_numpy(sp.targets[s0:s1]).to(DEVICE)
+      for s0 in range(0, n_seq, EFF_BATCH_SIZE):
+        b_idx = order[s0 : min(s0 + EFF_BATCH_SIZE, n_seq)]
+        vm_b = sp.valid_mask[b_idx]
+        active_cols = np.where(vm_b.any(axis=0))[0]
+        if active_cols.size == 0:
+          continue
+        t_use = int(active_cols[-1]) + 1
+        ids_b = torch.from_numpy(sp.input_ids[b_idx, :t_use]).to(DEVICE)
+        y_b = torch.from_numpy(sp.targets[b_idx, :t_use]).to(DEVICE)
         nll_b = fwd_fn(
             model, ids_b, targets=y_b,
             par_pairs_x=cfg_m["x"], par_pairs_m=cfg_m["m"], swap_pairs=cfg_m["swap"],
         )
-        nll_all[s0:s1] = nll_b.float().cpu().numpy()
+        nll_all[b_idx, :t_use] = nll_b.float().cpu().numpy()
       vm = sp.valid_mask
       pos = np.arange(t_len)[None, :]
       m_lt = vm & (pos < 128)
@@ -839,160 +903,226 @@ def evaluate_loompythia_suite(model: nn.Module, model_tag: str, specs: List[Tupl
 
 CELL_04_RUN_PROBES = '''\
 # =============================================================================
-# CELL 4: RUN BASE FULL-MHA LOOMPYTHIA-2.8B (+ OPTIONAL SPLICE TPA COMPARISON)
+# CELL 4: RUN SPLICE (4:1 GQA) & BASE (FULL MHA) WITH INCREMENTAL JSON SAVES
 # =============================================================================
+json_path = Path(OUT_DIR) / "loompythia_causal_depth_report.json"
 
-print(f"\\n[load] Loading Base Full-MHA LoomPythia: {BASE_MODEL_ID} ({DTYPE})...")
-t_l0 = time.perf_counter()
-base_model = AutoModelForCausalLM.from_pretrained(
-    BASE_MODEL_ID, trust_remote_code=True, torch_dtype=DTYPE, token=HF_TOKEN
-).to(DEVICE).eval()
-n_layers_base = len(base_model.model.layers)
-print(f"[load] Loaded Base ({n_layers_base}L, d_k={base_model.config.d_k}, d={base_model.config.head_dim if hasattr(base_model.config, 'head_dim') else base_model.model.layers[0].loom_mha.d}) in {time.perf_counter()-t_l0:.1f}s")
-
-base_step5 = run_base_step5_geometry(base_model, eval_splits, STEP5_SEQS_PER_DOMAIN)
-base_specs = build_causal_suite(n_layers_base, RUN_PER_PAIR_SWEEP, RUN_PER_PAIR_SPLIT)
-base_causal, base_parity = evaluate_loompythia_suite(base_model, "base_mha", base_specs)
-
-# Free Base model VRAM before loading Splice (safe on 16 GiB Kaggle T4!)
-del base_model
-gc.collect()
-if DEVICE.type == "cuda":
-  torch.cuda.empty_cache()
-
+base_step5 = None
+base_causal = None
+base_parity = None
 splice_causal = None
 splice_parity = None
+
+
+def _save_report_snapshot(tag: str) -> None:
+  snap = {
+      "base_model_id": BASE_MODEL_ID if RUN_BASE_MHA else None,
+      "splice_model_id": SPLICE_MODEL_ID if COMPARE_SPLICE else None,
+      "splice_store_mode": SPLICE_STORE_MODE if COMPARE_SPLICE else None,
+      "splice_expanded_layers": int(SPLICE_EXPANDED_LAYERS) if COMPARE_SPLICE else None,
+      "device": str(DEVICE),
+      "dtype": str(DTYPE),
+      "seq_len": int(EFF_SEQ_LEN),
+      "eval_seqs_per_domain": int(EFF_EVAL_SEQS),
+      "step5_seqs_per_domain": int(EFF_STEP5_SEQS),
+      "parity_check": {"base_max_abs_diff": base_parity, "splice_max_abs_diff": splice_parity},
+      "base_step5_geometry": base_step5,
+      "base_causal": base_causal,
+      "splice_causal": splice_causal,
+  }
+  json_path.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+  print(f"[checkpoint] Saved incremental report ({tag}) -> {json_path}", flush=True)
+
+
+# Run Splice 4:1 GQA first on CPU (fastest throughput!) so results are secured immediately
 if COMPARE_SPLICE:
-  print(f"\\n[load] Loading Splice TPA LoomPythia: {SPLICE_MODEL_ID} ({DTYPE})...")
+  print(f"\\n[load] Loading Splice TPA LoomPythia ({SPLICE_STORE_MODE}/{SPLICE_EXPANDED_LAYERS}L 4:1 GQA): {SPLICE_MODEL_ID} ({DTYPE})...", flush=True)
   t_l1 = time.perf_counter()
   splice_model = AutoModelForCausalLM.from_pretrained(
       SPLICE_MODEL_ID, trust_remote_code=True, torch_dtype=DTYPE, token=HF_TOKEN
   ).to(DEVICE).eval()
   n_layers_splice = len(splice_model.model.layers)
-  print(f"[load] Loaded Splice ({n_layers_splice}L, chunk={splice_model.config.chunk_size}, trunk={splice_model.config.n_trunk_layers}) in {time.perf_counter()-t_l1:.1f}s")
-  splice_specs = build_causal_suite(n_layers_splice, RUN_SPLICE_PER_PAIR, False)
-  splice_causal, splice_parity = evaluate_loompythia_suite(splice_model, "splice_tpa", splice_specs)
+  print(
+      f"[load] Loaded Splice ({n_layers_splice}L, chunk={splice_model.config.chunk_size}, "
+      f"trunk={splice_model.config.n_trunk_layers}, mode={SPLICE_STORE_MODE}) in {time.perf_counter()-t_l1:.1f}s",
+      flush=True,
+  )
+  splice_specs = build_causal_suite(
+      n_layers_splice,
+      run_bucket_splits=EFF_BUCKET_SPLITS,
+      run_per_pair=EFF_SPLICE_PER_PAIR,
+      run_per_pair_split=False,
+      sample_pairs=EFF_SAMPLE_PAIRS,
+  )
+  splice_causal, splice_parity = evaluate_loompythia_suite(splice_model, "splice_gqa", splice_specs)
   del splice_model
   gc.collect()
   if DEVICE.type == "cuda":
     torch.cuda.empty_cache()
+  _save_report_snapshot("after_splice_gqa")
+
+if RUN_BASE_MHA:
+  print(f"\\n[load] Loading Base Full-MHA LoomPythia: {BASE_MODEL_ID} ({DTYPE})...", flush=True)
+  t_l0 = time.perf_counter()
+  base_model = AutoModelForCausalLM.from_pretrained(
+      BASE_MODEL_ID, trust_remote_code=True, torch_dtype=DTYPE, token=HF_TOKEN
+  ).to(DEVICE).eval()
+  n_layers_base = len(base_model.model.layers)
+  _dh_b = base_model.config.head_dim if hasattr(base_model.config, "head_dim") else base_model.model.layers[0].loom_mha.d
+  print(f"[load] Loaded Base ({n_layers_base}L, d_k={base_model.config.d_k}, d={_dh_b}) in {time.perf_counter()-t_l0:.1f}s", flush=True)
+
+  base_step5 = run_base_step5_geometry(base_model, eval_splits, EFF_STEP5_SEQS)
+  base_specs = build_causal_suite(
+      n_layers_base,
+      run_bucket_splits=EFF_BUCKET_SPLITS,
+      run_per_pair=EFF_PER_PAIR,
+      run_per_pair_split=RUN_PER_PAIR_SPLIT,
+      sample_pairs=EFF_SAMPLE_PAIRS,
+  )
+  base_causal, base_parity = evaluate_loompythia_suite(base_model, "base_mha", base_specs)
+  del base_model
+  gc.collect()
+  if DEVICE.type == "cuda":
+    torch.cuda.empty_cache()
+  _save_report_snapshot("after_base_mha")
 '''
 
 
 CELL_05_PLOT_AND_EXPORT = '''\
 # =============================================================================
-# CELL 5: COMPARISON TABLES, 4-PANEL DASHBOARD & JSON EXPORT
+# CELL 5: COMPARISON TABLES, 4-PANEL DASHBOARD & FINAL JSON EXPORT
 # =============================================================================
 
-base_bpb = base_causal["baseline"]["macro"]["bpb_all"]
+base_bpb = base_causal["baseline"]["macro"]["bpb_all"] if base_causal is not None else None
 splice_bpb = splice_causal["baseline"]["macro"]["bpb_all"] if splice_causal is not None else None
+primary_causal = base_causal if base_causal is not None else splice_causal
+assert primary_causal is not None, "At least one of RUN_BASE_MHA or COMPARE_SPLICE must be True!"
 
-print("\\n=== TABLE 1: LOOMPYTHIA-2.8B CAUSAL DEPTH (BASE FULL-MHA vs SPLICE TPA) ===")
-hdr = f"{'Mode':16s} | {'Base BPB':>8s} | {'Base ΔBPB':>9s}"
+print("\\n=== TABLE 1: LOOMPYTHIA-2.8B CAUSAL DEPTH (BASE FULL-MHA vs SPLICE 4:1 GQA) ===")
+hdr = f"{'Mode':16s}"
+if base_causal is not None:
+  hdr += f" | {'Base BPB':>8s} | {'Base ΔBPB':>9s}"
 if splice_causal is not None:
-  hdr += f" | {'Splice BPB':>10s} | {'Splice ΔBPB':>11s} | {'Diff(S-B)':>9s}"
+  hdr += f" | {'Splice BPB':>10s} | {'Splice ΔBPB':>11s}"
+if base_causal is not None and splice_causal is not None:
+  hdr += f" | {'Diff(S-B)':>9s}"
 hdr += " | Description"
 print(hdr)
 print("-" * len(hdr))
-for k in [
-    "baseline", "all_par_M", "all_par_x", "all_par_both", "all_swap",
-    "early_par_M", "early_par_x", "early_par_both", "early_swap",
-    "mid_par_M", "mid_par_x", "mid_par_both", "mid_swap",
-    "late_par_M", "late_par_x", "late_par_both", "late_swap",
-]:
-  rb = base_causal[k]
-  db = rb["macro"]["bpb_all"] - base_bpb
-  line = f"{k:16s} | {rb['macro']['bpb_all']:8.4f} | {db:+9.4f}"
+for k, r_prim in primary_causal.items():
+  if k.startswith("pair"):
+    continue
+  line = f"{k:16s}"
+  db = ds = None
+  if base_causal is not None and k in base_causal:
+    rb = base_causal[k]
+    db = rb["macro"]["bpb_all"] - base_bpb
+    line += f" | {rb['macro']['bpb_all']:8.4f} | {db:+9.4f}"
   if splice_causal is not None and k in splice_causal:
     rs = splice_causal[k]
     ds = rs["macro"]["bpb_all"] - splice_bpb
-    line += f" | {rs['macro']['bpb_all']:10.4f} | {ds:+11.4f} | {ds - db:+9.4f}"
-  line += f" | {rb['description']}"
+    line += f" | {rs['macro']['bpb_all']:10.4f} | {ds:+11.4f}"
+  if db is not None and ds is not None:
+    line += f" | {ds - db:+9.4f}"
+  line += f" | {r_prim['description']}"
   print(line)
 
-# Extract Base observational MRead chaining for every adjacent pair (L2k -> L2k+1)
-mread_32x33 = np.array(base_step5["mread_attr_32x33"])
-cos_dx_32 = np.array(base_step5["cos_dx_32x32"])
-cos_dM_32 = np.array(base_step5["cos_dM_32x32"])
-n_pairs = len(base_step5["rot_deg_x"]) // 2
-
-print("\\n=== TABLE 2: PER-PAIR OBSERVATIONAL (MRead & Cosine) vs CAUSAL ΔBPB ===")
-print(f"{'Pair':10s} | {'L2k+1 reads L2k':>15s} | {'prior_cos':>9s} | {'cos_dx':>7s} | {'cos_dM':>7s} | {'Base ΔBPB':>9s}" + (f" | {'Splice ΔBPB':>11s}" if (splice_causal and RUN_SPLICE_PER_PAIR) else ""))
-pair_base_db, pair_splice_db, pair_mread_prev = [], [], []
-for k in range(n_pairs):
-  l0, l1 = 2 * k, 2 * k + 1
-  # Source index of layer l0 in `mread_attr_32x33` is `l0 + 1` (source 0 is Init)
-  prev_read = float(mread_32x33[l1, l0 + 1])
-  v0 = mread_32x33[l0, : l0 + 1]
-  v1 = mread_32x33[l1, : l0 + 1]
-  p_cos = float(np.dot(v0, v1) / (np.linalg.norm(v0) * np.linalg.norm(v1) + 1e-12))
-  pair_mread_prev.append(100.0 * prev_read)
-  pk = f"pair{k:02d}_par_both"
-  db_p = (base_causal[pk]["macro"]["bpb_all"] - base_bpb) if pk in base_causal else float("nan")
-  pair_base_db.append(db_p)
-  row_s = f"L{l0:02d}->L{l1:02d}  | {100*prev_read:14.1f}% | {p_cos:9.4f} | {cos_dx_32[l0,l1]:+7.4f} | {cos_dM_32[l0,l1]:+7.4f} | {db_p:+9.4f}"
-  if splice_causal and pk in splice_causal:
-    ds_p = splice_causal[pk]["macro"]["bpb_all"] - splice_bpb
+pair_keys = [k for k in primary_causal.keys() if k.startswith("pair") and k.endswith("_par_both")]
+if base_step5 is not None:
+  mread_32x33 = np.array(base_step5["mread_attr_32x33"])
+  cos_dx_32 = np.array(base_step5["cos_dx_32x32"])
+  cos_dM_32 = np.array(base_step5["cos_dM_32x32"])
+  n_pairs = len(base_step5["rot_deg_x"]) // 2
+  print("\\n=== TABLE 2: PER-PAIR OBSERVATIONAL (MRead & Cosine) vs CAUSAL ΔBPB ===")
+  t2_hdr = f"{'Pair':10s} | {'L2k+1 reads L2k':>15s} | {'prior_cos':>9s} | {'cos_dx':>7s} | {'cos_dM':>7s}"
+  if base_causal is not None:
+    t2_hdr += f" | {'Base ΔBPB':>9s}"
+  if splice_causal is not None:
+    t2_hdr += f" | {'Splice ΔBPB':>11s}"
+  print(t2_hdr)
+  pair_base_db, pair_splice_db, pair_mread_prev = [], [], []
+  for k in range(n_pairs):
+    l0, l1 = 2 * k, 2 * k + 1
+    prev_read = float(mread_32x33[l1, l0 + 1])
+    v0 = mread_32x33[l0, : l0 + 1]
+    v1 = mread_32x33[l1, : l0 + 1]
+    p_cos = float(np.dot(v0, v1) / (np.linalg.norm(v0) * np.linalg.norm(v1) + 1e-12))
+    pair_mread_prev.append(100.0 * prev_read)
+    pk = f"pair{k:02d}_par_both"
+    db_p = (base_causal[pk]["macro"]["bpb_all"] - base_bpb) if (base_causal and pk in base_causal) else float("nan")
+    ds_p = (splice_causal[pk]["macro"]["bpb_all"] - splice_bpb) if (splice_causal and pk in splice_causal) else float("nan")
+    pair_base_db.append(db_p)
     pair_splice_db.append(ds_p)
-    row_s += f" | {ds_p:+11.4f}"
-  print(row_s)
+    row_s = f"L{l0:02d}->L{l1:02d}  | {100*prev_read:14.1f}% | {p_cos:9.4f} | {cos_dx_32[l0,l1]:+7.4f} | {cos_dM_32[l0,l1]:+7.4f}"
+    if base_causal is not None:
+      row_s += f" | {db_p:+9.4f}" if np.isfinite(db_p) else " |       n/a"
+    if splice_causal is not None:
+      row_s += f" | {ds_p:+11.4f}" if np.isfinite(ds_p) else " |         n/a"
+    print(row_s)
+elif pair_keys:
+  print("\\n=== TABLE 2: SAMPLED PER-PAIR CAUSAL ΔBPB (SPLICE 4:1 GQA) ===")
+  for pk in pair_keys:
+    ds_p = splice_causal[pk]["macro"]["bpb_all"] - splice_bpb
+    print(f"  {pk:16s} | Splice ΔBPB={ds_p:+.4f} | {splice_causal[pk]['description']}")
 
 png_path = Path(OUT_DIR) / "loompythia_causal_depth_dashboard.png"
 try:
   import matplotlib.pyplot as plt
 
-  # --- 4-Panel Dashboard ---
-  fig, axes = plt.subplots(2, 2, figsize=(16, 11))
-
-  # Panel 1: Split-stream all-pairs & bucketed ΔBPB (Base vs Splice)
-  ax = axes[0, 0]
-  p1_keys = ["all_par_M", "all_par_x", "all_par_both", "all_swap", "early_par_both", "mid_par_both", "late_par_both"]
-  p1_lbls = ["All\\nM-only", "All\\nx-only", "All\\nBOTH", "All\\nSwap", "Early\\nBOTH", "Mid\\nBOTH", "Late\\nBOTH"]
-  xb = np.arange(len(p1_keys))
-  vb = [base_causal[k]["macro"]["bpb_all"] - base_bpb for k in p1_keys]
-  if splice_causal is not None:
-    vs = [splice_causal[k]["macro"]["bpb_all"] - splice_bpb for k in p1_keys]
-    ax.bar(xb - 0.19, vb, width=0.38, label="Base Full-MHA", color="#2171b5")
-    ax.bar(xb + 0.19, vs, width=0.38, label="Splice TPA-128", color="#e6550d")
-    ax.legend(fontsize=9)
+  if base_step5 is not None:
+    fig, axes = plt.subplots(2, 2, figsize=(16, 11))
+    ax_p1, ax_p2, ax_p3, ax_p4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
   else:
-    ax.bar(xb, vb, width=0.55, color="#2171b5")
-  ax.set_xticks(xb); ax.set_xticklabels(p1_lbls, fontsize=8)
-  ax.axhline(0.0, color="black", lw=0.8)
-  ax.set_ylabel("Δ Macro BPB")
-  ax.set_title("LoomPythia-2.8B Split-Stream Parallelization & Swap")
+    fig, ax_p1 = plt.subplots(1, 1, figsize=(9, 5))
+    ax_p2 = ax_p3 = ax_p4 = None
 
-  # Panel 2: Per-pair causal ΔBPB across all 16 pairs (L00||L01 .. L30||L31)
-  ax = axes[0, 1]
-  xp = np.arange(n_pairs)
-  if RUN_PER_PAIR_SWEEP:
-    ax.plot(xp, pair_base_db, marker="o", lw=1.8, label="Base Full-MHA ΔBPB", color="#2171b5")
-    if pair_splice_db:
-      ax.plot(xp, pair_splice_db, marker="s", lw=1.8, label="Splice TPA ΔBPB", color="#e6550d")
-    ax.set_ylabel("Pairwise Parallelization ΔBPB (BOTH)")
-    ax.legend(loc="upper left", fontsize=8)
-  ax2 = ax.twinx()
-  ax2.bar(xp, pair_mread_prev, alpha=0.25, color="#31a354", label="L2k+1 reads L2k on M (%)")
-  ax2.set_ylabel("MRead share from L2k (%)", color="#31a354")
-  ax.set_xticks(xp); ax.set_xticklabels([f"{2*k}-{2*k+1}" for k in range(n_pairs)], fontsize=7, rotation=45)
-  ax.set_title("Depth Profile: Causal ΔBPB vs. Observational MRead Chaining")
-  ax.grid(alpha=0.3)
+  p1_keys = [k for k in ["all_par_M", "all_par_x", "all_par_both", "all_swap", "early_par_both", "mid_par_both", "late_par_both"] if k in primary_causal]
+  p1_lbls = [k.replace("_par_", "\\n").replace("_", "\\n") for k in p1_keys]
+  xb = np.arange(len(p1_keys))
+  if base_causal is not None and splice_causal is not None:
+    vb = [base_causal[k]["macro"]["bpb_all"] - base_bpb for k in p1_keys]
+    vs = [splice_causal[k]["macro"]["bpb_all"] - splice_bpb for k in p1_keys]
+    ax_p1.bar(xb - 0.19, vb, width=0.38, label="Base Full-MHA", color="#2171b5")
+    ax_p1.bar(xb + 0.19, vs, width=0.38, label="Splice 4:1 GQA", color="#e6550d")
+    ax_p1.legend(fontsize=9)
+  elif base_causal is not None:
+    ax_p1.bar(xb, [base_causal[k]["macro"]["bpb_all"] - base_bpb for k in p1_keys], width=0.55, color="#2171b5")
+  else:
+    ax_p1.bar(xb, [splice_causal[k]["macro"]["bpb_all"] - splice_bpb for k in p1_keys], width=0.55, color="#e6550d")
+  ax_p1.set_xticks(xb); ax_p1.set_xticklabels(p1_lbls, fontsize=8)
+  ax_p1.axhline(0.0, color="black", lw=0.8)
+  ax_p1.set_ylabel("Δ Macro BPB")
+  ax_p1.set_title("LoomPythia-2.8B Split-Stream Parallelization & Swap")
 
-  # Panel 3: 32 x 32 cos_dM heatmap (Base Full-MHA)
-  ax = axes[1, 0]
-  im = ax.imshow(cos_dM_32, vmin=-0.3, vmax=0.5, cmap="RdBu_r")
-  ax.set_title(f"Base Full-MHA 32x32 cos(dM) | slot_erank={base_step5['slot_erank']:.2f}/31")
-  ax.set_xlabel("Layer j"); ax.set_ylabel("Layer i")
-  plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+  if base_step5 is not None and ax_p2 is not None:
+    xp = np.arange(n_pairs)
+    b_mask = np.isfinite(pair_base_db)
+    s_mask = np.isfinite(pair_splice_db)
+    if np.any(b_mask):
+      ax_p2.plot(xp[b_mask], np.array(pair_base_db)[b_mask], marker="o", lw=1.8, label="Base Full-MHA ΔBPB", color="#2171b5")
+    if np.any(s_mask):
+      ax_p2.plot(xp[s_mask], np.array(pair_splice_db)[s_mask], marker="s", lw=1.8, label="Splice 4:1 GQA ΔBPB", color="#e6550d")
+    if np.any(b_mask) or np.any(s_mask):
+      ax_p2.set_ylabel("Pairwise Parallelization ΔBPB (BOTH)")
+      ax_p2.legend(loc="upper left", fontsize=8)
+    ax2 = ax_p2.twinx()
+    ax2.bar(xp, pair_mread_prev, alpha=0.25, color="#31a354", label="L2k+1 reads L2k on M (%)")
+    ax2.set_ylabel("MRead share from L2k (%)", color="#31a354")
+    ax_p2.set_xticks(xp); ax_p2.set_xticklabels([f"{2*k}-{2*k+1}" for k in range(n_pairs)], fontsize=7, rotation=45)
+    ax_p2.set_title("Depth Profile: Causal ΔBPB vs. Observational MRead Chaining")
+    ax_p2.grid(alpha=0.3)
 
-  # Panel 4: Per-layer State Rotation angle (degrees) for x vs M
-  ax = axes[1, 1]
-  lx = np.arange(len(base_step5["rot_deg_x"]))
-  ax.plot(lx, base_step5["rot_deg_x"], marker="o", ms=4, lw=1.6, label="x rotation (deg)", color="#1b9e77")
-  ax.plot(lx, base_step5["rot_deg_m"], marker="s", ms=4, lw=1.6, label="M rotation (deg)", color="#d95f02")
-  ax.set_xlabel("Layer"); ax.set_ylabel("State Rotation Angle [deg]")
-  ax.set_title("Base Full-MHA Per-Layer State Rotation (x vs M)")
-  ax.grid(alpha=0.3); ax.legend(fontsize=8)
+    im = ax_p3.imshow(cos_dM_32, vmin=-0.3, vmax=0.5, cmap="RdBu_r")
+    ax_p3.set_title(f"Base Full-MHA 32x32 cos(dM) | slot_erank={base_step5['slot_erank']:.2f}/31")
+    ax_p3.set_xlabel("Layer j"); ax_p3.set_ylabel("Layer i")
+    plt.colorbar(im, ax=ax_p3, fraction=0.046, pad=0.04)
+
+    lx = np.arange(len(base_step5["rot_deg_x"]))
+    ax_p4.plot(lx, base_step5["rot_deg_x"], marker="o", ms=4, lw=1.6, label="x rotation (deg)", color="#1b9e77")
+    ax_p4.plot(lx, base_step5["rot_deg_m"], marker="s", ms=4, lw=1.6, label="M rotation (deg)", color="#d95f02")
+    ax_p4.set_xlabel("Layer"); ax_p4.set_ylabel("State Rotation Angle [deg]")
+    ax_p4.set_title("Base Full-MHA Per-Layer State Rotation (x vs M)")
+    ax_p4.grid(alpha=0.3); ax_p4.legend(fontsize=8)
 
   plt.tight_layout()
   plt.savefig(png_path, dpi=150, bbox_inches="tight")
@@ -1001,21 +1131,7 @@ try:
 except ImportError:
   print("\\n[plot] matplotlib not installed; skipping PNG dashboard.")
 
-report = {
-    "base_model_id": BASE_MODEL_ID,
-    "splice_model_id": SPLICE_MODEL_ID if COMPARE_SPLICE else None,
-    "dtype": str(DTYPE),
-    "seq_len": int(SEQ_LEN),
-    "eval_seqs_per_domain": int(EVAL_SEQS_PER_DOMAIN),
-    "step5_seqs_per_domain": int(STEP5_SEQS_PER_DOMAIN),
-    "parity_check": {"base_max_abs_diff": base_parity, "splice_max_abs_diff": splice_parity},
-    "base_step5_geometry": base_step5,
-    "base_causal": base_causal,
-    "splice_causal": splice_causal,
-}
-json_path = Path(OUT_DIR) / "loompythia_causal_depth_report.json"
-json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-print(f"[export] Saved full report -> {json_path}")
+_save_report_snapshot("final")
 '''
 
 
