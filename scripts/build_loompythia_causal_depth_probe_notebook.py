@@ -398,7 +398,8 @@ def _base_layer_delta(
   x_mid = x_in + dx_attn
   h = layer.ln_2(x_mid)
   dx_ffn = layer.ffn_x(h)
-  dx_total = dx_attn + dx_ffn
+  x_out = x_mid + dx_ffn
+  dx_total = x_out - x_in
 
   if mha.write_M:
     content_a = torch.sigmoid(mha.W_wg(x_ln1))[..., None] * _rms_norm_unit(o, mha.write_eps)
@@ -415,12 +416,14 @@ def _base_layer_delta(
     )
     dM_ffn = torch.einsum("btnk,btnd->btkd", km_f, content_f)
     dM_total = dM_attn + dM_ffn
+    M_out = M_in + dM_total
   else:
     km_a = km_f = None
     dM_total = torch.zeros_like(M_in)
+    M_out = M_in
 
   if not return_trace:
-    return dx_total, dM_total
+    return x_out, M_out
 
   # Exact back-projection for 100%-summing linear MRead attribution
   r_bp = (
@@ -441,6 +444,8 @@ def _base_layer_delta(
     w_slot_prof = torch.zeros((x_in.shape[0], x_in.shape[1], M_in.shape[2]), device=x_in.device, dtype=torch.float32)
 
   return dx_total, dM_total, {
+      "x_out": x_out,
+      "M_out": M_out,
       "z_shift": z_shift,
       "inv_rms": inv_rms,
       "r_bp": r_bp,
@@ -487,27 +492,21 @@ def forward_base_loompythia_intervention(
     if k in swap_pairs:
       # Swap execution order: run layer l1 first, then layer l0
       M_prev = torch.cat((M[:, :1], M[:, :-1]), dim=1)
-      dx1, dM1 = _base_layer_delta(layers[l1], x, M, M_prev, shift_valid, rope, allowed_mask, empty_row)
-      x = x + dx1
-      M = M + dM1
+      x, M = _base_layer_delta(layers[l1], x, M, M_prev, shift_valid, rope, allowed_mask, empty_row)
       M_prev = torch.cat((M[:, :1], M[:, :-1]), dim=1)
-      dx0, dM0 = _base_layer_delta(layers[l0], x, M, M_prev, shift_valid, rope, allowed_mask, empty_row)
-      x = x + dx0
-      M = M + dM0
+      x, M = _base_layer_delta(layers[l0], x, M, M_prev, shift_valid, rope, allowed_mask, empty_row)
     else:
       x_pre, M_pre = x, M
       M_prev_0 = torch.cat((M_pre[:, :1], M_pre[:, :-1]), dim=1)
-      dx0, dM0 = _base_layer_delta(layers[l0], x_pre, M_pre, M_prev_0, shift_valid, rope, allowed_mask, empty_row)
-      x_mid = x_pre + dx0
-      M_mid = M_pre + dM0
+      x_mid, M_mid = _base_layer_delta(layers[l0], x_pre, M_pre, M_prev_0, shift_valid, rope, allowed_mask, empty_row)
 
       x_in_1 = x_pre if (k in par_pairs_x) else x_mid
       M_in_1 = M_pre if (k in par_pairs_m) else M_mid
       M_prev_1 = torch.cat((M_in_1[:, :1], M_in_1[:, :-1]), dim=1)
-      dx1, dM1 = _base_layer_delta(layers[l1], x_in_1, M_in_1, M_prev_1, shift_valid, rope, allowed_mask, empty_row)
-      # Preserve both layers' deltas additively (pure parallelization, NOT layer dropping!)
-      x = x_mid + dx1
-      M = M_mid + dM1
+      x_out_1, M_out_1 = _base_layer_delta(layers[l1], x_in_1, M_in_1, M_prev_1, shift_valid, rope, allowed_mask, empty_row)
+      # Avoid BF16 subtract-then-re-add rounding when a stream is not frozen!
+      x = (x_mid + (x_out_1 - x_in_1)) if (k in par_pairs_x) else x_out_1
+      M = (M_mid + (M_out_1 - M_in_1)) if (k in par_pairs_m) else M_out_1
 
   hidden = model.model.norm(x)
   logits = _compute_logits(model, hidden)
@@ -601,9 +600,10 @@ def forward_splice_loompythia_intervention(
         k_glob=kg1, v_glob=vg1, global_factors=gfac1,
     )
     cache.update_local(l1, k1_c, v1_c, t0)
-    dx1 = x_out_1 - x_in_1
-    dM1 = M_out_1 - M_in_1
-    return x_mid + dx1, M_mid + dM1
+    # Avoid BF16 subtract-then-re-add roundoff when a stream is not frozen!
+    x_next = (x_mid + (x_out_1 - x_in_1)) if (k in par_pairs_x) else x_out_1
+    M_next = (M_mid + (M_out_1 - M_in_1)) if (k in par_pairs_m) else M_out_1
+    return x_next, M_next
 
   offset = 0
   while offset < T:
@@ -705,8 +705,8 @@ def run_base_step5_geometry(model: nn.Module, splits: Dict[str, PythiaDomainSpli
 
         w_slot_sum[l_i] += tr["w_slot_prof"][0][vm_t].sum(dim=0).double().cpu().numpy()
 
-        x_next = x + dx_l
-        M_next = M + dM_l
+        x_next = tr["x_out"]
+        M_next = tr["M_out"]
 
         # State rotation & relative step norms on valid tokens
         xv0, xv1 = x[0][vm_t].float(), x_next[0][vm_t].float()
@@ -836,10 +836,19 @@ def evaluate_loompythia_suite(model: nn.Module, model_tag: str, specs: List[Tupl
   else:
     ref_logits = model(chk_ids, use_cache=False).logits.float()
   our_logits = fwd_fn(model, chk_ids, return_logits=True).float()
+  chk_y = torch.from_numpy(sp0.targets[:1, :chk_len]).to(DEVICE)
+  ref_nll = F.cross_entropy(ref_logits.reshape(-1, ref_logits.shape[-1]), chk_y.reshape(-1), reduction="none")
+  our_nll = F.cross_entropy(our_logits.reshape(-1, our_logits.shape[-1]), chk_y.reshape(-1), reduction="none")
   parity_diff = float((ref_logits - our_logits).abs().max().item())
+  mean_diff = float((ref_logits - our_logits).abs().mean().item())
+  nll_diff = float((ref_nll - our_nll).abs().max().item())
   tol = 1.5e-1 if DTYPE in (torch.bfloat16, torch.float16) else 1e-3
-  print(f"[{model_tag} self-check] max|logits diff| vs HF forward (T={chk_len}) = {parity_diff:.3e} (tol={tol:.1e})", flush=True)
-  assert parity_diff <= tol, f"Parity check failed for {model_tag}: diff={parity_diff}"
+  print(
+      f"[{model_tag} self-check] T={chk_len} | max|dLogit|={parity_diff:.3e} (mean={mean_diff:.3e}), "
+      f"max|dNLL|={nll_diff:.3e} (tol={tol:.1e})",
+      flush=True,
+  )
+  assert parity_diff <= tol, f"Parity check failed for {model_tag}: max|dLogit|={parity_diff}, max|dNLL|={nll_diff}"
 
   results: Dict[str, dict] = {}
   t_all = time.perf_counter()
