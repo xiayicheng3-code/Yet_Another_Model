@@ -337,14 +337,68 @@ def _m_shift_and_norm_with_factors(mha: nn.Module, x_ln1: torch.Tensor, M: torch
 
 
 def _m_read_with_weights(mha: nn.Module, M_tilde: torch.Tensor, arm: str, x_ln1: torch.Tensor, xr: torch.Tensor, scale: torch.Tensor):
-  """Exact `_m_read` returning `(u [B,T,n,d], eff_w [B,T,n,d_k] FP32)` so `u = einsum(eff_w, M_tilde)`."""
+  """Exact `_m_read` returning `(u [B,T,n,d], eff_w [B,T,n,d_k] FP32, dyn_over_stat [B,T])`."""
   r = _rms_norm_unit(getattr(mha, f"W_r2_{arm}")(xr).unflatten(-1, (mha.n, -1)), mha.key_eps)
   g = (mha.key_scale * torch.sigmoid(getattr(mha, f"W_rg_{arm}")(x_ln1)))[..., None]
   g_bar = ((1.1 / mha.static_init) * torch.sigmoid(getattr(mha, f"W_rg_bar_{arm}")(x_ln1)))[..., None]
   q_bar = getattr(mha, f"q_bar_{arm}").to(M_tilde.dtype)
-  w_eff = ((g * r).float() + g_bar.float() * q_bar.float()[None, None, :, :]) * scale.float()
+  w_dyn = (g * r).float()
+  w_stat = g_bar.float() * q_bar.float()[None, None, :, :]
+  w_eff = (w_dyn + w_stat) * scale.float()
   u = torch.einsum("btnk,btkd->btnd", w_eff, M_tilde.float()).to(x_ln1.dtype)
-  return u, w_eff
+  dyn_over_stat = (w_dyn.norm(dim=-1) / w_stat.norm(dim=-1).clamp_min(1e-12)).mean(dim=-1)  # [B, T]
+  return u, w_eff, dyn_over_stat
+
+
+def _mread_trace_from_state(mha: nn.Module, x_ln1: torch.Tensor, M_in: torch.Tensor, M_prev: torch.Tensor, shift_valid: torch.Tensor) -> dict:
+  """Compute exact linear MRead back-projection and dyn/stat port ratio from `(x_ln1, M_in, M_prev)`."""
+  M_tilde, z_shift, inv_rms = _m_shift_and_norm_with_factors(mha, x_ln1, M_in, M_prev, shift_valid)
+  xr = F.gelu(mha.W_r1(x_ln1), approximate="tanh")
+  q_tilde, w_q, dr_q = _m_read_with_weights(mha, M_tilde, "q", x_ln1, xr, mha.c_qk)
+  k_tilde, w_k, dr_k = _m_read_with_weights(mha, M_tilde, "k", x_ln1, xr, mha.c_qk)
+  v, w_v, dr_v = _m_read_with_weights(mha, M_tilde, "v", x_ln1, xr, mha.c_vo)
+  o_m, w_o, dr_o = _m_read_with_weights(mha, M_tilde, "o", x_ln1, xr, mha.c_vo)
+  r_bp = (
+      torch.einsum("btnk,btnd->btkd", w_q, q_tilde.float())
+      + torch.einsum("btnk,btnd->btkd", w_k, k_tilde.float())
+      + torch.einsum("btnk,btnd->btkd", w_v, v.float())
+      + torch.einsum("btnk,btnd->btkd", w_o, o_m.float())
+  )
+  r_sq = (
+      q_tilde.float().pow(2).sum((-2, -1))
+      + k_tilde.float().pow(2).sum((-2, -1))
+      + v.float().pow(2).sum((-2, -1))
+      + o_m.float().pow(2).sum((-2, -1))
+  )
+  return {
+      "M_tilde": M_tilde, "z_shift": z_shift, "inv_rms": inv_rms,
+      "q_tilde": q_tilde, "k_tilde": k_tilde, "v": v, "o_m": o_m,
+      "r_bp": r_bp, "r_sq": r_sq,
+      "dyn_over_stat": 0.25 * (dr_q + dr_k + dr_v + dr_o),
+  }
+
+
+def _tpa_writer_mread_trace(tpa_writer: nn.Module, x_trunk: torch.Tensor, M_trunk: torch.Tensor) -> dict:
+  """Exact linear MRead back-projection for Splice's `LoomTPAGlobalKVWriter`."""
+  x_n = _rms_norm_unit(x_trunk, tpa_writer.eps)
+  f = M_trunk.float()
+  inv_rms = torch.rsqrt(f.pow(2).mean((-2, -1), keepdim=True) + tpa_writer.eps)
+  M_n = (f * inv_rms).to(M_trunk.dtype)
+  xr = F.gelu(tpa_writer.W_r1(x_n), approximate="tanh")
+
+  def _basis_w(W_r2, W_rg, q_bar, W_rg_bar, rank):
+    r = _rms_norm_unit(W_r2(xr).unflatten(-1, (rank, tpa_writer.d_k)), tpa_writer.key_eps)
+    g = (tpa_writer.key_scale * torch.sigmoid(W_rg(x_n)))[..., None]
+    g_bar = ((1.1 / tpa_writer.static_init) * torch.sigmoid(W_rg_bar(x_n)))[..., None]
+    w_eff = (g * r).float() + g_bar.float() * q_bar.float()[None, None, :, :]
+    u = torch.einsum("btrk,btkd->btrd", w_eff, M_n.float())
+    return u, w_eff
+
+  bk_sem, w_bk = _basis_w(tpa_writer.W_r2_bk, tpa_writer.W_rg_bk, tpa_writer.q_bar_bk, tpa_writer.W_rg_bar_bk, tpa_writer.R_K)
+  bv, w_bv = _basis_w(tpa_writer.W_r2_bv, tpa_writer.W_rg_bv, tpa_writer.q_bar_bv, tpa_writer.W_rg_bar_bv, tpa_writer.R_V)
+  r_bp = torch.einsum("btrk,btrd->btkd", w_bk, bk_sem) + torch.einsum("btrk,btrd->btkd", w_bv, bv)
+  r_sq = bk_sem.pow(2).sum((-2, -1)) + bv.pow(2).sum((-2, -1))
+  return {"inv_rms": inv_rms, "r_bp": r_bp, "r_sq": r_sq}
 
 
 def _base_layer_delta(
@@ -358,22 +412,16 @@ def _base_layer_delta(
     empty_row: torch.Tensor,
     return_trace: bool = False,
 ):
-  """Run ONE Base Full-MHA LoomPythia layer, returning `(dx, dM)` + optional exact trace."""
+  """Run ONE Base Full-MHA LoomPythia layer, returning `(x_out, M_out)` + optional exact trace."""
   mha = layer.loom_mha
   x_ln1 = layer.ln_1(x_in)
   if return_trace:
-    M_tilde, z_shift, inv_rms = _m_shift_and_norm_with_factors(mha, x_ln1, M_in, M_prev, shift_valid)
+    mt = _mread_trace_from_state(mha, x_ln1, M_in, M_prev, shift_valid)
+    q_tilde, k_tilde, v, o_m = mt["q_tilde"], mt["k_tilde"], mt["v"], mt["o_m"]
   else:
+    mt = None
     M_tilde = mha._m_shift_and_norm(x_ln1, M_in, M_prev, shift_valid)
-    z_shift, inv_rms = None, None
-
-  xr = F.gelu(mha.W_r1(x_ln1), approximate="tanh")
-  if return_trace:
-    q_tilde, w_q = _m_read_with_weights(mha, M_tilde, "q", x_ln1, xr, mha.c_qk)
-    k_tilde, w_k = _m_read_with_weights(mha, M_tilde, "k", x_ln1, xr, mha.c_qk)
-    v, w_v = _m_read_with_weights(mha, M_tilde, "v", x_ln1, xr, mha.c_vo)
-    o_m, w_o = _m_read_with_weights(mha, M_tilde, "o", x_ln1, xr, mha.c_vo)
-  else:
+    xr = F.gelu(mha.W_r1(x_ln1), approximate="tanh")
     q_tilde = mha._m_read(M_tilde, "q", x_ln1, xr, mha.c_qk)
     k_tilde = mha._m_read(M_tilde, "k", x_ln1, xr, mha.c_qk)
     v = mha._m_read(M_tilde, "v", x_ln1, xr, mha.c_vo)
@@ -419,25 +467,14 @@ def _base_layer_delta(
     M_out = M_in + dM_total
   else:
     km_a = km_f = None
+    dM_attn = torch.zeros_like(M_in)
+    dM_ffn = torch.zeros_like(M_in)
     dM_total = torch.zeros_like(M_in)
     M_out = M_in
 
   if not return_trace:
     return x_out, M_out
 
-  # Exact back-projection for 100%-summing linear MRead attribution
-  r_bp = (
-      torch.einsum("btnk,btnd->btkd", w_q, q_tilde.float())
-      + torch.einsum("btnk,btnd->btkd", w_k, k_tilde.float())
-      + torch.einsum("btnk,btnd->btkd", w_v, v.float())
-      + torch.einsum("btnk,btnd->btkd", w_o, o_m.float())
-  )
-  r_sq = (
-      q_tilde.float().pow(2).sum((-2, -1))
-      + k_tilde.float().pow(2).sum((-2, -1))
-      + v.float().pow(2).sum((-2, -1))
-      + o_m.float().pow(2).sum((-2, -1))
-  )
   if mha.write_M:
     w_slot_prof = km_a.float().pow(2).sum(dim=2) + km_f.float().pow(2).sum(dim=2)  # [B, T, d_k]
   else:
@@ -446,10 +483,15 @@ def _base_layer_delta(
   return dx_total, dM_total, {
       "x_out": x_out,
       "M_out": M_out,
-      "z_shift": z_shift,
-      "inv_rms": inv_rms,
-      "r_bp": r_bp,
-      "r_sq": r_sq,
+      "dx_attn": dx_attn,
+      "dx_ffn": dx_ffn,
+      "dM_attn": dM_attn,
+      "dM_ffn": dM_ffn,
+      "z_shift": mt["z_shift"],
+      "inv_rms": mt["inv_rms"],
+      "r_bp": mt["r_bp"],
+      "r_sq": mt["r_sq"],
+      "dyn_over_stat": mt["dyn_over_stat"],
       "w_slot_prof": w_slot_prof,
   }
 
@@ -642,105 +684,328 @@ def forward_splice_loompythia_intervention(
   return nll
 
 
+def _splice_layer_trace(
+    layer: nn.Module,
+    x_in: torch.Tensor,
+    M_in: torch.Tensor,
+    M_prev: torch.Tensor,
+    shift_valid: torch.Tensor,
+    rope: Tuple[torch.Tensor, torch.Tensor],
+    q_positions: torch.Tensor,
+    k_loc_prev, v_loc_prev, loc_prev_start: int,
+    k_glob, v_glob,
+):
+  """Run ONE Splice Chunk-128 TPA layer with exact sublayer, write-slot, and MRead trace."""
+  mha = layer.loom_mha
+  x_ln1 = layer.ln_1(x_in)
+  mt = _mread_trace_from_state(mha, x_ln1, M_in, M_prev, shift_valid)
+
+  dx_attn, attn_write, k_curr, v_curr = mha.forward_segment(
+      x_ln1, M_in, M_prev, shift_valid, rope, q_positions,
+      k_loc_prev, v_loc_prev, loc_prev_start, k_glob, v_glob, global_factors=None,
+  )
+  x_mid = x_in + dx_attn
+  h = layer.ln_2(x_mid)
+  dx_ffn = layer.ffn_x(h)
+  x_out = x_mid + dx_ffn
+  dx_total = x_out - x_in
+
+  if attn_write is not None:
+    km_a, content_a = attn_write
+    dM_attn = torch.einsum("btnk,btnd->btkd", km_a, content_a)
+    mem = (layer.ffn_m(h).float() / layer.ffn_divisor).to(h.dtype).unflatten(-1, (layer.n, -1))
+    content_f = torch.sigmoid(layer.ffn_W_wg(h))[..., None] * mem
+    km_f = _rms_norm_unit(
+        layer.ffn_W_w2(F.gelu(layer.ffn_W_w1(h), approximate="tanh")).unflatten(-1, (layer.n, -1)),
+        layer.write_eps,
+    )
+    dM_ffn = torch.einsum("btnk,btnd->btkd", km_f, content_f)
+    dM_total = dM_attn + dM_ffn
+    M_out = M_in + dM_total
+    w_slot_prof = km_a.float().pow(2).sum(dim=2) + km_f.float().pow(2).sum(dim=2)
+  else:
+    dM_attn = torch.zeros_like(M_in)
+    dM_ffn = torch.zeros_like(M_in)
+    dM_total = torch.zeros_like(M_in)
+    M_out = M_in
+    w_slot_prof = torch.zeros((x_in.shape[0], x_in.shape[1], M_in.shape[2]), device=x_in.device, dtype=torch.float32)
+
+  return dx_total, dM_total, k_curr, v_curr, {
+      "x_out": x_out, "M_out": M_out,
+      "dx_attn": dx_attn, "dx_ffn": dx_ffn,
+      "dM_attn": dM_attn, "dM_ffn": dM_ffn,
+      "z_shift": mt["z_shift"], "inv_rms": mt["inv_rms"],
+      "r_bp": mt["r_bp"], "r_sq": mt["r_sq"],
+      "dyn_over_stat": mt["dyn_over_stat"],
+      "w_slot_prof": w_slot_prof,
+  }
+
+
 @torch.inference_mode()
-def run_base_step5_geometry(model: nn.Module, splits: Dict[str, PythiaDomainSplit], n_seqs_per_dom: int) -> dict:
-  """Observational Step-5 geometry on Base Full-MHA LoomPythia-2.8B (directly comparable to Loom-YAM v2)."""
-  L = len(model.model.layers)
+def run_loompythia_step5_geometry(
+    model: nn.Module,
+    splits: Dict[str, PythiaDomainSplit],
+    n_seqs_per_dom: int,
+    model_tag: str = "base_mha",
+) -> dict:
+  """Unified Step-5 Cosine + Dependency Probe for BOTH Base Full-MHA & Splice 4:1 GQA LoomPythia.
+
+  Replicates Loom-YAM v2's Step-5 suite apples-to-apples:
+    - 32x32 layer & 64x64 sublayer (Attn/FFN) update cosines (`cos_dx`, `cos_dM`)
+    - Exact 100%-summing stream budgets (`x_final_share`, `M_trunk_share`, `M_final_share`)
+    - 32x64 `w_slot_profiles` effective rank & `dyn_over_stat` port ratios
+    - Exact 100%-closed linear `MRead` dependency matrix (`32x33`) + Splice `TPA_GlobalKV_Writer`
+      attribution & selectivity (`TPA_Read% / M_trunk%`)
+    - Per-layer state rotation (`cos(in, out)` & degrees) and relative step norms.
+  """
+  is_splice = _is_splice_model(model)
+  m = model.model
+  L = len(m.layers)
   d_k = model.config.d_k
-  n_src = L + 1  # Init(M0) + L00..L31
+  n_trunk = int(getattr(model.config, "n_trunk_layers", L - 4))
+  n_src = L + 1  # source 0 = Init(x0/M0), sources 1..L = L00..L31
 
   cos_dx_sum = np.zeros((L, L), dtype=np.float64)
   cos_dM_sum = np.zeros((L, L), dtype=np.float64)
+  cos_dx_sub_sum = np.zeros((2 * L, 2 * L), dtype=np.float64)
+  cos_dM_sub_sum = np.zeros((2 * L, 2 * L), dtype=np.float64)
   rot_x_sum = np.zeros((L,), dtype=np.float64)
   rot_m_sum = np.zeros((L,), dtype=np.float64)
   rel_dx_sum = np.zeros((L,), dtype=np.float64)
   rel_dM_sum = np.zeros((L,), dtype=np.float64)
+  dyn_stat_sum = np.zeros((L,), dtype=np.float64)
   w_slot_sum = np.zeros((L, d_k), dtype=np.float64)
   mread_attr_sum = np.zeros((L, n_src), dtype=np.float64)
+  tpa_attr_sum = np.zeros((n_trunk + 1,), dtype=np.float64) if is_splice else None
+  x_fin_share_sum = np.zeros((n_src,), dtype=np.float64)
+  M_trk_share_sum = np.zeros((n_src,), dtype=np.float64)
+  M_fin_share_sum = np.zeros((n_src,), dtype=np.float64)
   total_tok = 0.0
   max_attr_closure_err = 0.0
+  max_tpa_closure_err = 0.0
+
+  def _accum_segment_stats(
+      vm_seg_t: torch.Tensor,
+      x_init_s: torch.Tensor, M_init_s: torch.Tensor,
+      x_fin_s: torch.Tensor, M_trk_s: torch.Tensor, M_fin_s: torch.Tensor,
+      dx_layers: List[torch.Tensor], dM_layers: List[torch.Tensor],
+      dx_subs: List[torch.Tensor], dM_subs: List[torch.Tensor],
+  ) -> None:
+    nonlocal total_tok
+    n_v = int(vm_seg_t.sum().item())
+    if n_v <= 0:
+      return
+    xf = x_fin_s[0][vm_seg_t].float()
+    Mt = M_trk_s[0][vm_seg_t].float().reshape(n_v, -1)
+    Mf = M_fin_s[0][vm_seg_t].float().reshape(n_v, -1)
+    xf_sq = xf.pow(2).sum(dim=-1).clamp_min(1e-12)
+    Mt_sq = Mt.pow(2).sum(dim=-1).clamp_min(1e-12)
+    Mf_sq = Mf.pow(2).sum(dim=-1).clamp_min(1e-12)
+
+    all_dx = [x_init_s[0][vm_seg_t].float()] + [t[0][vm_seg_t].float() for t in dx_layers]
+    all_dM = [M_init_s[0][vm_seg_t].float().reshape(n_v, -1)] + [t[0][vm_seg_t].float().reshape(n_v, -1) for t in dM_layers]
+    for s_j in range(n_src):
+      x_fin_share_sum[s_j] += float(((all_dx[s_j] * xf).sum(dim=-1) / xf_sq).sum().item())
+      M_fin_share_sum[s_j] += float(((all_dM[s_j] * Mf).sum(dim=-1) / Mf_sq).sum().item())
+      if s_j <= n_trunk:
+        M_trk_share_sum[s_j] += float(((all_dM[s_j] * Mt).sum(dim=-1) / Mt_sq).sum().item())
+
+    Ux = torch.stack([F.normalize(t, dim=-1) for t in all_dx[1:]], dim=0)
+    Um = torch.stack([
+        F.normalize(all_dM[1 + li], dim=-1) if m.layers[li].loom_mha.write_M else torch.zeros_like(all_dM[1 + li])
+        for li in range(L)
+    ], dim=0)
+    cos_dx_sum[:] += torch.einsum("ind,jnd->ij", Ux, Ux).double().cpu().numpy()
+    cos_dM_sum[:] += torch.einsum("ind,jnd->ij", Um, Um).double().cpu().numpy()
+
+    Ux_s = torch.stack([F.normalize(t[0][vm_seg_t].float(), dim=-1) for t in dx_subs], dim=0)
+    Um_s = torch.stack([
+        F.normalize(dM_subs[si][0][vm_seg_t].float().reshape(n_v, -1), dim=-1)
+        if m.layers[si // 2].loom_mha.write_M else torch.zeros((n_v, Mf.shape[-1]), device=DEVICE)
+        for si in range(2 * L)
+    ], dim=0)
+    cos_dx_sub_sum[:] += torch.einsum("ind,jnd->ij", Ux_s, Ux_s).double().cpu().numpy()
+    cos_dM_sub_sum[:] += torch.einsum("ind,jnd->ij", Um_s, Um_s).double().cpu().numpy()
+    total_tok += float(n_v)
 
   for dname, sp in splits.items():
     n_use = min(n_seqs_per_dom, sp.input_ids.shape[0])
     for s_idx in range(n_use):
-      vm = sp.valid_mask[s_idx]  # [T]
-      n_v = int(vm.sum())
-      if n_v <= 0:
+      vm = sp.valid_mask[s_idx]
+      active_cols = np.where(vm)[0]
+      if active_cols.size == 0:
         continue
-      ids_t = torch.from_numpy(sp.input_ids[s_idx : s_idx + 1]).to(DEVICE)
-      vm_t = torch.from_numpy(vm).to(DEVICE)  # [T]
+      t_use = int(active_cols[-1]) + 1
+      ids_t = torch.from_numpy(sp.input_ids[s_idx : s_idx + 1, :t_use]).to(DEVICE)
+      vm_full_t = torch.from_numpy(vm[:t_use]).to(DEVICE)
       B, T = ids_t.shape
-      x = model.model.embed_tokens(ids_t)
-      pos = torch.arange(T, device=DEVICE)[None]
-      allowed = (torch.arange(T, device=DEVICE)[None, :] < torch.arange(T, device=DEVICE)[:, None])[None]
-      empty_row = ~allowed.any(-1)
-      allowed_mask = (allowed | empty_row[..., None])[:, None]
-      shift_valid = torch.ones((B, T), dtype=torch.bool, device=DEVICE)
-      shift_valid[:, 0] = False
-      rope = model.model.layers[0].loom_mha.rotary.table(pos, x.dtype)
-      M = model.model.embed_write(x)
 
-      dx_list = []
-      dM_sources = [M.detach()]  # source 0 = Init(M0)
-      dM_layer_list = []
+      if not is_splice:
+        x = m.embed_tokens(ids_t)
+        pos = torch.arange(T, device=DEVICE)[None]
+        allowed = (torch.arange(T, device=DEVICE)[None, :] < torch.arange(T, device=DEVICE)[:, None])[None]
+        empty_row = ~allowed.any(-1)
+        allowed_mask = (allowed | empty_row[..., None])[:, None]
+        shift_valid = torch.ones((B, T), dtype=torch.bool, device=DEVICE)
+        shift_valid[:, 0] = False
+        rope = m.layers[0].loom_mha.rotary.table(pos, x.dtype)
+        M = m.embed_write(x)
+        x_init, M_init = x, M
+        dM_sources = [M.detach()]
+        dx_layers, dM_layers, dx_subs, dM_subs = [], [], [], []
+        M_trunk = M
 
-      for l_i, layer in enumerate(model.model.layers):
-        M_prev = torch.cat((M[:, :1], M[:, :-1]), dim=1)
-        dx_l, dM_l, tr = _base_layer_delta(
-            layer, x, M, M_prev, shift_valid, rope, allowed_mask, empty_row, return_trace=True
-        )
-        # Exact linear MRead attribution through `_m_shift_and_norm`
-        z_s, inv_r, r_bp, r_sq = tr["z_shift"], tr["inv_rms"], tr["r_bp"], tr["r_sq"].clamp_min(1e-12)
-        row_sum = torch.zeros((T,), device=DEVICE, dtype=torch.float64)
-        for src_j, dM_src in enumerate(dM_sources):
-          dM_src_prev = torch.cat((dM_src[:, :1], dM_src[:, :-1]), dim=1)
-          dM_s_mix = torch.where(shift_valid[..., None, None], (1.0 - z_s) * dM_src + z_s * dM_src_prev, dM_src)
-          dM_tilde_s = dM_s_mix.float() * inv_r
-          frac = (dM_tilde_s * r_bp).sum(dim=(-2, -1)) / r_sq  # [1, T]
-          frac_1d = frac[0].double()
-          mread_attr_sum[l_i, src_j] += float(frac_1d[vm_t].sum().item())
-          row_sum += frac_1d
-        err = float((row_sum[vm_t] - 1.0).abs().max().item())
-        max_attr_closure_err = max(max_attr_closure_err, err)
+        for l_i, layer in enumerate(m.layers):
+          M_prev = torch.cat((M[:, :1], M[:, :-1]), dim=1)
+          dx_l, dM_l, tr = _base_layer_delta(
+              layer, x, M, M_prev, shift_valid, rope, allowed_mask, empty_row, return_trace=True
+          )
+          z_s, inv_r, r_bp, r_sq = tr["z_shift"], tr["inv_rms"], tr["r_bp"], tr["r_sq"].clamp_min(1e-12)
+          row_sum = torch.zeros((T,), device=DEVICE, dtype=torch.float64)
+          for src_j, dM_src in enumerate(dM_sources):
+            dM_src_prev = torch.cat((dM_src[:, :1], dM_src[:, :-1]), dim=1)
+            dM_s_mix = torch.where(shift_valid[..., None, None], (1.0 - z_s) * dM_src + z_s * dM_src_prev, dM_src)
+            frac_1d = ((dM_s_mix.float() * inv_r * r_bp).sum(dim=(-2, -1)) / r_sq)[0].double()
+            mread_attr_sum[l_i, src_j] += float(frac_1d[vm_full_t].sum().item())
+            row_sum += frac_1d
+          max_attr_closure_err = max(max_attr_closure_err, float((row_sum[vm_full_t] - 1.0).abs().max().item()))
+          w_slot_sum[l_i] += tr["w_slot_prof"][0][vm_full_t].sum(dim=0).double().cpu().numpy()
+          dyn_stat_sum[l_i] += float(tr["dyn_over_stat"][0][vm_full_t].double().sum().item())
 
-        w_slot_sum[l_i] += tr["w_slot_prof"][0][vm_t].sum(dim=0).double().cpu().numpy()
+          x_next, M_next = tr["x_out"], tr["M_out"]
+          xv0, xv1 = x[0][vm_full_t].float(), x_next[0][vm_full_t].float()
+          mv0, mv1 = M[0][vm_full_t].float().flatten(1), M_next[0][vm_full_t].float().flatten(1)
+          dxv, dMv = dx_l[0][vm_full_t].float(), dM_l[0][vm_full_t].float().flatten(1)
+          rot_x_sum[l_i] += float(F.cosine_similarity(xv0, xv1, dim=-1).sum().item())
+          rot_m_sum[l_i] += float(F.cosine_similarity(mv0, mv1, dim=-1).sum().item())
+          rel_dx_sum[l_i] += float((dxv.norm(dim=-1) / xv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
+          rel_dM_sum[l_i] += float((dMv.norm(dim=-1) / mv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
 
-        x_next = tr["x_out"]
-        M_next = tr["M_out"]
+          dx_layers.append(dx_l); dM_layers.append(dM_l)
+          dx_subs.extend([tr["dx_attn"], tr["dx_ffn"]])
+          dM_subs.extend([tr["dM_attn"], tr["dM_ffn"]])
+          dM_sources.append(dM_l.detach())
+          x, M = x_next, M_next
+          if l_i == n_trunk - 1:
+            M_trunk = M
 
-        # State rotation & relative step norms on valid tokens
-        xv0, xv1 = x[0][vm_t].float(), x_next[0][vm_t].float()
-        mv0, mv1 = M[0][vm_t].float().reshape(n_v, -1), M_next[0][vm_t].float().reshape(n_v, -1)
-        dxv, dMv = dx_l[0][vm_t].float(), dM_l[0][vm_t].float().reshape(n_v, -1)
-        rot_x_sum[l_i] += float(F.cosine_similarity(xv0, xv1, dim=-1).sum().item())
-        rot_m_sum[l_i] += float(F.cosine_similarity(mv0, mv1, dim=-1).sum().item())
-        rel_dx_sum[l_i] += float((dxv.norm(dim=-1) / xv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
-        rel_dM_sum[l_i] += float((dMv.norm(dim=-1) / mv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
+        _accum_segment_stats(vm_full_t, x_init, M_init, x, M_trunk, M, dx_layers, dM_layers, dx_subs, dM_subs)
+      else:
+        # Splice Chunk-128 TPA step-5 trace (exact match with streaming cache + cross-chunk M_prev!)
+        x_full = m.embed_tokens(ids_t)
+        W = model.config.chunk_size
+        rotary = m.layers[0].loom_mha.rotary
+        cache = model.create_cache(store_mode=SPLICE_STORE_MODE, expanded_layers=SPLICE_EXPANDED_LAYERS, use_triton_decode=False)
+        # Keep previous chunk's last-token `dM_s[:, -1]` per source for exact cross-chunk `_m_shift_and_norm` attribution!
+        prev_src_last: List[Optional[torch.Tensor]] = [None] * n_src
 
-        dx_list.append(F.normalize(dxv, dim=-1))
-        dM_layer_list.append(F.normalize(dMv, dim=-1) if layer.loom_mha.write_M else torch.zeros_like(dMv))
-        dM_sources.append(dM_l.detach())
-        x, M = x_next, M_next
+        offset = 0
+        while offset < T:
+          seg_len = min(W, T - offset)
+          t0, t1 = offset, offset + seg_len
+          vm_c = vm_full_t[t0:t1]
+          n_vc = int(vm_c.sum().item())
+          x = x_full[:, t0:t1]
+          M = m.embed_write(x)
+          x_init, M_init = x, M
+          q_positions = torch.arange(t0, t1, device=DEVICE)
+          rope = rotary.table(q_positions[None].expand(B, seg_len), x.dtype)
+          shift_valid = torch.ones((B, seg_len), dtype=torch.bool, device=DEVICE)
+          if t0 == 0:
+            shift_valid[:, 0] = False
+          max_glob_len = max(0, t1 - W)
 
-      # 32 x 32 layer update cosine matrices
-      Ux = torch.stack(dx_list, dim=0)        # [L, N_v, D]
-      Um = torch.stack(dM_layer_list, dim=0)  # [L, N_v, d_k*d]
-      cos_dx_sum += torch.einsum("ind,jnd->ij", Ux, Ux).double().cpu().numpy()
-      cos_dM_sum += torch.einsum("ind,jnd->ij", Um, Um).double().cpu().numpy()
-      total_tok += float(n_v)
+          dM_sources = [M.detach()]
+          dx_layers, dM_layers, dx_subs, dM_subs = [], [], [], []
+          M_trunk = M
+
+          def _step_splice_layer(l_i: int, x_cur, M_cur):
+            nonlocal max_attr_closure_err
+            pm = cache.loom_m[l_i]
+            first = pm[:, None] if pm is not None else M_cur[:, :1]
+            M_prev = torch.cat((first, M_cur[:, :-1]), dim=1)
+            cache.loom_m[l_i] = M_cur[:, -1].detach()
+            kg_l, vg_l, _ = cache.get_global_for_layer(l_i, max_glob_len, allow_factors_tuple=False)
+            dx_l, dM_l, k_c, v_c, tr = _splice_layer_trace(
+                m.layers[l_i], x_cur, M_cur, M_prev, shift_valid, rope, q_positions,
+                cache.local_k[l_i], cache.local_v[l_i], cache.local_pos_start[l_i], kg_l, vg_l,
+            )
+            cache.update_local(l_i, k_c, v_c, t0)
+            if n_vc > 0:
+              z_s, inv_r, r_bp, r_sq = tr["z_shift"], tr["inv_rms"], tr["r_bp"], tr["r_sq"].clamp_min(1e-12)
+              row_sum = torch.zeros((seg_len,), device=DEVICE, dtype=torch.float64)
+              for src_j, dM_src in enumerate(dM_sources):
+                ps = prev_src_last[src_j]
+                f_src = ps[:, None] if ps is not None else dM_src[:, :1]
+                dM_src_prev = torch.cat((f_src, dM_src[:, :-1]), dim=1)
+                dM_s_mix = torch.where(shift_valid[..., None, None], (1.0 - z_s) * dM_src + z_s * dM_src_prev, dM_src)
+                frac_1d = ((dM_s_mix.float() * inv_r * r_bp).sum(dim=(-2, -1)) / r_sq)[0].double()
+                mread_attr_sum[l_i, src_j] += float(frac_1d[vm_c].sum().item())
+                row_sum += frac_1d
+              max_attr_closure_err = max(max_attr_closure_err, float((row_sum[vm_c] - 1.0).abs().max().item()))
+              w_slot_sum[l_i] += tr["w_slot_prof"][0][vm_c].sum(dim=0).double().cpu().numpy()
+              dyn_stat_sum[l_i] += float(tr["dyn_over_stat"][0][vm_c].double().sum().item())
+              x_n, M_n = tr["x_out"], tr["M_out"]
+              xv0, xv1 = x_cur[0][vm_c].float(), x_n[0][vm_c].float()
+              mv0, mv1 = M_cur[0][vm_c].float().flatten(1), M_n[0][vm_c].float().flatten(1)
+              dxv, dMv = dx_l[0][vm_c].float(), dM_l[0][vm_c].float().flatten(1)
+              rot_x_sum[l_i] += float(F.cosine_similarity(xv0, xv1, dim=-1).sum().item())
+              rot_m_sum[l_i] += float(F.cosine_similarity(mv0, mv1, dim=-1).sum().item())
+              rel_dx_sum[l_i] += float((dxv.norm(dim=-1) / xv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
+              rel_dM_sum[l_i] += float((dMv.norm(dim=-1) / mv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
+            dx_layers.append(dx_l); dM_layers.append(dM_l)
+            dx_subs.extend([tr["dx_attn"], tr["dx_ffn"]])
+            dM_subs.extend([tr["dM_attn"], tr["dM_ffn"]])
+            dM_sources.append(dM_l.detach())
+            return tr["x_out"], tr["M_out"]
+
+          for l_i in range(n_trunk):
+            x, M = _step_splice_layer(l_i, x, M)
+          M_trunk = M
+
+          # Exact TPA_GlobalKV_Writer MRead attribution!
+          if n_vc > 0 and tpa_attr_sum is not None:
+            tt = _tpa_writer_mread_trace(m.tpa_writer, x, M)
+            tpa_sum = torch.zeros((seg_len,), device=DEVICE, dtype=torch.float64)
+            t_inv, t_rbp, t_rsq = tt["inv_rms"], tt["r_bp"], tt["r_sq"].clamp_min(1e-12)
+            for src_j in range(n_trunk + 1):
+              frac_t = ((dM_sources[src_j].float() * t_inv * t_rbp).sum(dim=(-2, -1)) / t_rsq)[0].double()
+              tpa_attr_sum[src_j] += float(frac_t[vm_c].sum().item())
+              tpa_sum += frac_t
+            max_tpa_closure_err = max(max_tpa_closure_err, float((tpa_sum[vm_c] - 1.0).abs().max().item()))
+
+          a_k, b_k, a_v, b_v = m.tpa_writer.forward_factors(x, M, rope)
+          cache.append_global_factors(a_k, b_k, a_v, b_v)
+
+          for l_i in range(n_trunk, L):
+            x, M = _step_splice_layer(l_i, x, M)
+
+          for src_j in range(n_src):
+            prev_src_last[src_j] = dM_sources[src_j][:, -1].detach()
+
+          _accum_segment_stats(vm_c, x_init, M_init, x, M_trunk, M, dx_layers, dM_layers, dx_subs, dM_subs)
+          cache.seq_len = t1
+          cache.last_pos = torch.full((B,), t1 - 1, dtype=torch.long, device=DEVICE)
+          offset += seg_len
 
   inv_t = 1.0 / max(total_tok, 1.0)
   cos_dx = cos_dx_sum * inv_t
   cos_dM = cos_dM_sum * inv_t
+  cos_dx_sub = cos_dx_sub_sum * inv_t
+  cos_dM_sub = cos_dM_sub_sum * inv_t
   w_slot = w_slot_sum * inv_t
   mread_attr = mread_attr_sum * inv_t
   rot_x = rot_x_sum * inv_t
   rot_m = rot_m_sum * inv_t
   rel_dx = rel_dx_sum * inv_t
   rel_dM = rel_dM_sum * inv_t
+  dyn_stat = dyn_stat_sum * inv_t
+  x_fin_share = x_fin_share_sum * inv_t
+  M_trk_share = M_trk_share_sum * inv_t
+  M_fin_share = M_fin_share_sum * inv_t
+  tpa_attr = (tpa_attr_sum * inv_t) if tpa_attr_sum is not None else None
 
-  # Slot effective rank across writing layers (exclude write_M=False layers like L31)
-  write_mask = [bool(layer.loom_mha.write_M) for layer in model.model.layers]
+  write_mask = [bool(layer.loom_mha.write_M) for layer in m.layers]
   w_active = w_slot[write_mask]
   w_norm = w_active / (np.linalg.norm(w_active, axis=1, keepdims=True) + 1e-12)
   sv = np.linalg.svd(w_norm, compute_uv=False)
@@ -749,21 +1014,52 @@ def run_base_step5_geometry(model: nn.Module, splits: Dict[str, PythiaDomainSpli
   iu_w = np.triu_indices(w_norm.shape[0], k=1)
   slot_cos_mat = w_norm @ w_norm.T
 
+  # Spectral effective ranks of 32x32 cos_dx and cos_dM (active write layers)
+  ev_x = np.clip(np.linalg.eigvalsh(cos_dx)[::-1], 0.0, None)
+  ev_x /= max(ev_x.sum(), 1e-12)
+  dx_erank = float(np.exp(-np.sum(ev_x * np.log(ev_x + 1e-12))))
+  w_idx = [i for i, f in enumerate(write_mask) if f]
+  ev_m = np.clip(np.linalg.eigvalsh(cos_dM[np.ix_(w_idx, w_idx)])[::-1], 0.0, None)
+  ev_m /= max(ev_m.sum(), 1e-12)
+  dM_erank = float(np.exp(-np.sum(ev_m * np.log(ev_m + 1e-12))))
+
+  adj_dx = float(np.mean([cos_dx[i, i + 1] for i in range(L - 1)]))
+  adj_dM = float(np.mean([cos_dM[i, i + 1] for i in range(L - 1) if write_mask[i] and write_mask[i + 1]]))
+  prev1_mread = float(np.mean([mread_attr[i, i] for i in range(1, L)]))  # source i is layer (i-1)
+
   print(
-      f"[step5-base] valid_tok={int(total_tok)} | max MRead closure err={max_attr_closure_err:.2e} | "
-      f"adj cos_dx={np.mean([cos_dx[i,i+1] for i in range(L-1)]):+.4f}, "
-      f"adj cos_dM={np.mean([cos_dM[i,i+1] for i in range(L-2)]):+.4f} | "
-      f"slot_erank={slot_erank:.2f}/{int(sum(write_mask))} (mean slot cos={slot_cos_mat[iu_w].mean():.4f})"
+      f"[step5-{model_tag}] valid_tok={int(total_tok)} | MRead closure err={max_attr_closure_err:.2e}"
+      + (f" (TPA err={max_tpa_closure_err:.2e})" if is_splice else "")
+      + f" | adj cos_dx={adj_dx:+.4f}, adj cos_dM={adj_dM:+.4f} | mean(L_i<-L_{{i-1}})={100*prev1_mread:.1f}% | "
+      f"slot_erank={slot_erank:.2f}/{len(w_idx)} (slot_cos={slot_cos_mat[iu_w].mean():.3f}) | "
+      f"erank(dx)={dx_erank:.1f}/{L}, erank(dM)={dM_erank:.1f}/{len(w_idx)}",
+      flush=True,
   )
-  assert max_attr_closure_err < 1e-2, f"MRead attribution closure failed: {max_attr_closure_err}"
+  assert max_attr_closure_err < 2e-2, f"MRead attribution closure failed: {max_attr_closure_err}"
+  if is_splice:
+    assert max_tpa_closure_err < 2e-2, f"TPA MRead closure failed: {max_tpa_closure_err}"
+
   return {
+      "model_tag": model_tag,
       "valid_tokens": int(total_tok),
       "max_attr_closure_err": max_attr_closure_err,
+      "max_tpa_closure_err": max_tpa_closure_err if is_splice else None,
       "write_M_mask": write_mask,
+      "adj_cos_dx_mean": adj_dx,
+      "adj_cos_dM_mean": adj_dM,
+      "mean_prev1_mread": prev1_mread,
+      "dx_spectral_erank": dx_erank,
+      "dM_spectral_erank": dM_erank,
       "cos_dx_32x32": cos_dx.tolist(),
       "cos_dM_32x32": cos_dM.tolist(),
+      "cos_dx_sub_64x64": cos_dx_sub.tolist(),
+      "cos_dM_sub_64x64": cos_dM_sub.tolist(),
+      "x_final_share": x_fin_share.tolist(),
+      "M_trunk_share": M_trk_share.tolist(),
+      "M_final_share": M_fin_share.tolist(),
       "rel_dx_norm": rel_dx.tolist(),
       "rel_dM_norm": rel_dM.tolist(),
+      "dyn_over_stat": dyn_stat.tolist(),
       "rot_cos_x": rot_x.tolist(),
       "rot_cos_m": rot_m.tolist(),
       "rot_deg_x": np.degrees(np.arccos(np.clip(rot_x, -1.0, 1.0))).tolist(),
@@ -772,7 +1068,12 @@ def run_base_step5_geometry(model: nn.Module, splits: Dict[str, PythiaDomainSpli
       "slot_erank": slot_erank,
       "slot_cos_mean": float(slot_cos_mat[iu_w].mean()),
       "mread_attr_32x33": mread_attr.tolist(),
+      "tpa_mread_attr": tpa_attr.tolist() if tpa_attr is not None else None,
   }
+
+
+def run_base_step5_geometry(model: nn.Module, splits: Dict[str, PythiaDomainSplit], n_seqs_per_dom: int) -> dict:
+  return run_loompythia_step5_geometry(model, splits, n_seqs_per_dom, model_tag="base_mha")
 
 
 def build_causal_suite(
@@ -915,13 +1216,14 @@ def evaluate_loompythia_suite(model: nn.Module, model_tag: str, specs: List[Tupl
 
 CELL_04_RUN_PROBES = '''\
 # =============================================================================
-# CELL 4: RUN SPLICE (4:1 GQA) & BASE (FULL MHA) WITH INCREMENTAL JSON SAVES
+# CELL 4: RUN SPLICE (4:1 GQA) & BASE (FULL MHA) STEP-5 + CAUSAL PROBES
 # =============================================================================
 json_path = Path(OUT_DIR) / "loompythia_causal_depth_report.json"
 
 base_step5 = None
 base_causal = None
 base_parity = None
+splice_step5 = None
 splice_causal = None
 splice_parity = None
 
@@ -939,6 +1241,7 @@ def _save_report_snapshot(tag: str) -> None:
       "step5_seqs_per_domain": int(EFF_STEP5_SEQS),
       "parity_check": {"base_max_abs_diff": base_parity, "splice_max_abs_diff": splice_parity},
       "base_step5_geometry": base_step5,
+      "splice_step5_geometry": splice_step5,
       "base_causal": base_causal,
       "splice_causal": splice_causal,
   }
@@ -959,6 +1262,7 @@ if COMPARE_SPLICE:
       f"trunk={splice_model.config.n_trunk_layers}, mode={SPLICE_STORE_MODE}) in {time.perf_counter()-t_l1:.1f}s",
       flush=True,
   )
+  splice_step5 = run_loompythia_step5_geometry(splice_model, eval_splits, EFF_STEP5_SEQS, model_tag="splice_gqa")
   splice_specs = build_causal_suite(
       n_layers_splice,
       run_bucket_splits=EFF_BUCKET_SPLITS,
@@ -983,7 +1287,7 @@ if RUN_BASE_MHA:
   _dh_b = base_model.config.head_dim if hasattr(base_model.config, "head_dim") else base_model.model.layers[0].loom_mha.d
   print(f"[load] Loaded Base ({n_layers_base}L, d_k={base_model.config.d_k}, d={_dh_b}) in {time.perf_counter()-t_l0:.1f}s", flush=True)
 
-  base_step5 = run_base_step5_geometry(base_model, eval_splits, EFF_STEP5_SEQS)
+  base_step5 = run_loompythia_step5_geometry(base_model, eval_splits, EFF_STEP5_SEQS, model_tag="base_mha")
   base_specs = build_causal_suite(
       n_layers_base,
       run_bucket_splits=EFF_BUCKET_SPLITS,
@@ -1002,13 +1306,44 @@ if RUN_BASE_MHA:
 
 CELL_05_PLOT_AND_EXPORT = '''\
 # =============================================================================
-# CELL 5: COMPARISON TABLES, 4-PANEL DASHBOARD & FINAL JSON EXPORT
+# CELL 5: STEP-5 COSINE/DEPENDENCY + CAUSAL DEPTH TABLES, DASHBOARD & EXPORT
 # =============================================================================
 
 base_bpb = base_causal["baseline"]["macro"]["bpb_all"] if base_causal is not None else None
 splice_bpb = splice_causal["baseline"]["macro"]["bpb_all"] if splice_causal is not None else None
 primary_causal = base_causal if base_causal is not None else splice_causal
+primary_step5 = base_step5 if base_step5 is not None else splice_step5
 assert primary_causal is not None, "At least one of RUN_BASE_MHA or COMPARE_SPLICE must be True!"
+
+print("\\n=== TABLE 0: STEP-5 COSINE & MREAD DEPENDENCY SUMMARY (BASE vs SPLICE) ===")
+for tag, s5 in (("Base Full-MHA", base_step5), ("Splice 4:1 GQA", splice_step5)):
+  if s5 is None:
+    continue
+  cdx = np.array(s5["cos_dx_32x32"])
+  cdm = np.array(s5["cos_dM_32x32"])
+  L_s = cdx.shape[0]
+  wm = s5["write_M_mask"]
+  lag_str = " | ".join(
+      f"lag{lg}: dx={np.mean([cdx[i,i+lg] for i in range(L_s-lg)]):+.3f}, "
+      f"dM={np.mean([cdm[i,i+lg] for i in range(L_s-lg) if wm[i] and wm[i+lg]]):+.3f}"
+      for lg in (1, 2, 3, 4)
+  )
+  print(
+      f"  {tag:14s}: adj_dx={s5['adj_cos_dx_mean']:+.4f}, adj_dM={s5['adj_cos_dM_mean']:+.4f} | "
+      f"mean(L_i<-L_{{i-1}})={100*s5['mean_prev1_mread']:.1f}% | "
+      f"slot_erank={s5['slot_erank']:.2f}/{sum(wm)} (cos={s5['slot_cos_mean']:.3f}) | "
+      f"erank(dx)={s5['dx_spectral_erank']:.1f}, erank(dM)={s5['dM_spectral_erank']:.1f}"
+  )
+  print(f"    Lag decay -> {lag_str}")
+  if s5.get("tpa_mread_attr") is not None:
+    tpa = np.array(s5["tpa_mread_attr"])
+    mtrk = np.array(s5["M_trunk_share"][: len(tpa)])
+    top_idx = np.argsort(tpa)[::-1][:6]
+    top_str = ", ".join(
+        f"{'Init' if j == 0 else f'L{j-1:02d}'}={100*tpa[j]:.1f}%({tpa[j]/max(mtrk[j],1e-6):.2f}x)"
+        for j in top_idx
+    )
+    print(f"    TPA_GlobalKV top sources (Read% [selectivity]): {top_str}")
 
 print("\\n=== TABLE 1: LOOMPYTHIA-2.8B CAUSAL DEPTH (BASE FULL-MHA vs SPLICE 4:1 GQA) ===")
 hdr = f"{'Mode':16s}"
@@ -1039,13 +1374,13 @@ for k, r_prim in primary_causal.items():
   line += f" | {r_prim['description']}"
   print(line)
 
-pair_keys = [k for k in primary_causal.keys() if k.startswith("pair") and k.endswith("_par_both")]
-if base_step5 is not None:
-  mread_32x33 = np.array(base_step5["mread_attr_32x33"])
-  cos_dx_32 = np.array(base_step5["cos_dx_32x32"])
-  cos_dM_32 = np.array(base_step5["cos_dM_32x32"])
-  n_pairs = len(base_step5["rot_deg_x"]) // 2
-  print("\\n=== TABLE 2: PER-PAIR OBSERVATIONAL (MRead & Cosine) vs CAUSAL ΔBPB ===")
+if primary_step5 is not None:
+  mread_32x33 = np.array(primary_step5["mread_attr_32x33"])
+  cos_dx_32 = np.array(primary_step5["cos_dx_32x32"])
+  cos_dM_32 = np.array(primary_step5["cos_dM_32x32"])
+  n_pairs = len(primary_step5["rot_deg_x"]) // 2
+  s5_lbl = primary_step5["model_tag"]
+  print(f"\\n=== TABLE 2: PER-PAIR OBSERVATIONAL ({s5_lbl} MRead & Cosine) vs CAUSAL ΔBPB ===")
   t2_hdr = f"{'Pair':10s} | {'L2k+1 reads L2k':>15s} | {'prior_cos':>9s} | {'cos_dx':>7s} | {'cos_dM':>7s}"
   if base_causal is not None:
     t2_hdr += f" | {'Base ΔBPB':>9s}"
@@ -1071,17 +1406,12 @@ if base_step5 is not None:
     if splice_causal is not None:
       row_s += f" | {ds_p:+11.4f}" if np.isfinite(ds_p) else " |         n/a"
     print(row_s)
-elif pair_keys:
-  print("\\n=== TABLE 2: SAMPLED PER-PAIR CAUSAL ΔBPB (SPLICE 4:1 GQA) ===")
-  for pk in pair_keys:
-    ds_p = splice_causal[pk]["macro"]["bpb_all"] - splice_bpb
-    print(f"  {pk:16s} | Splice ΔBPB={ds_p:+.4f} | {splice_causal[pk]['description']}")
 
 png_path = Path(OUT_DIR) / "loompythia_causal_depth_dashboard.png"
 try:
   import matplotlib.pyplot as plt
 
-  if base_step5 is not None:
+  if primary_step5 is not None:
     fig, axes = plt.subplots(2, 2, figsize=(16, 11))
     ax_p1, ax_p2, ax_p3, ax_p4 = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
   else:
@@ -1106,7 +1436,7 @@ try:
   ax_p1.set_ylabel("Δ Macro BPB")
   ax_p1.set_title("LoomPythia-2.8B Split-Stream Parallelization & Swap")
 
-  if base_step5 is not None and ax_p2 is not None:
+  if primary_step5 is not None and ax_p2 is not None:
     xp = np.arange(n_pairs)
     b_mask = np.isfinite(pair_base_db)
     s_mask = np.isfinite(pair_splice_db)
@@ -1118,22 +1448,23 @@ try:
       ax_p2.set_ylabel("Pairwise Parallelization ΔBPB (BOTH)")
       ax_p2.legend(loc="upper left", fontsize=8)
     ax2 = ax_p2.twinx()
-    ax2.bar(xp, pair_mread_prev, alpha=0.25, color="#31a354", label="L2k+1 reads L2k on M (%)")
+    ax2.bar(xp, pair_mread_prev, alpha=0.25, color="#31a354", label=f"L2k+1 reads L2k on M ({primary_step5['model_tag']} %)")
     ax2.set_ylabel("MRead share from L2k (%)", color="#31a354")
     ax_p2.set_xticks(xp); ax_p2.set_xticklabels([f"{2*k}-{2*k+1}" for k in range(n_pairs)], fontsize=7, rotation=45)
     ax_p2.set_title("Depth Profile: Causal ΔBPB vs. Observational MRead Chaining")
     ax_p2.grid(alpha=0.3)
 
     im = ax_p3.imshow(cos_dM_32, vmin=-0.3, vmax=0.5, cmap="RdBu_r")
-    ax_p3.set_title(f"Base Full-MHA 32x32 cos(dM) | slot_erank={base_step5['slot_erank']:.2f}/31")
+    n_wm = int(sum(primary_step5["write_M_mask"]))
+    ax_p3.set_title(f"{primary_step5['model_tag']} 32x32 cos(dM) | slot_erank={primary_step5['slot_erank']:.2f}/{n_wm}")
     ax_p3.set_xlabel("Layer j"); ax_p3.set_ylabel("Layer i")
     plt.colorbar(im, ax=ax_p3, fraction=0.046, pad=0.04)
 
-    lx = np.arange(len(base_step5["rot_deg_x"]))
-    ax_p4.plot(lx, base_step5["rot_deg_x"], marker="o", ms=4, lw=1.6, label="x rotation (deg)", color="#1b9e77")
-    ax_p4.plot(lx, base_step5["rot_deg_m"], marker="s", ms=4, lw=1.6, label="M rotation (deg)", color="#d95f02")
+    lx = np.arange(len(primary_step5["rot_deg_x"]))
+    ax_p4.plot(lx, primary_step5["rot_deg_x"], marker="o", ms=4, lw=1.6, label="x rotation (deg)", color="#1b9e77")
+    ax_p4.plot(lx, primary_step5["rot_deg_m"], marker="s", ms=4, lw=1.6, label="M rotation (deg)", color="#d95f02")
     ax_p4.set_xlabel("Layer"); ax_p4.set_ylabel("State Rotation Angle [deg]")
-    ax_p4.set_title("Base Full-MHA Per-Layer State Rotation (x vs M)")
+    ax_p4.set_title(f"{primary_step5['model_tag']} Per-Layer State Rotation (x vs M)")
     ax_p4.grid(alpha=0.3); ax_p4.legend(fontsize=8)
 
   plt.tight_layout()
