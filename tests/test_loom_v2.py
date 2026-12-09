@@ -753,4 +753,113 @@ def test_loom_v2_probe_notebook_end_to_end(tmp_path: Path):
   assert ns_bf16["probe_stats"]["max_rel_M_closure_err"] < 2e-2
 
 
+def test_loom_v2_causal_depth_probe_notebook_end_to_end(tmp_path):
+  """Execute `yam_loom_v2_causal_depth_probe_kaggle.ipynb` standalone end-to-end on tiny preset."""
+  import json
+  import sys
+  from pathlib import Path
+
+  repo_root = Path(__file__).resolve().parent.parent
+  nb_path = repo_root / "notebooks" / "yam_loom_v2_causal_depth_probe_kaggle.ipynb"
+  assert nb_path.exists(), f"Missing generated causal depth probe notebook at {nb_path}"
+
+  nb = json.loads(nb_path.read_text(encoding="utf-8"))
+  code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+  assert len(code_cells) == 10
+  for idx, src in enumerate(code_cells):
+    assert "from yam" not in src and "import yam" not in src, f"Cell {idx} imports yam!"
+
+  out_dir = tmp_path / "causal_depth_out"
+  old_sys_path = list(sys.path)
+  sys.path = [p for p in sys.path if Path(p or ".").resolve() != repo_root.resolve()]
+  try:
+    ns: dict = {"__name__": "__main__"}
+    for idx, src in enumerate(code_cells):
+      if idx == 0:
+        src = src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True")
+        src = src.replace("AUTO_INSTALL_DEPS = True", "AUTO_INSTALL_DEPS = False")
+        src += (
+            f'\nDONOR_SEARCH_DIRS = ("{tmp_path / "empty_donor"}",)\n'
+            f'CKPT_SEARCH_DIRS = ("{tmp_path / "empty_ckpt"}",)\n'
+            f'OUT_DIR = "{out_dir}"\n'
+            "RUN_PER_BLOCK_SPLIT_STREAMS = False\n"
+            "RUN_PER_BLOCK_SWAPS = False\n"
+        )
+      exec(compile(src, f"{nb_path.name}#cell_{idx}", "exec"), ns, ns)
+  finally:
+    sys.path = old_sys_path
+
+  # Verify exact parity against LoomYAMModel.apply for both dynamic parallel and swap kernels
+  assert ns["_par_diff"] <= 5e-4, f"Parallel identity parity drift: {ns['_par_diff']}"
+  assert ns["_swp_diff"] <= 5e-4, f"Swap identity parity drift: {ns['_swp_diff']}"
+
+  res = ns["causal_results"]
+  base_bpb = res["baseline"]["macro"]["bpb_all"]
+  assert np.isfinite(base_bpb) and base_bpb > 0.0
+  for k in (
+      "all_a01_par_M", "all_a01_par_x", "all_a01_par_both",
+      "all_ma0_par_M", "all_ma0_par_x", "all_ma0_par_both",
+      "all_a01_swap", "blk0_a01_par_both", "blk5_ma0_par_both",
+  ):
+    assert k in res, f"Missing intervention mode {k}"
+    assert np.isfinite(res[k]["macro"]["bpb_all"])
+
+  # Verify interventions are genuine non-no-op counterfactuals on non-trivial weights
+  assert abs(res["all_a01_par_both"]["macro"]["bpb_all"] - base_bpb) > 1e-6
+  assert abs(res["all_ma0_par_both"]["macro"]["bpb_all"] - base_bpb) > 1e-6
+  assert abs(res["all_a01_swap"]["macro"]["bpb_all"] - base_bpb) > 1e-6
+
+  # Verify state rotation & exported artifacts
+  assert len(ns["state_rot_cos_x"]) == 18
+  assert len(ns["state_rot_cos_m"]) == 18
+  assert np.all((ns["state_rot_cos_x"] >= -1.0001) & (ns["state_rot_cos_x"] <= 1.0001))
+  assert np.all((ns["state_rot_cos_m"] >= -1.0001) & (ns["state_rot_cos_m"] <= 1.0001))
+  import importlib.util
+  if importlib.util.find_spec("matplotlib") is not None:
+    assert (out_dir / "loom_v2_causal_depth_dashboard.png").exists()
+  report = json.loads((out_dir / "loom_v2_causal_depth_report.json").read_text(encoding="utf-8"))
+  assert report["parity_check"]["parallel_id_max_abs_diff"] <= 5e-4
+  assert report["parity_check"]["swap_id_max_abs_diff"] <= 5e-4
+
+
+def test_loompythia_causal_depth_probe_notebook_structure():
+  """Validate standalone PyTorch LoomPythia-2.8B causal depth probe notebook syntax & keys."""
+  import ast
+  import json
+  from pathlib import Path
+
+  repo_root = Path(__file__).resolve().parent.parent
+  nb_path = repo_root / "notebooks" / "loompythia_causal_depth_probe_kaggle.ipynb"
+  assert nb_path.exists(), f"Missing generated LoomPythia probe notebook at {nb_path}"
+
+  nb = json.loads(nb_path.read_text(encoding="utf-8"))
+  code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+  assert len(code_cells) == 5
+  for idx, src in enumerate(code_cells):
+    ast.parse(src, filename=f"{nb_path.name}#cell_{idx}")
+    assert "from yam" not in src and "import yam" not in src
+
+  cfg_src = code_cells[0]
+  for key in (
+      'BASE_MODEL_ID = "Caiyun-AI/LoomPythia-2.8B"',
+      'SPLICE_MODEL_ID = "YichengXia/LoomPythia-2.8B-Splice"',
+      "COMPARE_SPLICE = True",
+      "EVAL_SEQS_PER_DOMAIN",
+      "STEP5_SEQS_PER_DOMAIN",
+      "RUN_PER_PAIR_SWEEP",
+  ):
+    assert key in cfg_src, f"Missing {key!r} in LoomPythia probe Cell 1"
+
+  eng_src = code_cells[2]
+  for sym in (
+      "def forward_base_loompythia_intervention",
+      "def forward_splice_loompythia_intervention",
+      "def run_base_step5_geometry",
+      "def build_causal_suite",
+      "def evaluate_loompythia_suite",
+  ):
+    assert sym in eng_src, f"Missing {sym!r} in LoomPythia probe Cell 3"
+
+
+
 
