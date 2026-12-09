@@ -122,7 +122,39 @@ Moving to **`CHUNK_SIZE = 256` (`M = 8`)** on v6e (32 GiB HBM):
 
 ---
 
-## 6. Long-Context Stage (32k–256k+): YASA Tied Indexer vs. DSA vs. Dense TPA-KV
+## 6. Data Recipe, Sampler Hygiene, & Document-Boundary Isolation
+
+### Empirical Motivation (v2 `step_006000` Probe & Training Audit)
+1. **Short-document & low-dependency bias in "high-quality" mixes:** In the `step_006000` probe (`loom_v2_probe_report.txt`), `climbmix` averaged only **600 tokens/doc** (`0/8` eval docs reached 1,024 tokens) and `cosmopedia` averaged **846 tokens/doc** (`2/8` reached 1,024). Removing Global TPA-KV (`swa_only_no_global_kv`) barely hurt `cosmopedia` (**`+0.0370` BPB**, and its `<128` BPB of `0.6120` was *easier* than its `>=128` BPB of `0.7162` due to synthetic intro templates), compared to **`+0.1869` BPB** on `code` (mean 2,089 tok) and **`+0.1723` BPB** on `finemath` (mean 1,427 tok).
+2. **Unmasked EOS packing actively trains the model to forget:** Both v2 ([`LoomAttentionLayer.forward_chunk`](../yam/loom_v2.py)) and naive continued-pretraining pipelines pack short documents with `<EOS>` without masking cross-document attention or resetting recurrent state. Attending across `<EOS>` into an unrelated previous document *increases* loss, actively pushing Mamba-3 decay rates to forget faster and suppressing global retrieval — especially damaging during low-LR WSD annealing / continued pretraining.
+3. **Unshuffled sequential giant-document packing caused v2 loss spikes:** In the `step_006000` training run, `_LiveOverTokStreamSampler` packed streams sequentially with no per-document token cap and no window shuffle buffer, allowing single giant `codeparrot-clean` boilerplate or minified files to dominate an entire 262k-token step (`loss = 0.0000` at step 4030, `loss = 3.7200` at step 4840).
+
+### High-Quality + Long Raw-Text HuggingFace Datasets (Small-Model Cherry-Pick)
+Because Loom-YAM (`100M–400M`) trains on `2B–50B` tokens rather than trillions, we can exclusively select **raw-text** (tokenizer-agnostic, compatible with Qwen4 Over-Tokenizer), high-quality, genuinely long open datasets:
+- **Educational Long-Form Prose & STEM:** `HuggingFaceFW/finepdfs-edu` (`eng_Latn` or `HuggingFaceFW/finepdfs_edu_100BT-shuffled`) — ~136B English tokens of globally deduplicated educational PDFs scored by Qwen3-235B (~5,000 tok avg; ~390k docs in `32k–262k+`; includes `token_count` for on-the-fly `>= 2048` length filtering).
+- **Long-Context Mid-Training & Extension Mix:** `allenai/dolma3_longmino_mix-50B-1025` (and `allenai/dolma3_longmino_pool`, ODC-By) — battle-tested on small hybrid models (`Olmicro-275M` 4:1 Gated DeltaNet + NoPE Attn to 64k), combining `8k–64k` scientific PDFs (`LC-s2pdf`), synthetic long-doc PDFs (`REX`/`CWE`), and high-quality mid-training replay. *(Note: `princeton-nlp/prolong-data-64K/512K` are pre-tokenized for Llama-3 in MDS format and not drop-in for YAM.)*
+- **Clean Long Code (replaces `codeparrot-clean`):** `common-pile/stackv2_edu_filtered` (~255 GB UTF-8, ~70M docs) — educational-classifier filtered Stack v2 with raw text directly on HF (no SWHID S3 downloads needed); optionally concatenate same-repository files into `4k–32k` repo-level sequences.
+- **Long Scientific Papers & Math:** `common-pile/peS2o_filtered` and `common-pile/arxiv_papers_filtered` (or `EleutherAI/proof-pile-2` `arxiv` + `algebraic-stack`, `4k–20k` tok dense symbol/proof back-references), paired with `HuggingFaceTB/finemath` (`finemath-4plus`).
+- **Long-Range Narrative / Entity Tracking:** `common-pile/project_gutenberg_filtered` (`50k–150k` tok cleaned public-domain books / PG19; keep at `~5–8%` so archaic prose does not skew style).
+
+**Proposed v3 Small-Model Mix:**
+- **Stage 1 (Pretrain, `2k–8k`):** `FinePDFs-Edu` (30%) + `climbmix` (25%, general web/short sharpness) + `stackv2_edu_filtered` (25%) + `finemath-4plus` & `peS2o/arxiv` (15%) + `project_gutenberg_filtered` (5%).
+- **Stage 2 (WSD Anneal / Mid-train, `4k–32k+`):** Shift toward `Dolma 3 Longmino` / `FinePDFs-Edu (>= 4k)` + repo-concatenated `stackv2_edu_filtered` + `finemath-4plus`, while keeping `20–30%` high-quality short replay (per ProLong & OLMo 3) so short-context BPB does not regress.
+
+### Document-Boundary Isolation in Loom-YAM
+Derive `doc_ids [B, T]` (`int32`) from `<EOS>` boundaries (`is_new_doc = shift_right(x == eos_id)`, `doc_ids = cumsum(is_new_doc)`) and isolate packed documents cleanly in 4 places with zero extra matmuls:
+1. **Local SWA & Global TPA-KV attention masks:** Maintain a tiny `doc_glob_buf [B, M, W]` (`int32`) alongside `k_glob_buf`; AND `loc_mask` with `doc_q == doc_loc` and `glob_mask` with `doc_q == doc_glob`.
+2. **Per-document RoPE positions:** Reset `positions` to `0` at every `is_new_doc` boundary so every packed document starts at `pos = 0`, matching single-document inference.
+3. **Mamba-3 SSM & 4-tap short convolutions:** Gate the SSM transition (`a_t`) and short-conv shift states by `~is_new_doc[t]` (pure elementwise mask — zero control-flow branching on TPU).
+4. **`LoomMShift`:** Zero the 1-token shifted `M_{t-1}` whenever `is_new_doc[t]` is true so previous-document matrix memory never bleeds across `<EOS>`.
+
+### Sampler Hygiene & Regression Gates
+- **Window shuffle buffer + per-doc cap:** Maintain a packed-window reservoir shuffle buffer (e.g. `1,024` windows) and cap/subsample pathological single-document runs in `_LiveOverTokStreamSampler` so no single file can dominate a training step; persist rolling `train_metrics.jsonl` (`loss_mean/min/max`, `grad_norm_mean/max`) inside `CKPT_DIR`.
+- **Far-token eval gate:** Always track `bpb_far` (`>= 1024` / `>= 4096`), `Δ swa_only`, and synthetic binding probes across Stage 1 → Stage 2 so any short-doc data regression is caught immediately.
+
+---
+
+## 7. Long-Context Stage (32k–256k+): YASA Tied Indexer vs. DSA vs. Dense TPA-KV
 
 - **Not for short-context pretraining (`2k–8k`):** YASA (Aleph Alpha Bienenelfe 1.1) selects `2,184` tokens (`8` sinks + `2,048` selected + `128` recent) from a `16,384`-token coarse pool; its own prefill speedup is `1.0×` at 16k and only pays off at `64k–1M` (and per-query irregular `topk` + gather is unfavorable on TPU XLA without a custom Pallas kernel).
 - **How YASA's tied indexer works:** Zero new indexer weights, zero separate indexer cache, and zero auxiliary KL loss — it reuses KV head 0 + its GQA query group directly via `mean_h ReLU(q_h · k_j)` (coarse 16-token mean-pooled blocks → fine token selection), trained via continued pretraining (805B tokens + long-context stage + NVFP4 KV QAT).
