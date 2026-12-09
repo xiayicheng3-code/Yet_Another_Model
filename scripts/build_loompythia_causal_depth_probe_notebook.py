@@ -105,6 +105,8 @@ DATA_MIX = [
 ]
 
 OUT_DIR = "/kaggle/working/loompythia_causal_depth_probe"
+RESUME_EXISTING = True          # Auto-reuse completed model sections from OUT_DIR/loompythia_causal_depth_report.json (or RESUME_JSON_PATH)
+RESUME_JSON_PATH = None         # Optional path to a prior partial report JSON (e.g. from a Kaggle dataset / previous run)
 AUTO_INSTALL_DEPS = True
 SEED = 42
 
@@ -792,41 +794,70 @@ def run_loompythia_step5_geometry(
       dx_subs: List[torch.Tensor], dM_subs: List[torch.Tensor],
   ) -> None:
     nonlocal total_tok
-    n_v = int(vm_seg_t.sum().item())
+    v_idx = torch.nonzero(vm_seg_t, as_tuple=False).squeeze(-1)
+    n_v = int(v_idx.numel())
     if n_v <= 0:
       return
-    xf = x_fin_s[0][vm_seg_t].float()
-    Mt = M_trk_s[0][vm_seg_t].float().reshape(n_v, -1)
-    Mf = M_fin_s[0][vm_seg_t].float().reshape(n_v, -1)
-    xf_sq = xf.pow(2).sum(dim=-1).clamp_min(1e-12)
-    Mt_sq = Mt.pow(2).sum(dim=-1).clamp_min(1e-12)
-    Mf_sq = Mf.pow(2).sum(dim=-1).clamp_min(1e-12)
+    m_flat_dim = int(M_fin_s.shape[-2] * M_fin_s.shape[-1])
+    stat_chunk = 128
+    for c0 in range(0, n_v, stat_chunk):
+      idx_c = v_idx[c0 : c0 + stat_chunk]
+      idx_cpu = idx_c.cpu() if idx_c.device.type != "cpu" else idx_c
+      nc = int(idx_c.numel())
 
-    all_dx = [x_init_s[0][vm_seg_t].float()] + [t[0][vm_seg_t].float() for t in dx_layers]
-    all_dM = [M_init_s[0][vm_seg_t].float().reshape(n_v, -1)] + [t[0][vm_seg_t].float().reshape(n_v, -1) for t in dM_layers]
-    for s_j in range(n_src):
-      x_fin_share_sum[s_j] += float(((all_dx[s_j] * xf).sum(dim=-1) / xf_sq).sum().item())
-      M_fin_share_sum[s_j] += float(((all_dM[s_j] * Mf).sum(dim=-1) / Mf_sq).sum().item())
-      if s_j <= n_trunk:
-        M_trk_share_sum[s_j] += float(((all_dM[s_j] * Mt).sum(dim=-1) / Mt_sq).sum().item())
+      def _pick(t: torch.Tensor) -> torch.Tensor:
+        i_sel = idx_cpu if t.device.type == "cpu" else idx_c
+        return t[0, i_sel].to(device=DEVICE, dtype=torch.float32)
 
-    Ux = torch.stack([F.normalize(t, dim=-1) for t in all_dx[1:]], dim=0)
-    Um = torch.stack([
-        F.normalize(all_dM[1 + li], dim=-1) if m.layers[li].loom_mha.write_M else torch.zeros_like(all_dM[1 + li])
-        for li in range(L)
-    ], dim=0)
-    cos_dx_sum[:] += torch.einsum("ind,jnd->ij", Ux, Ux).double().cpu().numpy()
-    cos_dM_sum[:] += torch.einsum("ind,jnd->ij", Um, Um).double().cpu().numpy()
+      xf = _pick(x_fin_s)
+      Mt = _pick(M_trk_s).reshape(nc, m_flat_dim)
+      Mf = _pick(M_fin_s).reshape(nc, m_flat_dim)
+      xf_sq = xf.pow(2).sum(dim=-1).clamp_min(1e-12)
+      Mt_sq = Mt.pow(2).sum(dim=-1).clamp_min(1e-12)
+      Mf_sq = Mf.pow(2).sum(dim=-1).clamp_min(1e-12)
 
-    Ux_s = torch.stack([F.normalize(t[0][vm_seg_t].float(), dim=-1) for t in dx_subs], dim=0)
-    Um_s = torch.stack([
-        F.normalize(dM_subs[si][0][vm_seg_t].float().reshape(n_v, -1), dim=-1)
-        if m.layers[si // 2].loom_mha.write_M else torch.zeros((n_v, Mf.shape[-1]), device=DEVICE)
-        for si in range(2 * L)
-    ], dim=0)
-    cos_dx_sub_sum[:] += torch.einsum("ind,jnd->ij", Ux_s, Ux_s).double().cpu().numpy()
-    cos_dM_sub_sum[:] += torch.einsum("ind,jnd->ij", Um_s, Um_s).double().cpu().numpy()
-    total_tok += float(n_v)
+      x0_c = _pick(x_init_s)
+      M0_c = _pick(M_init_s).reshape(nc, m_flat_dim)
+      x_fin_share_sum[0] += float(((x0_c * xf).sum(dim=-1) / xf_sq).sum().item())
+      M_fin_share_sum[0] += float(((M0_c * Mf).sum(dim=-1) / Mf_sq).sum().item())
+      M_trk_share_sum[0] += float(((M0_c * Mt).sum(dim=-1) / Mt_sq).sum().item())
+      del x0_c, M0_c
+
+      for li in range(L):
+        dxl = _pick(dx_layers[li])
+        dMl = _pick(dM_layers[li]).reshape(nc, m_flat_dim)
+        x_fin_share_sum[1 + li] += float(((dxl * xf).sum(dim=-1) / xf_sq).sum().item())
+        M_fin_share_sum[1 + li] += float(((dMl * Mf).sum(dim=-1) / Mf_sq).sum().item())
+        if 1 + li <= n_trunk:
+          M_trk_share_sum[1 + li] += float(((dMl * Mt).sum(dim=-1) / Mt_sq).sum().item())
+      del xf, Mt, Mf, xf_sq, Mt_sq, Mf_sq
+
+      # Exact identity: einsum("ind,jnd->ij", U, U) == U.reshape(N, -1) @ U.reshape(N, -1).T (zero 3D copy!)
+      Ux = torch.stack([F.normalize(_pick(dx_layers[li]), dim=-1) for li in range(L)], dim=0).reshape(L, -1)
+      cos_dx_sum[:] += (Ux @ Ux.T).double().cpu().numpy()
+      del Ux
+
+      Um = torch.stack([
+          F.normalize(_pick(dM_layers[li]).reshape(nc, m_flat_dim), dim=-1)
+          if m.layers[li].loom_mha.write_M else torch.zeros((nc, m_flat_dim), device=DEVICE, dtype=torch.float32)
+          for li in range(L)
+      ], dim=0).reshape(L, -1)
+      cos_dM_sum[:] += (Um @ Um.T).double().cpu().numpy()
+      del Um
+
+      Ux_s = torch.stack([F.normalize(_pick(dx_subs[si]), dim=-1) for si in range(2 * L)], dim=0).reshape(2 * L, -1)
+      cos_dx_sub_sum[:] += (Ux_s @ Ux_s.T).double().cpu().numpy()
+      del Ux_s
+
+      Um_s = torch.stack([
+          F.normalize(_pick(dM_subs[si]).reshape(nc, m_flat_dim), dim=-1)
+          if m.layers[si // 2].loom_mha.write_M else torch.zeros((nc, m_flat_dim), device=DEVICE, dtype=torch.float32)
+          for si in range(2 * L)
+      ], dim=0).reshape(2 * L, -1)
+      cos_dM_sub_sum[:] += (Um_s @ Um_s.T).double().cpu().numpy()
+      del Um_s
+
+      total_tok += float(nc)
 
   for dname, sp in splits.items():
     n_use = min(n_seqs_per_dom, sp.input_ids.shape[0])
@@ -850,9 +881,9 @@ def run_loompythia_step5_geometry(
         shift_valid[:, 0] = False
         rope = m.layers[0].loom_mha.rotary.table(pos, x.dtype)
         M = m.embed_write(x)
-        x_init, M_init = x, M
+        x_init, M_init = x.detach().cpu(), M.detach().cpu()
         dM_sources = [M.detach()]
-        dx_layers, dM_layers, dx_subs, dM_subs = [], [], [], []
+        dx_layers, dx_subs, dM_subs = [], [], []
         M_trunk = M
 
         for l_i, layer in enumerate(m.layers):
@@ -881,15 +912,19 @@ def run_loompythia_step5_geometry(
           rel_dx_sum[l_i] += float((dxv.norm(dim=-1) / xv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
           rel_dM_sum[l_i] += float((dMv.norm(dim=-1) / mv0.norm(dim=-1).clamp_min(1e-12)).sum().item())
 
-          dx_layers.append(dx_l); dM_layers.append(dM_l)
-          dx_subs.extend([tr["dx_attn"], tr["dx_ffn"]])
-          dM_subs.extend([tr["dM_attn"], tr["dM_ffn"]])
+          # Offload sublayer traces to CPU so Base Step-5 uses <0.6 GiB above weights on 15GB T4!
+          dx_layers.append(dx_l.detach().cpu())
+          dx_subs.extend([tr["dx_attn"].detach().cpu(), tr["dx_ffn"].detach().cpu()])
+          dM_subs.extend([tr["dM_attn"].detach().cpu(), tr["dM_ffn"].detach().cpu()])
           dM_sources.append(dM_l.detach())
           x, M = x_next, M_next
           if l_i == n_trunk - 1:
-            M_trunk = M
+            M_trunk = M.detach().cpu()
 
-        _accum_segment_stats(vm_full_t, x_init, M_init, x, M_trunk, M, dx_layers, dM_layers, dx_subs, dM_subs)
+        _accum_segment_stats(vm_full_t, x_init, M_init, x, M_trunk, M, dx_layers, dM_sources[1:], dx_subs, dM_subs)
+        del dM_sources, dx_layers, dx_subs, dM_subs, x, M, x_init, M_init, M_trunk
+        if DEVICE.type == "cuda":
+          torch.cuda.empty_cache()
       else:
         # Splice Chunk-128 TPA step-5 trace (exact match with streaming cache + cross-chunk M_prev!)
         x_full = m.embed_tokens(ids_t)
@@ -1227,6 +1262,32 @@ splice_step5 = None
 splice_causal = None
 splice_parity = None
 
+if RESUME_EXISTING:
+  resume_src = Path(RESUME_JSON_PATH) if RESUME_JSON_PATH else json_path
+  if resume_src.exists():
+    try:
+      prev = json.loads(resume_src.read_text(encoding="utf-8"))
+      same_cfg = (
+          prev.get("seq_len") == int(EFF_SEQ_LEN)
+          and prev.get("eval_seqs_per_domain") == int(EFF_EVAL_SEQS)
+          and prev.get("step5_seqs_per_domain") == int(EFF_STEP5_SEQS)
+      )
+      if same_cfg:
+        if COMPARE_SPLICE and prev.get("splice_model_id") == SPLICE_MODEL_ID and prev.get("splice_causal") and prev.get("splice_step5_geometry"):
+          splice_step5 = prev["splice_step5_geometry"]
+          splice_causal = prev["splice_causal"]
+          splice_parity = (prev.get("parity_check") or {}).get("splice_max_abs_diff")
+          print(f"[resume] Reusing completed Splice 4:1 GQA results ({len(splice_causal)} modes) from {resume_src}", flush=True)
+        if RUN_BASE_MHA and prev.get("base_model_id") == BASE_MODEL_ID and prev.get("base_causal") and prev.get("base_step5_geometry"):
+          base_step5 = prev["base_step5_geometry"]
+          base_causal = prev["base_causal"]
+          base_parity = (prev.get("parity_check") or {}).get("base_max_abs_diff")
+          print(f"[resume] Reusing completed Base Full-MHA results ({len(base_causal)} modes) from {resume_src}", flush=True)
+      else:
+        print(f"[resume] Ignoring {resume_src} (eval config mismatch: prev T={prev.get('seq_len')}, seqs={prev.get('eval_seqs_per_domain')})", flush=True)
+    except Exception as _e:
+      print(f"[resume] Could not read {resume_src}: {_e}", flush=True)
+
 
 def _save_report_snapshot(tag: str) -> None:
   snap = {
@@ -1250,7 +1311,7 @@ def _save_report_snapshot(tag: str) -> None:
 
 
 # Run Splice 4:1 GQA first on CPU (fastest throughput!) so results are secured immediately
-if COMPARE_SPLICE:
+if COMPARE_SPLICE and (splice_causal is None or splice_step5 is None):
   print(f"\\n[load] Loading Splice TPA LoomPythia ({SPLICE_STORE_MODE}/{SPLICE_EXPANDED_LAYERS}L 4:1 GQA): {SPLICE_MODEL_ID} ({DTYPE})...", flush=True)
   t_l1 = time.perf_counter()
   splice_model = AutoModelForCausalLM.from_pretrained(
@@ -1277,7 +1338,7 @@ if COMPARE_SPLICE:
     torch.cuda.empty_cache()
   _save_report_snapshot("after_splice_gqa")
 
-if RUN_BASE_MHA:
+if RUN_BASE_MHA and (base_causal is None or base_step5 is None):
   print(f"\\n[load] Loading Base Full-MHA LoomPythia: {BASE_MODEL_ID} ({DTYPE})...", flush=True)
   t_l0 = time.perf_counter()
   base_model = AutoModelForCausalLM.from_pretrained(
