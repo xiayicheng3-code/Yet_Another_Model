@@ -157,7 +157,10 @@ if IS_CPU:
 
 if MODEL_DTYPE == "auto":
   if not IS_CPU:
-    DTYPE = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    # Require native BF16 hardware (Ampere+ sm_80); `is_bf16_supported()` returns True via emulation on T4 (sm_75)
+    # and triggers cuBLAS `gemm input type at::BFloat16 and output type float` errors on T4/P100!
+    _cc_major, _cc_minor = torch.cuda.get_device_capability(0)
+    DTYPE = torch.bfloat16 if _cc_major >= 8 else torch.float16
   else:
     # Match `quickstart_cpu_demo.ipynb`: bfloat16 halves RAM (5.6 GB vs 11.2 GB) & boosts Xeon matmuls!
     try:
@@ -940,7 +943,7 @@ if COMPARE_SPLICE:
   t_l1 = time.perf_counter()
   splice_model = AutoModelForCausalLM.from_pretrained(
       SPLICE_MODEL_ID, trust_remote_code=True, torch_dtype=DTYPE, token=HF_TOKEN
-  ).to(DEVICE).eval()
+  ).to(device=DEVICE, dtype=DTYPE).eval()
   n_layers_splice = len(splice_model.model.layers)
   print(
       f"[load] Loaded Splice ({n_layers_splice}L, chunk={splice_model.config.chunk_size}, "
@@ -966,7 +969,7 @@ if RUN_BASE_MHA:
   t_l0 = time.perf_counter()
   base_model = AutoModelForCausalLM.from_pretrained(
       BASE_MODEL_ID, trust_remote_code=True, torch_dtype=DTYPE, token=HF_TOKEN
-  ).to(DEVICE).eval()
+  ).to(device=DEVICE, dtype=DTYPE).eval()
   n_layers_base = len(base_model.model.layers)
   _dh_b = base_model.config.head_dim if hasattr(base_model.config, "head_dim") else base_model.model.layers[0].loom_mha.d
   print(f"[load] Loaded Base ({n_layers_base}L, d_k={base_model.config.d_k}, d={_dh_b}) in {time.perf_counter()-t_l0:.1f}s", flush=True)
