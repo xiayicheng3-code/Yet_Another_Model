@@ -49,7 +49,7 @@ from yam.nn_ops import (
     causal_conv1d_short,
     identity_conv_init,
 )
-from yam.optim import build_optimizer
+from yam.optim import _muon_dim_numbers, make_wsd_schedule
 from yam.train import _run_shard_map, make_zero1_sharding_for_tree
 
 
@@ -1838,7 +1838,14 @@ class LoomYAMv3Model(nn.Module):
       lm_w = self.variables["params"]["coda"]["lm_head"]["kernel"].T
 
     if targets is not None:
-      return chunked_linear_cross_entropy(hidden, lm_w, targets, chunk_size=w)
+      # Mask cross-document <EOS of Doc A> -> <first token of unrelated Doc B> targets
+      # while keeping prediction OF <EOS> from the final content token of Doc A!
+      loss_mask = (
+          (input_ids != cfg.eos_token_id).astype(jnp.float32)
+          if cfg.eos_token_id is not None
+          else None
+      )
+      return chunked_linear_cross_entropy(hidden, lm_w, targets, chunk_size=w, token_mask=loss_mask)
     return jnp.einsum("btd,vd->btv", hidden, lm_w.astype(hidden.dtype), preferred_element_type=jnp.float32)
 
 
@@ -1921,6 +1928,75 @@ def count_v3_parameters(params: dict[str, Any]) -> dict[str, int]:
 
 
 # =============================================================================
+# Layout-Invariant Loom-YAM v3 Optimizer (Muon for Dense kernels only, AdamW no-WD for all else)
+# =============================================================================
+def _classify_v3_param_path(path: tuple[Any, ...], leaf: jax.Array) -> str:
+  """Layout-invariant Muon/AdamW partition for Loom-YAM v3 (safe under `nn.vmap` stacking).
+
+  Only genuine `nn.Dense` linear projection kernels (`leaf_name == "kernel"`, excluding `lm_head`)
+  receive Muon (`2D [in, out]` or vmap-stacked `3D [batch, in, out]`, orthogonalized independently
+  along `(in, out)`). Token embeddings (`tok_emb/embedding`), `lm_head`, and ALL scalar/vector/
+  elementwise controls (`post_*`, `*/scale`, `*/bias`, `attn_sink`, `*_m_scale_logit`,
+  `static_gate_logits`, `static_ports`, `conv_*`, Mamba-3 biases/skips/MIMO vectors) receive
+  no-weight-decay AdamW regardless of whether they are stacked by `nn.vmap`.
+  """
+  keys = [str(getattr(k, "key", k)) for k in path]
+  leaf_name = keys[-1]
+  if "lm_head" in keys or "tok_emb" in keys or "embed" in keys or leaf_name == "embedding":
+    return "adamw_no_wd"
+  if leaf_name == "kernel" and leaf.ndim in (2, 3):
+    return "muon"
+  return "adamw_no_wd"
+
+
+def build_v3_optimizer(params: Any, train_cfg: TrainConfig) -> optax.GradientTransformation:
+  """Create layout-invariant Muon + no-WD AdamW optimizer for Loom-YAM v3."""
+  import inspect
+
+  muon_sched = make_wsd_schedule(
+      peak_lr=train_cfg.muon_lr,
+      total_steps=train_cfg.total_steps,
+      warmup_steps=train_cfg.warmup_steps,
+      decay_steps=train_cfg.decay_steps,
+      min_lr_ratio=train_cfg.min_lr_ratio,
+  )
+  adamw_sched = make_wsd_schedule(
+      peak_lr=train_cfg.adamw_lr,
+      total_steps=train_cfg.total_steps,
+      warmup_steps=train_cfg.warmup_steps,
+      decay_steps=train_cfg.decay_steps,
+      min_lr_ratio=train_cfg.min_lr_ratio,
+  )
+
+  labels = jax.tree_util.tree_map_with_path(_classify_v3_param_path, params)
+  muon_fn = optax.contrib.muon
+  muon_sig = inspect.signature(muon_fn).parameters
+  muon_kwargs: dict[str, Any] = {
+      "learning_rate": muon_sched,
+      "weight_decay": train_cfg.muon_weight_decay,
+  }
+  if "consistent_rms" in muon_sig:
+    muon_kwargs["consistent_rms"] = train_cfg.muon_consistent_rms
+  if "muon_weight_dimension_numbers" in muon_sig:
+    muon_kwargs["muon_weight_dimension_numbers"] = _muon_dim_numbers
+
+  transforms = {
+      "muon": muon_fn(**muon_kwargs),
+      "adamw_no_wd": optax.adamw(
+          learning_rate=adamw_sched,
+          b1=0.9,
+          b2=0.95,
+          eps=1e-8,
+          weight_decay=0.0,
+      ),
+  }
+  return optax.chain(
+      optax.clip_by_global_norm(train_cfg.grad_clip_norm),
+      optax.multi_transform(transforms, labels),
+  )
+
+
+# =============================================================================
 # TPU v5e-8 Multi-Chip ZeRO-1 Training State & Step (Matches v2 Notebook API!)
 # =============================================================================
 def init_loom_v3_train_state(
@@ -1934,7 +2010,7 @@ def init_loom_v3_train_state(
   rng_init, rng_couple = jax.random.split(jax.random.PRNGKey(train_cfg.seed))
   dummy_ids = jnp.zeros((1, model_cfg.seq_len), dtype=jnp.int32)
   param_shapes = jax.eval_shape(model.init, rng_init, dummy_ids)["params"]
-  optimizer = build_optimizer(param_shapes, train_cfg)
+  optimizer = build_v3_optimizer(param_shapes, train_cfg)
   opt_shapes = jax.eval_shape(optimizer.init, param_shapes)
 
   param_shardings = make_zero1_sharding_for_tree(param_shapes, mesh)
@@ -2098,7 +2174,7 @@ def create_v3_train_state(
   params = model.init(rng_init, dummy_ids)["params"]
   if couple_passes:
     params = init_coupled_v3_params(params, model_cfg, rng_key=rng_couple)
-  tx = build_optimizer(params, train_cfg)
+  tx = build_v3_optimizer(params, train_cfg)
   opt_state = tx.init(params)
   return model, tx, params, opt_state
 

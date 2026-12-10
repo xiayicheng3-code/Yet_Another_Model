@@ -137,8 +137,21 @@ def test_v3_exact_document_boundary_isolation():
   assert diff_doc0 > 1e-2, f"Expected Doc 0 logits to differ, got {diff_doc0}"
   assert diff_doc1 < 1e-5, f"Document-Boundary Isolation leaked into Doc 1! max_diff={diff_doc1}"
 
+  # Cross-doc loss masking: changing target at EOS slot (pos 10 -> Doc 1 first token) must NOT change loss!
+  @jax.jit
+  def _loss(p, ids, tgt, e23, e2, don):
+    return model.apply({"params": p}, ids, targets=tgt, engram_23=e23, engram_2=e2, donor_embed=don)
+
+  tgt1 = jnp.roll(ids1, -1, axis=1)
+  tgt2 = tgt1.at[0, 10].set((tgt1[0, 10] + 17) % cfg.vocab_size)
+  l1 = float(_loss(params, ids1, tgt1, e23_1, e2_1, don_1))
+  l2 = float(_loss(params, ids1, tgt2, e23_1, e2_1, don_1))
+  assert abs(l1 - l2) < 1e-6, f"EOS->Doc1[0] cross-doc target leaked into loss! |{l1} - {l2}|"
+
 
 def test_v3_coupled_pass_init_and_small_100m_budget():
+  from yam.loom_v3 import _classify_v3_param_path
+
   # 1. Verify coupled pass init shares w_ctrl_down across passes 1..4 of B1, B2, B3
   tiny_cfg = LoomYAMv3Config.tiny_test()
   model = LoomYAMv3Model(tiny_cfg)
@@ -150,7 +163,7 @@ def test_v3_coupled_pass_init_and_small_100m_budget():
     np.testing.assert_array_equal(np.array(w_down[1]), np.array(w_down[e]))
 
   # 2. Fast eval_shape parameter & KV-cache audit of Kaggle v5e `small_100m` preset!
-  cfg100 = LoomYAMv3Config.small_100m(donor_embed_dim=2048)
+  cfg100 = LoomYAMv3Config.small_100m(vocab_size=16_384, tie_embeddings=False, donor_embed_dim=2048)
   m100 = LoomYAMv3Model(cfg100)
   shapes = jax.eval_shape(
       m100.init,
@@ -167,7 +180,31 @@ def test_v3_coupled_pass_init_and_small_100m_budget():
   assert 70_000_000 < counts["total"] < 140_000_000, f"Unexpected small_100m param count: {counts}"
   assert counts["exec_ctrls_per_pass"] / counts["total"] < 0.12
 
-  # 3. Verify coda_rope=False rejects sharing coda_kv_group with Trunk blocks (SWA/Global Q parity)
+  # 3. Verify layout-invariant Muon vs AdamW classification (safe under nn.vmap stacking!)
+  cls_map = {
+      "/".join(str(getattr(p, "key", p)) for p in path): _classify_v3_param_path(path, leaf)
+      for path, leaf in jax.tree_util.tree_leaves_with_path(shapes)
+  }
+  for must_adamw in (
+      "tok_emb/embedding",
+      "coda/lm_head/kernel",
+      "trunk/exec_ctrls/post_mamba_x",
+      "trunk/exec_ctrls/post_attn_m",
+      "coda/coda_layer_0/post_attn_x",
+      "trunk/trunk_cores/attn_sink",
+      "coda/coda_layer_0/attn_sink",
+      "trunk/trunk_cores/q_m_scale_logit",
+      "trunk/glob_kv_writers/k_m_scale_logit",
+      "trunk/exec_ctrls/mshift/shift_gate/bias",
+      "trunk/exec_ctrls/attn_ports/static_gate_logits",
+      "trunk/exec_ctrls/attn_ports/static_ports",
+  ):
+    assert cls_map[must_adamw] == "adamw_no_wd", f"{must_adamw} got {cls_map[must_adamw]}"
+  for k_path, grp in cls_map.items():
+    if grp == "muon":
+      assert k_path.endswith("/kernel") and "lm_head" not in k_path, f"Non-kernel {k_path} got muon!"
+
+  # 4. Verify coda_rope=False rejects sharing coda_kv_group with Trunk blocks (SWA/Global Q parity)
   try:
     LoomYAMv3Config.tiny_test(
         coda_rope=False,

@@ -155,7 +155,7 @@ AUTO_SYNC_VOCAB_FROM_DONOR = True
 PRELOAD_DONOR_TO_RAM = "auto"
 
 DATA_MODE = "auto"              # "auto" -> pretokenized if mounted else live "mix" (or "synthetic" in tiny)
-PREFETCH_BATCHES = 4
+PREFETCH_BATCHES = 2            # 2 steps x ~2 GiB donor tensors = ~4 GiB host RAM (plenty of slack for TPU overlap)
 OVERTOK_WORKERS = 4
 GATHER_WORKERS = 0
 ENABLE_WSD_STAGE2_MIX = True
@@ -277,6 +277,7 @@ _use_donor_inputs = bool(
     (_eff_donor_embed_dim > 0 and donor_bundle.has_donor_embed)
     or (USE_EXTERNAL_ENGRAM and donor_bundle.has_engram)
 )
+_eff_use_external_engram = bool(USE_EXTERNAL_ENGRAM and (donor_bundle.has_engram or not _use_donor_inputs))
 
 # Resolve EOS token ID for 4-point Document-Boundary Isolation
 if ENABLE_DOC_BOUNDARY_ISOLATION:
@@ -322,7 +323,7 @@ model_cfg = LoomYAMv3Config(
     kv_hop_gamma=KV_HOP_GAMMA,
     ffn_m_writes=FFN_M_WRITES,
     ffn_act_cap=FFN_ACT_CAP,
-    use_external_engram=USE_EXTERNAL_ENGRAM,
+    use_external_engram=_eff_use_external_engram,
     external_engram_after_exec_block=EXTERNAL_ENGRAM_AFTER_EXEC_BLOCK,
     external_engram_dim_23=_eff_engram_23,
     external_engram_dim_2=_eff_engram_2,
@@ -382,6 +383,10 @@ for _k, _v in _counts.items():
 
 
 # --- Background CPU Prefetch Loader with Per-Doc Cap & Window Reservoir Shuffle Buffer ---
+class _SessionLimitReached(Exception):
+  """Raised when the session/quota guard fires while waiting on data prefetch."""
+
+
 class _PreTokSplitSampler:
   """Zero-copy memmapped sampler for pre-tokenized `(small_ids.u16, donor_u0/u1/u2.i32)` files."""
 
@@ -396,7 +401,16 @@ class _PreTokSplitSampler:
     self.max_start = n_tok - (self.seq_len + 1)
     if self.max_start <= 0:
       raise ValueError(f"Pre-tokenized split has {n_tok} tokens <= seq_len+1 ({self.seq_len + 1})")
-    self.rng = np.random.default_rng(seed)
+    self.base_seed = int(seed)
+    self.rng = np.random.default_rng(self.base_seed)
+
+  def reset_for_step(self, start_step: int, n_seqs_per_step: int) -> None:
+    """Fast-forward RNG to exact step `start_step` so resumed windows match an uninterrupted run."""
+    self.rng = np.random.default_rng(self.base_seed)
+    n_seqs = int(n_seqs_per_step)
+    if start_step > 0 and n_seqs > 0:
+      for _ in range(int(start_step)):
+        self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
 
   def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     starts = self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
@@ -421,6 +435,7 @@ class _LiveOverTokStreamSamplerV3:
       stage2_start_step: int | None = None,
       max_doc_tokens: int = 16_384,
       shuffle_buffer_windows: int = 512,
+      stream_seed_offset: int = 0,
   ) -> None:
     from datasets import load_dataset
 
@@ -432,7 +447,9 @@ class _LiveOverTokStreamSamplerV3:
     self.stage2_start_step = stage2_start_step
     self.max_doc_tokens = int(max_doc_tokens)
     self.shuffle_buffer_windows = max(1, int(shuffle_buffer_windows))
-    self.rng = np.random.default_rng(seed)
+    self.base_seed = int(seed)
+    self._stream_seed_offset = int(stream_seed_offset)
+    self.rng = np.random.default_rng(self.base_seed + self._stream_seed_offset)
 
     w1 = np.array([float(s["weight"]) for s in self.data_mix], dtype=np.float64)
     w2 = np.array([float(s.get("stage2_weight", s["weight"])) for s in self.data_mix], dtype=np.float64)
@@ -440,14 +457,23 @@ class _LiveOverTokStreamSamplerV3:
     self.p2 = w2 / w2.sum()
 
     self._load_dataset = load_dataset
-    self._iters = [self._open_src(s) for s in self.data_mix]
+    self._iters: list[Any] | None = None  # Opened lazily after resume step is resolved
     self._buf_s: list[int] = []
     self._buf_u0: list[int] = []
     self._buf_u1: list[int] = []
     self._buf_u2: list[int] = []
     self._win_pool: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
-  def _open_src(self, spec: dict[str, Any]):
+  def reset_for_step(self, start_step: int, n_seqs_per_step: int = 0) -> None:
+    """Re-seed RNG and shard shuffle order on resume so streams do not replay step 1."""
+    del n_seqs_per_step
+    self._stream_seed_offset = int(start_step) * 1_000_003
+    self.rng = np.random.default_rng(self.base_seed + self._stream_seed_offset)
+    self._iters = None
+    self._buf_s.clear(); self._buf_u0.clear(); self._buf_u1.clear(); self._buf_u2.clear()
+    self._win_pool.clear()
+
+  def _open_src(self, spec: dict[str, Any], src_idx: int):
     ds = self._load_dataset(
         spec["repo"],
         spec.get("config"),
@@ -455,9 +481,17 @@ class _LiveOverTokStreamSamplerV3:
         streaming=True,
         token=HF_TOKEN,
     )
+    if self._stream_seed_offset != 0:
+      ds = ds.shuffle(seed=self.base_seed + self._stream_seed_offset + src_idx * 97, buffer_size=1024)
     return iter(ds)
 
+  def _ensure_iters(self) -> None:
+    if self._iters is None:
+      self._iters = [self._open_src(s, i) for i, s in enumerate(self.data_mix)]
+
   def _next_texts(self, n_docs: int, step: int) -> list[str]:
+    self._ensure_iters()
+    assert self._iters is not None
     probs = self.p2 if (self.stage2_start_step is not None and step >= self.stage2_start_step) else self.p1
     out: list[str] = []
     while len(out) < n_docs:
@@ -465,7 +499,7 @@ class _LiveOverTokStreamSamplerV3:
       try:
         row = next(self._iters[si])
       except StopIteration:
-        self._iters[si] = self._open_src(self.data_mix[si])
+        self._iters[si] = self._open_src(self.data_mix[si], si)
         row = next(self._iters[si])
       txt = row.get(self.data_mix[si].get("text_field", "text"), "")
       if isinstance(txt, str) and txt:
@@ -484,6 +518,7 @@ class _LiveOverTokStreamSamplerV3:
         docs = self._next_texts(48, step)
         if self.over_tok is not None:
           encs = self.over_tok.encode_batch(docs, num_workers=self.num_workers, add_eos=True)
+          s2d = getattr(self.over_tok, "small_to_donor", None)
           for e in encs:
             s_l = e.small_ids.tolist()
             u0_l = e.donor_u0.tolist()
@@ -496,7 +531,10 @@ class _LiveOverTokStreamSamplerV3:
               u1_l = u1_l[off : off + self.max_doc_tokens]
               u2_l = u2_l[off : off + self.max_doc_tokens]
               if self.over_tok.small_eos_id is not None and s_l[-1] != self.over_tok.small_eos_id:
-                s_l[-1] = int(self.over_tok.small_eos_id)
+                eos_s = int(self.over_tok.small_eos_id)
+                s_l[-1] = eos_s
+                if s2d is not None and 0 <= eos_s < len(s2d):
+                  u0_l[-1] = int(s2d[eos_s])
             self._buf_s.extend(s_l)
             self._buf_u0.extend(u0_l)
             self._buf_u1.extend(u1_l)
@@ -536,12 +574,57 @@ class _LiveOverTokStreamSamplerV3:
     return s_arr[:, :-1], s_arr[:, 1:], u2_arr[:, :-1], u1_arr[:, :-1], u0_arr[:, :-1]
 
 
+class _CachedLiveValSampler:
+  """Lazily caches a fixed held-out set of shuffled live-stream windows for apples-to-apples val_loss."""
+
+  def __init__(
+      self,
+      data_mix: Sequence[dict[str, Any]],
+      over_tok: OverTokenizer | None,
+      vocab_size: int,
+      seq_len: int,
+      seed: int,
+      eval_steps: int,
+      num_workers: int = 4,
+      max_doc_tokens: int = 16_384,
+  ) -> None:
+    self._inner = _LiveOverTokStreamSamplerV3(
+        data_mix=data_mix,
+        over_tok=over_tok,
+        vocab_size=vocab_size,
+        seq_len=seq_len,
+        seed=seed,
+        num_workers=num_workers,
+        stage2_start_step=None,
+        max_doc_tokens=max_doc_tokens,
+        shuffle_buffer_windows=64,
+        stream_seed_offset=99_991,
+    )
+    self._eval_steps = max(1, int(eval_steps))
+    self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    self._cursor = 0
+
+  def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if len(self._cache) < self._eval_steps:
+      batch = self._inner.sample_windows(n_seqs, step=0)
+      self._cache.append(batch)
+      return batch
+    batch = self._cache[self._cursor % len(self._cache)]
+    self._cursor += 1
+    return batch
+
+
 class _SyntheticLoomSampler:
   def __init__(self, vocab_size: int, seq_len: int, donor: DonorArtifactBundle, seed: int) -> None:
     self.vocab_size = int(vocab_size)
     self.seq_len = int(seq_len)
     self.s2d = donor.over_tok.small_to_donor if donor.over_tok is not None else None
-    self.rng = np.random.default_rng(seed)
+    self.base_seed = int(seed)
+    self.rng = np.random.default_rng(self.base_seed)
+
+  def reset_for_step(self, start_step: int, n_seqs_per_step: int = 0) -> None:
+    del n_seqs_per_step
+    self.rng = np.random.default_rng(self.base_seed + int(start_step) * 1_000_003)
 
   def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     s = self.rng.integers(0, self.vocab_size, size=(n_seqs, self.seq_len + 1), dtype=np.int32)
@@ -557,7 +640,7 @@ class LoomDonorPrefetchLoader:
   def __init__(
       self, sampler: Any, donor: DonorArtifactBundle, grad_accum: int, global_batch: int,
       want_donor_embed: bool, want_engram: bool, use_donor_inputs: bool,
-      start_step: int, total_steps: int, prefetch_batches: int = 4,
+      start_step: int, total_steps: int, prefetch_batches: int = 2,
   ) -> None:
     self.sampler = sampler
     self.donor = donor
@@ -571,6 +654,8 @@ class LoomDonorPrefetchLoader:
     self.prefetch_batches = max(0, int(prefetch_batches))
     self._q: queue.Queue[Any] = queue.Queue(maxsize=max(1, self.prefetch_batches))
     self._stop = threading.Event()
+    self._done = threading.Event()
+    self._error: BaseException | None = None
     self._thread: threading.Thread | None = None
     self._sentinel = object()
 
@@ -606,13 +691,15 @@ class LoomDonorPrefetchLoader:
           except queue.Full:
             continue
     except BaseException as exc:
+      self._error = exc
       try:
-        self._q.put(exc, timeout=1.0)
+        self._q.put(exc, timeout=0.5)
       except queue.Full:
         pass
     finally:
+      self._done.set()
       try:
-        self._q.put(self._sentinel, timeout=1.0)
+        self._q.put(self._sentinel, timeout=0.5)
       except queue.Full:
         pass
 
@@ -622,15 +709,34 @@ class LoomDonorPrefetchLoader:
       self._thread.start()
     return self
 
-  def next_batch(self, step_i: int):
+  def next_batch(
+      self,
+      step_i: int,
+      session_t0: float | None = None,
+      effective_session_minutes: float | None = None,
+  ):
     if self.prefetch_batches <= 0:
       return self._make_one_step_batch(step_i)
-    item = self._q.get()
-    if isinstance(item, BaseException):
-      raise item
-    if item is self._sentinel:
-      raise StopIteration("Prefetch queue exhausted early")
-    return item
+    while True:
+      try:
+        item = self._q.get(timeout=0.5)
+      except queue.Empty:
+        if self._error is not None:
+          raise self._error
+        if self._done.is_set() or (self._thread is not None and not self._thread.is_alive()):
+          raise RuntimeError("Prefetch worker exited unexpectedly with empty queue")
+        if session_t0 is not None and effective_session_minutes is not None:
+          hit_lim, _ = should_stop_for_session_limit(session_t0, effective_session_minutes)
+          if hit_lim:
+            raise _SessionLimitReached("Session/quota cap reached while waiting for data batch")
+        continue
+      if isinstance(item, BaseException):
+        raise item
+      if item is self._sentinel:
+        if self._error is not None:
+          raise self._error
+        raise StopIteration("Prefetch queue exhausted early")
+      return item
 
   def __exit__(self, exc_type, exc_val, exc_tb) -> None:
     self._stop.set()
@@ -681,17 +787,30 @@ else:
       model_cfg.vocab_size, model_cfg.seq_len, donor_bundle, seed=train_cfg.seed
   )
 
-val_sampler: Any = (
-    _PreTokSplitSampler(
-        donor_bundle.pretok_dir, donor_bundle.pretok_val, model_cfg.seq_len, seed=train_cfg.seed + 999
-    )
-    if (donor_bundle.pretok_dir is not None and donor_bundle.pretok_val is not None)
-    else None
-)
+if donor_bundle.pretok_dir is not None and donor_bundle.pretok_val is not None:
+  val_sampler: Any = _PreTokSplitSampler(
+      donor_bundle.pretok_dir, donor_bundle.pretok_val, model_cfg.seq_len, seed=train_cfg.seed + 999
+  )
+  _val_mode = "pretokenized"
+elif ACTIVE_DATA_MODE == "mix" and EVAL_EVERY > 0 and EVAL_STEPS > 0:
+  val_sampler = _CachedLiveValSampler(
+      DATA_MIX,
+      over_tok=donor_bundle.over_tok,
+      vocab_size=model_cfg.vocab_size,
+      seq_len=model_cfg.seq_len,
+      seed=train_cfg.seed + 99_991,
+      eval_steps=EVAL_STEPS,
+      num_workers=OVERTOK_WORKERS,
+      max_doc_tokens=MAX_DOC_TOKENS,
+  )
+  _val_mode = "cached_live_shuffled"
+else:
+  val_sampler = None
+  _val_mode = "none"
 
 print(
     f"Active data mode: {ACTIVE_DATA_MODE} | shuffle_buf={WINDOW_SHUFFLE_BUFFER} | "
-    f"max_doc_tok={MAX_DOC_TOKENS} | prefetch={PREFETCH_BATCHES} | val={'enabled' if val_sampler else 'none'}",
+    f"max_doc_tok={MAX_DOC_TOKENS} | prefetch={PREFETCH_BATCHES} | val={_val_mode}",
     flush=True,
 )
 '''
@@ -842,6 +961,11 @@ start_step = int(step)
 last_saved_step = start_step
 last_loss_val: float | None = None
 
+if hasattr(train_sampler, "reset_for_step"):
+  train_sampler.reset_for_step(start_step, n_seqs_per_step=train_cfg.grad_accum_steps * global_batch)
+  if start_step > 0:
+    print(f"[data] Advanced/re-seeded {ACTIVE_DATA_MODE} train_sampler for resumed step {start_step}", flush=True)
+
 if effective_session_minutes is not None and effective_session_minutes <= 0.0:
   print("[session guard] Effective budget is 0.0 min; skipping training loop.", flush=True)
 else:
@@ -870,7 +994,26 @@ else:
       if is_first:
         _t_b1 = time.perf_counter()
         print(f"[train] Waiting for first prefetched batch ({ACTIVE_DATA_MODE})...", flush=True)
-      batch = loader.next_batch(step_i)
+      try:
+        batch = loader.next_batch(
+            step_i, session_t0=session_t0, effective_session_minutes=effective_session_minutes
+        )
+      except _SessionLimitReached as _lim_exc:
+        stopped_by_quota = True
+        cur_step = int(step)
+        print(f"  [session/quota cap] {_lim_exc}", flush=True)
+        if train_cfg.ckpt_dir and cur_step > last_saved_step:
+          saved = save_checkpoint(
+              train_cfg.ckpt_dir, cur_step, params, opt_state, model_cfg=model_cfg,
+              extra_meta={
+                  "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
+                  "loss": last_loss_val, "tokens_seen": cur_step * tokens_per_step,
+              },
+              keep_last_n=train_cfg.keep_last_n_ckpts,
+          )
+          last_saved_step = cur_step
+          print(f"  [session/quota cap] auto-saved -> {saved}", flush=True)
+        break
       if is_first:
         print(
             f"[train] Batch 1 ready in {time.perf_counter() - _t_b1:.1f}s -> compiling XLA train_step...",
