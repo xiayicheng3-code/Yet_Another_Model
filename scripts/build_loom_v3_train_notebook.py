@@ -436,8 +436,11 @@ class _LiveOverTokStreamSamplerV3:
       max_doc_tokens: int = 16_384,
       shuffle_buffer_windows: int = 512,
       stream_seed_offset: int = 0,
+      split_role: str = "all",
+      val_hash_mod: int = 32,
   ) -> None:
     from datasets import load_dataset
+    import zlib
 
     self.data_mix = list(data_mix)
     self.over_tok = over_tok
@@ -449,6 +452,9 @@ class _LiveOverTokStreamSamplerV3:
     self.shuffle_buffer_windows = max(1, int(shuffle_buffer_windows))
     self.base_seed = int(seed)
     self._stream_seed_offset = int(stream_seed_offset)
+    self.split_role = str(split_role)  # "train" | "val" | "all"
+    self.val_hash_mod = max(2, int(val_hash_mod))
+    self._crc32 = zlib.crc32
     self.rng = np.random.default_rng(self.base_seed + self._stream_seed_offset)
 
     w1 = np.array([float(s["weight"]) for s in self.data_mix], dtype=np.float64)
@@ -463,6 +469,10 @@ class _LiveOverTokStreamSamplerV3:
     self._buf_u1: list[int] = []
     self._buf_u2: list[int] = []
     self._win_pool: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+  def _doc_is_val(self, raw_txt: str) -> bool:
+    """Deterministic content hash on the unsliced document prefix so train & val are 100% disjoint."""
+    return (self._crc32(raw_txt[:512].encode("utf-8", "ignore")) % self.val_hash_mod) == 0
 
   def reset_for_step(self, start_step: int, n_seqs_per_step: int = 0) -> None:
     """Re-seed RNG and shard shuffle order on resume so streams do not replay step 1."""
@@ -503,6 +513,11 @@ class _LiveOverTokStreamSamplerV3:
         row = next(self._iters[si])
       txt = row.get(self.data_mix[si].get("text_field", "text"), "")
       if isinstance(txt, str) and txt:
+        # Partition BEFORE char_cap slicing so an entire document stays 100% in train OR 100% in val!
+        if self.split_role == "train" and self._doc_is_val(txt):
+          continue
+        if self.split_role == "val" and not self._doc_is_val(txt):
+          continue
         # Rough character pre-cap (~6 chars/tok) prevents pathological multi-MB single docs from stalling workers
         char_cap = self.max_doc_tokens * 6
         if len(txt) > char_cap:
@@ -575,7 +590,7 @@ class _LiveOverTokStreamSamplerV3:
 
 
 class _CachedLiveValSampler:
-  """Lazily caches a fixed held-out set of shuffled live-stream windows for apples-to-apples val_loss."""
+  """Lazily caches a fixed hash-disjoint held-out validation set (crc32 % 32 == 0) from live streams."""
 
   def __init__(
       self,
@@ -587,6 +602,7 @@ class _CachedLiveValSampler:
       eval_steps: int,
       num_workers: int = 4,
       max_doc_tokens: int = 16_384,
+      val_hash_mod: int = 32,
   ) -> None:
     self._inner = _LiveOverTokStreamSamplerV3(
         data_mix=data_mix,
@@ -599,6 +615,8 @@ class _CachedLiveValSampler:
         max_doc_tokens=max_doc_tokens,
         shuffle_buffer_windows=64,
         stream_seed_offset=99_991,
+        split_role="val",
+        val_hash_mod=val_hash_mod,
     )
     self._eval_steps = max(1, int(eval_steps))
     self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -765,6 +783,13 @@ _stage2_start_step = (
     else None
 )
 
+_use_live_hash_val = bool(
+    ACTIVE_DATA_MODE == "mix"
+    and not (donor_bundle.pretok_dir is not None and donor_bundle.pretok_val is not None)
+    and EVAL_EVERY > 0
+    and EVAL_STEPS > 0
+)
+
 if ACTIVE_DATA_MODE == "pretokenized":
   assert donor_bundle.pretok_dir is not None and donor_bundle.pretok_train is not None
   train_sampler: Any = _PreTokSplitSampler(
@@ -781,6 +806,7 @@ elif ACTIVE_DATA_MODE == "mix":
       stage2_start_step=_stage2_start_step,
       max_doc_tokens=MAX_DOC_TOKENS,
       shuffle_buffer_windows=WINDOW_SHUFFLE_BUFFER,
+      split_role="train" if _use_live_hash_val else "all",
   )
 else:
   train_sampler = _SyntheticLoomSampler(
@@ -792,7 +818,7 @@ if donor_bundle.pretok_dir is not None and donor_bundle.pretok_val is not None:
       donor_bundle.pretok_dir, donor_bundle.pretok_val, model_cfg.seq_len, seed=train_cfg.seed + 999
   )
   _val_mode = "pretokenized"
-elif ACTIVE_DATA_MODE == "mix" and EVAL_EVERY > 0 and EVAL_STEPS > 0:
+elif _use_live_hash_val:
   val_sampler = _CachedLiveValSampler(
       DATA_MIX,
       over_tok=donor_bundle.over_tok,
@@ -803,7 +829,7 @@ elif ACTIVE_DATA_MODE == "mix" and EVAL_EVERY > 0 and EVAL_STEPS > 0:
       num_workers=OVERTOK_WORKERS,
       max_doc_tokens=MAX_DOC_TOKENS,
   )
-  _val_mode = "cached_live_shuffled"
+  _val_mode = "cached_live_hash_disjoint(1/32)"
 else:
   val_sampler = None
   _val_mode = "none"
