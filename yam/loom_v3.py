@@ -109,6 +109,11 @@ class LoomYAMv3Config:
   # Trunk Q, K_loc, and Trunk global KV groups (g0, g1) ALWAYS share matched partial RoPE
   # because Trunk SWA & Global GQA share Q in Joint-Softmax. Only YOCO Coda (g2) can toggle NoPE.
   coda_rope: bool = True
+  # Attention Exclusive Self-Attention mode:
+  #   - "none"     : disabled
+  #   - "xsa"      : vanilla XSA (y - <y, v_hat> v_hat, arXiv:2603.09078)
+  #   - "xsa_relu" : one-sided ReLU XSA+ (y - relu(<y, v_hat>) v_hat, strips positive self-copy while preserving -v wipe-out)
+  attn_xsa_mode: Literal["none", "xsa", "xsa_relu"] = "xsa_relu"
   kv_conv_kernel: int = 4
   kv_hop_gamma: float = 1.0
 
@@ -139,6 +144,8 @@ class LoomYAMv3Config:
       raise ValueError(f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})")
     if self.mamba3_headdim != self.head_dim:
       raise ValueError(f"mamba3_headdim ({self.mamba3_headdim}) must equal head_dim ({self.head_dim})")
+    if self.attn_xsa_mode not in ("none", "xsa", "xsa_relu"):
+      raise ValueError(f"Unknown attn_xsa_mode={self.attn_xsa_mode!r}; expected 'none', 'xsa', or 'xsa_relu'")
     if not self.trunk_block_schedule:
       raise ValueError("trunk_block_schedule must be non-empty")
     for b in self.trunk_block_schedule:
@@ -580,6 +587,7 @@ def loom_v3_arch_signature(model_cfg: LoomYAMv3Config) -> dict[str, Any]:
       "n_kv_heads": int(model_cfg.n_kv_heads),
       "head_dim": int(model_cfg.head_dim),
       "coda_rope": bool(model_cfg.coda_rope),
+      "attn_xsa_mode": str(model_cfg.attn_xsa_mode),
       "kv_conv_kernel": int(model_cfg.kv_conv_kernel),
       "ffn_m_writes": int(model_cfg.ffn_m_writes),
       "use_external_engram": bool(model_cfg.use_external_engram),
@@ -605,6 +613,37 @@ def _m_frobenius_rms_norm(m_stream: jax.Array, eps: float = 1e-6) -> jax.Array:
   m_f32 = m_stream.astype(jnp.float32)
   inv = jax.lax.rsqrt(jnp.mean(jnp.square(m_f32), axis=(-2, -1), keepdims=True) + eps)
   return m_f32 * inv
+
+
+def _apply_attn_xsa(
+    attn_h: jax.Array,
+    v_self_h: jax.Array,
+    mode: str,
+    eps: float = 1e-6,
+) -> jax.Array:
+  """Apply Exclusive Self-Attention (`'none'`, `'xsa'`, or `'xsa_relu'`) against self-value `v_self_h`.
+
+  Args:
+    attn_h: Attention output `[B, H_q, W, d_h]` (pre-gate, pre-o_bypass).
+    v_self_h: Current token's own value vector `[B, H_kv, W, d_h]` (broadcast across GQA group).
+    mode:
+      - `"none"`: identity.
+      - `"xsa"`: vanilla two-sided XSA (`y - <y, v_hat> v_hat`).
+      - `"xsa_relu"`: one-sided ReLU XSA+ (`y - relu(<y, v_hat>) v_hat`), stripping redundant
+        positive self-echo while preserving negative `-v` cancellation / wipe-out.
+  """
+  if mode == "none":
+    return attn_h
+  bsz, hq, w, dh = attn_h.shape
+  hkv = v_self_h.shape[1]
+  g = hq // hkv
+
+  y_g = attn_h.astype(jnp.float32).reshape(bsz, hkv, g, w, dh)
+  v_f32 = v_self_h.astype(jnp.float32)
+  v_hat = (v_f32 * jax.lax.rsqrt(jnp.sum(jnp.square(v_f32), axis=-1, keepdims=True) + eps))[:, :, None, :, :]
+  dot = jnp.sum(y_g * v_hat, axis=-1, keepdims=True)
+  coeff = jax.nn.relu(dot) if mode == "xsa_relu" else dot
+  return (y_g - coeff * v_hat).reshape(bsz, hq, w, dh).astype(attn_h.dtype)
 
 
 def _depth_scaled_x_update(
@@ -1056,6 +1095,7 @@ def _apply_trunk_block_v3(
       q_h, k_loc_prev, v_loc_prev, k_loc_h, v_loc_h, k_glob_g, v_glob_g,
       doc_ids_c, prev_loc_doc, doc_glob_buf, chunk_idx, core_params["attn_sink"], cfg
   )
+  attn_h = _apply_attn_xsa(attn_h, v_loc_h, cfg.attn_xsa_mode, eps)
   attn_t = jnp.swapaxes(attn_h, 1, 2)
   g_sig = jax.nn.sigmoid(gate_logits.astype(jnp.float32))[..., None]
   o_heads = (attn_t.astype(jnp.float32) * g_sig + o_bypass.astype(jnp.float32)).astype(dtype)
@@ -1278,6 +1318,8 @@ class YOCOCodaAttentionLayerV3(nn.Module):
     attn_sink = self.param("attn_sink", nn.initializers.zeros, (hq,), jnp.float32)
     sink_scale = jax.nn.sigmoid(lse_f32 - attn_sink.reshape(hkv, g)[None, :, :, None])
     out_h = jnp.where(has_any[..., None], out_f32 * sink_scale[..., None], 0.0).reshape(bsz, hq, w, dh)
+    v_self_h = jax.lax.dynamic_slice(v_glob, (0, 0, q_global_pos[0], 0), (bsz, hkv, w, dh))
+    out_h = _apply_attn_xsa(out_h, v_self_h, cfg.attn_xsa_mode, eps)
     attn_t = jnp.swapaxes(out_h, 1, 2)
 
     gate_logits = nn.Dense(hq, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_gate")(x_n)

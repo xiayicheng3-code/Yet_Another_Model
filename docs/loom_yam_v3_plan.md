@@ -220,4 +220,12 @@ $$\text{Bytes/tok (BF16)} = 2\,d\,B_{\text{tot}} + 4\,\frac{L\,H_{\text{kv}}}{G}
 - **When $L \cdot H_{\text{kv}} \ll d$ (Loom-YAM v3: `18 × 1 = 18` vs. `d_h = 256`):** Dynamic `a_k, a_v` is tiny (`<10%` of the cache), so TPA remains memory-efficient.
 - **Required v3 iso-KV-byte ablation:** Before locking in v3's global KV mechanism, compare **Unified TPA-KV** vs. **2-group TPA-KV** vs. **native `H_kv = 1` MQA + YOCO/CLA cross-layer sharing** (with optional static MLA-absorbable per-layer `W_Q` adaptation) at **exact equal KV bytes/token** on `bpb_ge_128`, `bpb_far`, and TPU v6e decode tok/s.
 
+---
 
+## 10. Locked Loom-YAM v3 Toy-Scale Decisions (`yam/loom_v3.py`)
+
+- **Attention Exclusive Self-Attention (`attn_xsa_mode`):** Supports all three modes (`"none"`, `"xsa"`, `"xsa_relu"`) on both Trunk Loom-Attn (against `v_loc`) and YOCO Coda (against token $t$'s own `g2` value in `v_glob`), **defaulting to `"xsa_relu"`** in Loom-YAM v3:
+  $$y_t^{\text{XSA+}} = y_t - \operatorname{ReLU}(\langle y_t, \hat{v}_t \rangle)\,\hat{v}_t$$
+  Because attention weights $\alpha_{t,s} \ge 0$, the sign of $\langle y_t, \hat{v}_t \rangle$ is strictly basis-invariant under any orthogonal transform or sign flip of $W_V / W_O$. One-sided `"xsa_relu"` strips redundant positive self-echo (already carried by `o_bypass`) while preserving negative $-v_t$ cancellation / wipe-out across `K = 4` looped passes, at zero extra parameters and zero KV cost.
+- **3-Group Shared Global GQA & Matched RoPE:** `4:1` GQA (`N_HEADS = 8`, `N_KV_HEADS = 2`, `3.00 KiB/tok` BF16 / `1.50 KiB/tok` FP8 across `g0, g1, g2`, zero TPA). Trunk `Q`, `K_loc`, `g0`, and `g1` are always RoPE-matched (`25%` partial RoPE / `75%` NoPE); only YOCO Coda (`g2` + Coda `Q`) toggles via `coda_rope` (default `True`).
+- **FFN Orthogonalization (`XSA+` on FFN):** Deferred until after training and probing Toy Run 1.

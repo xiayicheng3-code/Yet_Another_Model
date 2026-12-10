@@ -25,6 +25,35 @@ def test_v3_doc_ids_and_positions():
   np.testing.assert_array_equal(np.array(doc_pos[0]), [0, 1, 2, 0, 1, 2, 3, 0])
 
 
+def test_v3_attn_xsa_modes():
+  from yam.loom_v3 import _apply_attn_xsa
+
+  # 4:1 GQA: H_q=4, H_kv=1, W=3, d_h=4
+  # Token 0: positive self-echo (+2*v_hat + u_perp)
+  # Token 1: negative wipe-out (-2*v_hat + u_perp)
+  # Token 2: zero self-value vector (NaN safety check)
+  v_self = jnp.array([[[[3.0, 0.0, 0.0, 0.0], [0.0, 5.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]]])
+  y = jnp.broadcast_to(
+      jnp.array([[[[2.0, 1.5, -0.5, 0.0], [1.0, -2.0, 0.5, 0.0], [0.7, -0.3, 0.2, 0.1]]]]),
+      (1, 4, 3, 4),
+  )
+
+  y_none = _apply_attn_xsa(y, v_self, "none")
+  y_xsa = _apply_attn_xsa(y, v_self, "xsa")
+  y_relu = _apply_attn_xsa(y, v_self, "xsa_relu")
+
+  np.testing.assert_allclose(np.array(y_none), np.array(y), atol=1e-6)
+  # Token 0 (positive echo): both xsa and xsa_relu strip the +2.0 component along e_0!
+  np.testing.assert_allclose(np.array(y_xsa[0, :, 0]), np.broadcast_to([0.0, 1.5, -0.5, 0.0], (4, 4)), atol=1e-5)
+  np.testing.assert_allclose(np.array(y_relu[0, :, 0]), np.broadcast_to([0.0, 1.5, -0.5, 0.0], (4, 4)), atol=1e-5)
+  # Token 1 (negative wipe-out): vanilla xsa kills -2.0 along e_1, while xsa_relu preserves it!
+  np.testing.assert_allclose(np.array(y_xsa[0, :, 1]), np.broadcast_to([1.0, 0.0, 0.5, 0.0], (4, 4)), atol=1e-5)
+  np.testing.assert_allclose(np.array(y_relu[0, :, 1]), np.broadcast_to([1.0, -2.0, 0.5, 0.0], (4, 4)), atol=1e-5)
+  # Token 2 (zero v_self): strictly finite & untouched
+  assert jnp.all(jnp.isfinite(y_xsa)) and jnp.all(jnp.isfinite(y_relu))
+  np.testing.assert_allclose(np.array(y_relu[0, :, 2]), np.array(y[0, :, 2]), atol=1e-5)
+
+
 def test_v3_forward_and_custom_vjp_gradient_parity():
   # Use K=2 loop schedule (7 exec trunk blocks + 4 YOCO Coda) for fast CPU XLA compile
   cfg = LoomYAMv3Config.tiny_test(

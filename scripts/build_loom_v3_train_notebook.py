@@ -105,6 +105,7 @@ HEAD_DIM = 128
 ROPE_FRACTION = 0.25
 ROPE_THETA = 10_000.0
 CODA_ROPE = True                # Trunk SWA & g0/g1 ALWAYS match 25% partial RoPE; toggle False for NoPE on YOCO Coda (g2) only
+ATTN_XSA_MODE = "xsa_relu"      # "none" | "xsa" (vanilla XSA) | "xsa_relu" (one-sided ReLU XSA+ preserving -v wipe-out)
 KV_CONV_KERNEL = 4
 KV_HOP_GAMMA = 1.0
 
@@ -319,6 +320,7 @@ model_cfg = LoomYAMv3Config(
     rope_fraction=ROPE_FRACTION,
     rope_theta=ROPE_THETA,
     coda_rope=CODA_ROPE,
+    attn_xsa_mode=ATTN_XSA_MODE,
     kv_conv_kernel=KV_CONV_KERNEL,
     kv_hop_gamma=KV_HOP_GAMMA,
     ffn_m_writes=FFN_M_WRITES,
@@ -372,7 +374,7 @@ print(
 print(
     f"  Global GQA KV   : {model_cfg.n_global_kv_groups} groups x H_kv={model_cfg.n_kv_heads} x d={model_cfg.head_dim} "
     f"-> {model_cfg.global_kv_bytes_per_token_bf16 / 1024:.2f} KiB/tok BF16 ({model_cfg.global_kv_bytes_per_token_bf16 / 2048:.2f} KiB/tok FP8) | "
-    f"chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks)"
+    f"chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks) | xsa={model_cfg.attn_xsa_mode} | coda_rope={model_cfg.coda_rope}"
 )
 print(
     f"  Vocab: {model_cfg.vocab_size:,d} (tie={model_cfg.tie_embeddings}) | "
