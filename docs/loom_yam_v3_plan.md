@@ -112,9 +112,9 @@ Moving to **`CHUNK_SIZE = 256` (`M = 8`)** on v6e (32 GiB HBM):
 
 ## 5. Additional v3 Profiling & Probe-Driven Ablation Backlog
 
-- **Per-pass `static_ports` (or per-pass port bias) on looped blocks:** The `step_006000` probe showed `slot_cos = +0.904..+0.939` between Pass 1 and Pass 2 because both passes share identical `static_ports` (`dyn/stat ≈ 0.77–0.88`). Adding tiny per-pass `static_ports` (`<0.05%` params) lets Pass 1 and Pass 2 write into distinct `M` registers.
+- **Per-pass `static_ports` + pre-`MRead` RMSNorm on looped blocks:** The `step_006000` probe showed `slot_cos = +0.904..+0.939` between Pass 1 and Pass 2 with weak dynamic routing (`dyn/stat ≈ 0.77–0.88`, vs. **`2.91–3.69`** in healthy 2.8B LoomPythia). Normalizing `M` before `MRead` (matching LoomPythia's `_m_shift_and_norm`) and adding tiny per-pass `static_ports` (`<0.05%` params, initialized **identically** or with a zero-initialized Pass-2 delta per MiMiMo's from-scratch coupling rule in Section 9) lets Pass 1 and Pass 2 address distinct `M` registers without breaking shared-weight regularization.
 - **Exact LSE attention sink (from Quark):** Multiply attention output by `sigmoid(lse - sink)` (1 learned scalar per head, zero kernel changes) — exact zero-value softmax sink giving every head a clean "no-op / absorb excess mass" outlet across looped passes.
-- **Selective one-sided `XSA+` on `x` (and looped FFN updates):** The `step_006000` probe showed `M` is already orthogonal across adjacent layers (`cos_adj(M) = +0.0015`), while `x` has moderate Step-style redundancy (`cos_adj(x) = +0.2542`, peaking at `+0.30..+0.55` in `L00–L05` and Coda) and looped FFNs show `cos = +0.35..+0.63`. Test `XSA+` (`softplus` before dot product so negative components aren't stripped) selectively on `x` rather than blindly on `M`.
+- **Selective one-sided `XSA+` on `x` (and looped FFN updates):** The `step_006000` probe showed `M` is already orthogonal across adjacent layers (`cos_adj(M) = +0.0015`, though note this masks opposite-sign `Mamba→Attn0` negative vs. `Attn0→Attn1` positive transitions), while `x` has moderate Step-style redundancy (`cos_adj(x) = +0.2542`, peaking at `+0.30..+0.55` in `L00–L05` and Coda) and looped FFNs show `cos = +0.35..+0.63`. Test `XSA+` (`softplus` before dot product so negative components aren't stripped) selectively on `x` rather than blindly on `M`.
 - **Tiny-kernel profiling on v6e:** Verify XLA fusion of `loom_mread` / `loom_mwrite` and check whether small output projections (`w_dyn_gate`, `w_gate`) should be fused into adjacent GEMMs.
 - **Global attention kernel:** Check whether Pallas `splash_attention` (once on fresh GCP v6e `libtpu`) or dynamic prefix-length chunking eliminates wasted compute on zero-masked future slots of `k_glob_buf`.
 - **Competitive / matrix-conditioned routing (optional ablation):** Evaluate whether adding lightweight competitive routing across `M` slots or `M`-conditioned gating improves over purely `x`-conditioned `LoomPortGenerator`.
@@ -166,4 +166,58 @@ Derive `doc_ids [B, T]` (`int32`) from `<EOS>` boundaries (`is_new_doc = shift_r
   2. Only evaluate sparse attention in a future `64k+` extension stage, comparing:
      - **Tied indexer** (cleaner in Loom-YAM if `N_KV_HEADS = 1` MQA, since all Q heads already share head-0 keys — reducing cross-group mismatch, optionally paired with a lightweight KL recall loss during adaptation), vs.
      - **DSA-style co-trained low-rank indexer with KL distillation** (higher implementation complexity, but directly supervises recall across all heads).
+
+---
+
+## 8. Causal Depth & "Hub Blackboard" Findings (LoomPythia-2.8B Base vs. Splice vs. Loom-YAM v2)
+
+Controlled split-stream causal parallelization (`par_x`, `par_M`, `par_both`, `swap`) and unified Step-5 geometry probes (`0.0` baseline parity error, `2.9e-4` MRead closure error) across **`Caiyun-AI/LoomPythia-2.8B` (Base Full-MHA)**, **`YichengXia/LoomPythia-2.8B-Splice` (Chunk-128 TPA 4:1 GQA)**, and **Loom-YAM v2 (`96.3M`, `step_006000`)** settled how Loom architectures actually use depth:
+
+| Metric (`T = 1024`, 4 held-out domains) | **Base Full-MHA (32L)** | **Splice 4:1 GQA (32L)** | **Loom-YAM v2 (18L)** |
+|---|---:|---:|---:|
+| **Baseline Macro BPB** (`>=128`) | `0.5793` (`0.5536`) | `0.5583` (`0.5403`) | `0.7693` |
+| **Write-slot `slot_erank`** (`slot_cos`) | `1.46 / 31` (`0.925`) | `1.45 / 31` (`0.925`) | `2.20 / 18` (`0.820`) |
+| **Content `erank(dM)` / `erank(dx)`** | `30.5 / 31` / `25.5 / 32` | `30.4 / 31` / `25.9 / 32` | orthogonal / full |
+| **`dyn / stat` port ratio** | **`2.91 – 3.69`** | **`2.85 – 3.43`** | **`0.77 – 0.88`** |
+| **Early pair (`L00\|\|L01` / `B0 Mamba\|\|A0`) ΔBPB** | `+0.4706` | `+0.2811` | `+0.0743` |
+| **Middle trunk adjacent pairs (`L14–L27` / trunk `A0\|\|A1`)** | **`+0.0010 .. +0.0031`** | **`+0.0008 .. +0.0024`** | **`+0.0021 .. +0.0035`** |
+| **Final Coda pair (`L30\|\|L31` / `L16\|\|L17`) ΔBPB** | **`+0.0261`** | **`+0.0315`** | **`+0.0825`** |
+| **`all_par_x` vs. `all_par_M` ΔBPB** | `+0.7331` vs. `+0.1272` (`5.8×`) | `+0.6310` vs. `+0.0884` (`7.1×`) | `3.25×` stronger on `x` |
+| **Coda share of `x_final`** (last layer) | **`31.0%`** (`L31 = 11.0%`) | **`27.1%`** (`L31 = 8.9%`) | **`76.5%`** (`L17 = 46.3%`) |
+
+### Key Mechanistic Insights
+1. **U-shaped seriality & `slot_erank ≈ 1.5` are inherent to LoomFormer, NOT a TPA artifact:** Base Full-MHA and Splice 4:1 GQA are virtually identical across all 32 layers (`slot_erank = 1.46` vs. `1.45`, and 14 consecutive mid/upper layers `L14–L27` cost only `+0.001–0.003` BPB when pairwise-parallelized).
+2. **`M` functions as a "Hub Blackboard," not a 1-hop baton:**
+   - Early layers (`L00–L13`) run a tight serial pipeline (`lag-1 MRead = 39.7%`, `early_par_x = +0.630`) to populate hub features peaking at **`L11–L13` and `L17–L18`**.
+   - Middle/upper layers (`L14–L27`) read in parallel from those `L11–L18` hubs (`L22`/`L26` lag-1 drops to `4.8%–6.2%`, while `L12/L13/L17/L18` remain top sources) and write mutually orthogonal updates (`erank(dM) = 30.5/31`). Across pairs `1..14`, `corr(pair ΔBPB, lag-1 MRead) = +0.983`.
+   - Coda (`L28–L31`) pivots back to serial logit readout (`L31` lag-1 jumps to `19.2%`, `late_swap = +0.236`).
+3. **`TPA_GlobalKV_Writer` independently concentrates on the mid-trunk hubs:** Splice's global KV writer draws **`67.4%`** of its signal from `L10–L21` (`L12 = 14.5% @ 2.28×`, `L18 = 13.3% @ 1.93×`), `18.9%` from `L00–L09` (`2.36×` selectivity), and actively suppresses `L22–L27` (`13.1%` from `31.2%` of `M_trunk` = **`0.42×`**).
+4. **The two real health gaps in Loom-YAM v2 vs. 2.8B LoomPythia:**
+   - **Residual overwrite (`76.5%` vs. `31.0%` Coda `x_final` share):** Fixed by **Depth-Scaled Sandwich Norm (Section 2)**.
+   - **4× weaker dynamic routing (`dyn/stat = 0.77–0.88` vs. `2.91–3.69`):** Fixed by **pre-`MRead` RMSNorm** + **per-pass `static_ports` (Section 5)**.
+5. **Trunk block layout ablation for v3:** Since `Mamba → Attn` is strongly serial (`2.0×–13.5×` harder to parallelize in Loom-YAM v2) while `Attn0 → Attn1` in mid-trunk behaves as parallel blackboard readers/writers, ablate:
+   - **`1 Mamba : 1 Attn`** in the looped trunk (spending depth on genuine seriality while keeping Coda deeper for readout), vs.
+   - **Explicit parallel `Attn0 || Attn1`** (or wider single `Attn`) in mid-trunk blocks.
+
+---
+
+## 9. Looped Scaling & Global KV Architecture Rules (MiMiMo & Grouped TPA vs. GQA+CLA)
+
+### Looped Scaling Rules (from MiMiMo `arXiv:2612.13385` & Universal YOCO `arXiv:2604.01220`)
+1. **Whole-block Cycle loop `(0, 1, 2, 1, 2)` strictly beats Layer loop (`1, 1, 2, 2`):** Validated across SFT, continued pretraining, and from-scratch at up to 708.9B scale (`22.7%` vs. `38.9%` DeepSWE).
+2. **Loop the trunk (self-decoder) upstream of global KV write; keep Coda (cross-decoder) unlooped:**
+   - Looping *before* global KV generation writes Pass-2 refined representations into the global KV cache for all future tokens, while keeping global KV size constant.
+   - Looping the cross-decoder/Coda gives diminishing returns (Universal YOCO Table 5), doubles bandwidth-bound global KV reads, and mixes latent refinement with final logit readout (`L16→L17` / `L30→L31`).
+3. **From-scratch vs. pretrained-retrofit weight-untying rule:**
+   - **Pretrained retrofit (e.g. looping `LoomPythia-2.8B`):** MiMiMo's **expert-tied loop** (`+0.74%` params — tie heavy FFNs/experts, untie Pass-2 attention + routers + norms + residual-mixing initialized from the same pretrained layer) matches `+38%`-param Depth Upcycling.
+   - **From-scratch pretraining (Loom-YAM v3):** Full-shared **Model Loop** beat expert-tied by `-0.016` val loss because independent random inits weaken structural regularization. Therefore, in from-scratch v3, **keep all heavy matmuls (Mamba, Attn, FFN) tied** and untie **only lightweight routing/norm knobs (`<0.1%` params)** — execution-indexed Sandwich Norms (`1/√n`) and per-pass `static_ports` initialized identically (or zero-delta) so Pass 1 and Pass 2 start coupled.
+4. **Structural self-regularization on repeated high-quality data:** MiMiMo shows weight-tied looping prevents memorization under multi-epoch training (`+0.014` higher train loss yet `-0.072` / `11%` lower val loss on 8-epoch data, while unshared depth overfits badly). This pairs directly with our cherry-picked long-context Stage-2 datasets (Section 6), allowing safe multi-epoch training on scarce high-quality sources.
+
+### Global KV-Cache Byte Law: Dynamic TPA vs. Grouped TPA vs. Native GQA + CLA
+For a rank-$R$ factorized KV cache across $L$ layers with $H_{\text{kv}}$ KV groups, $G$ layer groups (total basis $B_{\text{tot}} = G \cdot R$), and head width $d = d_{qk} + d_v$:
+$$\text{Bytes/tok (BF16)} = 2\,d\,B_{\text{tot}} + 4\,\frac{L\,H_{\text{kv}}}{G}\,B_{\text{tot}}$$
+- **When $L \cdot H_{\text{kv}} \gg d$ (LoomPythia-Splice: `32 × 8 = 256` vs. `d_avg = 90`):** Dynamic mixing coefficients `(a_k, a_v)` consume **`74.0%`** (`16.4 / 22.1 KB/tok`) of the `factors` cache. Splitting into $G = 2$ groups (`R = 12`, e.g., mid-trunk + end-trunk) gives `1.5×` more basis vectors (`24` vs. `16`) at *lower* cache (`20.9 KB/tok`) and `25%` less decode work; and at $R = H_{\text{kv}}$, setting `a = I` collapses cleanly into **plain GQA + Cross-Layer Attention (CLA)** (`4`-block CLA = `11.5 KB/tok` / `32×`; `8`-block CLA = `23.0 KB/tok` / `16×` with `4×` more basis vectors and 100% native FlashAttention/SDPA).
+- **When $L \cdot H_{\text{kv}} \ll d$ (Loom-YAM v3: `18 × 1 = 18` vs. `d_h = 256`):** Dynamic `a_k, a_v` is tiny (`<10%` of the cache), so TPA remains memory-efficient.
+- **Required v3 iso-KV-byte ablation:** Before locking in v3's global KV mechanism, compare **Unified TPA-KV** vs. **2-group TPA-KV** vs. **native `H_kv = 1` MQA + YOCO/CLA cross-layer sharing** (with optional static MLA-absorbable per-layer `W_Q` adaptation) at **exact equal KV bytes/token** on `bpb_ge_128`, `bpb_far`, and TPU v6e decode tok/s.
+
 
