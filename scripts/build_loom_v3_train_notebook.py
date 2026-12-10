@@ -8,7 +8,7 @@ Architecture (default `small_100m` Kaggle TPU v5e-8 toy run):
   - Per-Pass Control Matrix (`loom_ctrl_rank = 128`, 1x v5e MXU tile) + Execution-Indexed
     Depth-Scaled Sandwich Norms (`FP32` `x` & `M` streams), initialized coupled to Pass 0
     per MiMiMo (`arXiv:2612.13385`).
-  - 3-Group Shared Global GQA (`H_kv = 4`, zero TPA!):
+  - 3-Group Shared Global GQA (`H_kv = 2`, 4:1 GQA -> `3.0 KiB/tok` BF16, zero TPA!):
       * `g0` (written after Pass 1, `exec_blk=3`) -> read by `B0, B1`
       * `g1` (written after Pass 2 mid-trunk hub, `exec_blk=6`) -> read by `B2, B3`
       * `g2` (written at Trunk exit, `exec_blk=12`) -> read by all 4 YOCO Coda layers (`B4, B5`)
@@ -100,11 +100,11 @@ MAMBA3_CHUNK_SIZE = 32
 MAMBA3_OUTPROJ_NORM = True
 
 N_HEADS = 8
-N_KV_HEADS = 4                  # 2:1 GQA (set 2 for 4:1 GQA -> 3.0 KiB/tok BF16 across all 3 global groups)
+N_KV_HEADS = 2                  # 4:1 GQA -> 3.0 KiB/tok BF16 (1.5 KiB/tok FP8) across all 3 global groups!
 HEAD_DIM = 128
 ROPE_FRACTION = 0.25
 ROPE_THETA = 10_000.0
-GLOBAL_ROPE = True              # Partial RoPE on global GQA keys/queries (set False for global NoPE ablation)
+CODA_ROPE = True                # Trunk SWA & g0/g1 ALWAYS match 25% partial RoPE; toggle False for NoPE on YOCO Coda (g2) only
 KV_CONV_KERNEL = 4
 KV_HOP_GAMMA = 1.0
 
@@ -317,7 +317,7 @@ model_cfg = LoomYAMv3Config(
     head_dim=HEAD_DIM,
     rope_fraction=ROPE_FRACTION,
     rope_theta=ROPE_THETA,
-    global_rope=GLOBAL_ROPE,
+    coda_rope=CODA_ROPE,
     kv_conv_kernel=KV_CONV_KERNEL,
     kv_hop_gamma=KV_HOP_GAMMA,
     ffn_m_writes=FFN_M_WRITES,
@@ -1144,7 +1144,7 @@ def build_loom_v3_train_notebook() -> dict:
           "`TRUNK_BLOCK_SCHEDULE = (0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3)` → **12 physical / 30 effective layers**):\n"
           "1. **2-Layer Serial Trunk Blocks (`1 Mamba-3 + 1 Loom-Attn`) + 4 Pure YOCO Global Cross-Attn Coda Layers:** "
           "Eliminates v2's parallel-collapsed `Attn0 -> Attn1` trunk pairs and enables 100% parallel Coda & prefill early-exit.\n"
-          "2. **3-Group Shared Global GQA (`H_kv = 4`, Zero TPA) + Per-Pass `loom_ctrl_rank = 128`:** "
+          "2. **3-Group Shared Global GQA (`H_kv = 2`, 4:1 GQA -> `3.0 KiB/tok` BF16, Zero TPA) + Per-Pass `loom_ctrl_rank = 128`:** "
           "`g0` (Pass-1 exit) serves `B0, B1`; `g1` (Pass-2 mid-hub) serves `B2, B3`; `g2` (Trunk exit) serves all 4 YOCO Coda layers. "
           "Per-pass routing is coupled to Pass 0 at init per MiMiMo (`arXiv:2612.13385`).\n"
           "3. **Depth-Scaled Sandwich Norm (FP32 `x` & `M`) + Pre-`MRead` RMSNorm + `2*sigmoid` RoPE Scaler + Exact LSE Sink:** "

@@ -100,13 +100,15 @@ class LoomYAMv3Config:
   mamba3_chunk_size: int = 32
   mamba3_outproj_norm: bool = True
 
-  # Attention (2:1 or 4:1 GQA, strictly causal s < t + o_bypass + exact LSE sink)
+  # Attention (4:1 GQA default -> 3.0 KiB/tok BF16 across 3 global groups; strictly causal s < t + o_bypass + LSE sink)
   n_heads: int = 8
-  n_kv_heads: int = 4
+  n_kv_heads: int = 2
   head_dim: int = 128
   rope_fraction: float = 0.25
   rope_theta: float = 10_000.0
-  global_rope: bool = True
+  # Trunk Q, K_loc, and Trunk global KV groups (g0, g1) ALWAYS share matched partial RoPE
+  # because Trunk SWA & Global GQA share Q in Joint-Softmax. Only YOCO Coda (g2) can toggle NoPE.
+  coda_rope: bool = True
   kv_conv_kernel: int = 4
   kv_hop_gamma: float = 1.0
 
@@ -159,6 +161,11 @@ class LoomYAMv3Config:
         raise ValueError(f"trunk_kv_group_of_block[{b}]={g} out of [0, {self.n_global_kv_groups})")
     if not (0 <= self.coda_kv_group < self.n_global_kv_groups):
       raise ValueError(f"coda_kv_group={self.coda_kv_group} out of [0, {self.n_global_kv_groups})")
+    if (not self.coda_rope) and (self.coda_kv_group in self.trunk_kv_group_of_block):
+      raise ValueError(
+          f"coda_rope=False requires coda_kv_group={self.coda_kv_group} not to be shared with Trunk blocks "
+          f"{self.trunk_kv_group_of_block} (Trunk SWA and Global GQA share Q and must share RoPE)"
+      )
     if self.use_external_engram and not (0 <= self.external_engram_after_exec_block < n_eb):
       raise ValueError(
           f"external_engram_after_exec_block={self.external_engram_after_exec_block} out of [0, {n_eb})"
@@ -294,7 +301,7 @@ class LoomYAMv3Config:
         mamba3_mimo_rank=4,
         mamba3_chunk_size=32,
         n_heads=8,
-        n_kv_heads=4,
+        n_kv_heads=2,
         head_dim=128,
         ffn_m_writes=4,
         use_external_engram=True,
@@ -572,7 +579,7 @@ def loom_v3_arch_signature(model_cfg: LoomYAMv3Config) -> dict[str, Any]:
       "n_heads": int(model_cfg.n_heads),
       "n_kv_heads": int(model_cfg.n_kv_heads),
       "head_dim": int(model_cfg.head_dim),
-      "global_rope": bool(model_cfg.global_rope),
+      "coda_rope": bool(model_cfg.coda_rope),
       "kv_conv_kernel": int(model_cfg.kv_conv_kernel),
       "ffn_m_writes": int(model_cfg.ffn_m_writes),
       "use_external_engram": bool(model_cfg.use_external_engram),
@@ -1083,6 +1090,7 @@ class GlobalGQAWriterV3(nn.Module):
       prev_conv_k: jax.Array | None = None,
       prev_conv_v: jax.Array | None = None,
       prev_conv_doc_ids: jax.Array | None = None,
+      apply_rope: jax.Array | bool = True,
   ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     cfg = self.cfg
     bsz, w, _ = x_f32.shape
@@ -1126,11 +1134,11 @@ class GlobalGQAWriterV3(nn.Module):
     )
 
     k_normed = RMSNorm(eps=eps, name="k_glob_norm")(k_raw)
-    if cfg.global_rope:
-      k_normed = apply_partial_rope(k_normed, doc_pos_c, cfg.rope_fraction, cfg.rope_theta)
+    k_rope = apply_partial_rope(k_normed, doc_pos_c, cfg.rope_fraction, cfg.rope_theta)
+    k_out = jnp.where(jnp.asarray(apply_rope, dtype=jnp.bool_), k_rope, k_normed)
 
     # Return [B, H_kv, W, d_h] directly ready for native GQA SDPA!
-    return jnp.swapaxes(k_normed, 1, 2), jnp.swapaxes(v_raw, 1, 2), next_ck, next_cv
+    return jnp.swapaxes(k_out, 1, 2), jnp.swapaxes(v_raw, 1, 2), next_ck, next_cv
 
 
 class ExternalEngramGateV3(nn.Module):
@@ -1252,7 +1260,7 @@ class YOCOCodaAttentionLayerV3(nn.Module):
         hq * dh, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_q_ctrl"
     )(x_n).reshape(bsz, w, hq, dh)
     q = RMSNorm(eps=eps, name="q_norm")(q)
-    if cfg.global_rope:
+    if cfg.coda_rope:
       q = apply_partial_rope(q, doc_pos_c, cfg.rope_fraction, cfg.rope_theta)
 
     # Full causal global YOCO cross-attention (s < t, same doc) over shared g2 cache!
@@ -1373,7 +1381,7 @@ class LoomV3RecurrentTrunkStep(nn.Module):
         GlobalGQAWriterV3,
         variable_axes={"params": 0},
         split_rngs={"params": True},
-        in_axes=(0, 0, None, None, 0, 0, None),
+        in_axes=(0, 0, None, None, 0, 0, None, 0),
         out_axes=(0, 0, 0, 0),
     )(cfg, name="glob_kv_writers")
 
@@ -1495,6 +1503,10 @@ class LoomV3RecurrentTrunkStep(nn.Module):
     )
 
     # Direct 3-Group Global GQA KV write (g0, g1, g2 -> [B, G, H_kv, W, d_h])
+    # Trunk global groups always stay RoPE-matched to Trunk Q/K_loc; only coda_kv_group toggles on coda_rope.
+    apply_rope_g = jnp.array(
+        [(g != cfg.coda_kv_group) or cfg.coda_rope for g in range(n_g)], dtype=jnp.bool_
+    )
     new_k_g, new_v_g, next_gck_g, next_gcv_g = self.glob_kv_vmap(
         x_taps,
         m_taps,
@@ -1503,6 +1515,7 @@ class LoomV3RecurrentTrunkStep(nn.Module):
         jnp.swapaxes(boundary.prev_glob_conv_k, 0, 1),
         jnp.swapaxes(boundary.prev_glob_conv_v, 0, 1),
         prev_conv_doc_ids,
+        apply_rope_g,
     )
     new_k_glob = jnp.swapaxes(new_k_g, 0, 1)  # [B, G, H_kv, W, d_h]
     new_v_glob = jnp.swapaxes(new_v_g, 0, 1)

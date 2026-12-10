@@ -163,9 +163,20 @@ def test_v3_coupled_pass_init_and_small_100m_budget():
   counts = count_v3_parameters(shapes)
   assert cfg100.n_physical_layers == 12
   assert cfg100.n_exec_layers == 30
-  assert cfg100.global_kv_bytes_per_token_bf16 == 6144  # 3 groups x 4 H_kv x 128 x 2 x 2B
+  assert cfg100.global_kv_bytes_per_token_bf16 == 3072  # 3 groups x 2 H_kv x 128 x 2 x 2B
   assert 70_000_000 < counts["total"] < 140_000_000, f"Unexpected small_100m param count: {counts}"
   assert counts["exec_ctrls_per_pass"] / counts["total"] < 0.12
+
+  # 3. Verify coda_rope=False rejects sharing coda_kv_group with Trunk blocks (SWA/Global Q parity)
+  try:
+    LoomYAMv3Config.tiny_test(
+        coda_rope=False,
+        trunk_kv_group_of_block=(0, 0, 1, 2),
+        coda_kv_group=2,
+    )
+    raise AssertionError("Expected ValueError when coda_rope=False shares coda_kv_group with Trunk")
+  except ValueError:
+    pass
 
 
 def test_v3_train_step_and_stream_stability():
