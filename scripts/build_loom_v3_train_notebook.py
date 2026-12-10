@@ -441,7 +441,7 @@ class _LiveOverTokStreamSamplerV3:
       split_role: str = "all",
       val_hash_mod: int = 32,
   ) -> None:
-    from datasets import load_dataset
+    import datasets as _hf_datasets
     import zlib
 
     self.data_mix = list(data_mix)
@@ -464,7 +464,10 @@ class _LiveOverTokStreamSamplerV3:
     self.p1 = w1 / w1.sum()
     self.p2 = w2 / w2.sum()
 
-    self._load_dataset = load_dataset
+    self._load_dataset = _hf_datasets.load_dataset
+    self._Features = getattr(_hf_datasets, "Features", None)
+    self._Value = getattr(_hf_datasets, "Value", None)
+    self._direct_parquet: list[bool] = [False] * len(self.data_mix)
     self._iters: list[Any] | None = None  # Opened lazily after resume step is resolved
     self._buf_s: list[int] = []
     self._buf_u0: list[int] = []
@@ -485,21 +488,63 @@ class _LiveOverTokStreamSamplerV3:
     self._buf_s.clear(); self._buf_u0.clear(); self._buf_u1.clear(); self._buf_u2.clear()
     self._win_pool.clear()
 
-  def _open_src(self, spec: dict[str, Any], src_idx: int):
-    ds = self._load_dataset(
-        spec["repo"],
-        spec.get("config"),
-        split=spec.get("split", "train"),
-        streaming=True,
-        token=HF_TOKEN,
+  def _open_src(self, spec: dict[str, Any], src_idx: int, force_direct_parquet: bool = False):
+    repo = spec["repo"]
+    cfg_name = spec.get("config")
+    split = spec.get("split", "train")
+    tf = spec.get("text_field", "text")
+    only_text_feats = (
+        self._Features({tf: self._Value("string")})
+        if (self._Features is not None and self._Value is not None)
+        else None
     )
+
+    if force_direct_parquet:
+      # Bypass stale dataset-card YAML completely by reading hub parquet shards directly!
+      pat = f"hf://datasets/{repo}/{cfg_name}/**/*.parquet" if cfg_name else f"hf://datasets/{repo}/**/*.parquet"
+      ds = self._load_dataset(
+          "parquet",
+          data_files=pat,
+          split="train",
+          streaming=True,
+          token=HF_TOKEN,
+          columns=[tf],
+          features=only_text_feats,
+      )
+    else:
+      try:
+        # Project ONLY text_field: avoids stale-YAML metadata CastErrors & cuts HTTP bandwidth!
+        extra_kw: dict[str, Any] = {"columns": [tf]}
+        if only_text_feats is not None:
+          extra_kw["features"] = only_text_feats
+        ds = self._load_dataset(
+            repo,
+            cfg_name,
+            split=split,
+            streaming=True,
+            token=HF_TOKEN,
+            **extra_kw,
+        )
+      except (TypeError, ValueError):
+        # Non-parquet builders (e.g. JSONL) may not accept columns=/features=; fall back cleanly.
+        ds = self._load_dataset(
+            repo,
+            cfg_name,
+            split=split,
+            streaming=True,
+            token=HF_TOKEN,
+        )
+
     if self._stream_seed_offset != 0:
       ds = ds.shuffle(seed=self.base_seed + self._stream_seed_offset + src_idx * 97, buffer_size=1024)
     return iter(ds)
 
   def _ensure_iters(self) -> None:
     if self._iters is None:
-      self._iters = [self._open_src(s, i) for i, s in enumerate(self.data_mix)]
+      self._iters = [
+          self._open_src(s, i, force_direct_parquet=self._direct_parquet[i])
+          for i, s in enumerate(self.data_mix)
+      ]
 
   def _next_texts(self, n_docs: int, step: int) -> list[str]:
     self._ensure_iters()
@@ -511,8 +556,21 @@ class _LiveOverTokStreamSamplerV3:
       try:
         row = next(self._iters[si])
       except StopIteration:
-        self._iters[si] = self._open_src(self.data_mix[si], si)
+        self._iters[si] = self._open_src(
+            self.data_mix[si], si, force_direct_parquet=self._direct_parquet[si]
+        )
         row = next(self._iters[si])
+      except Exception as exc:
+        if "CastError" in type(exc).__name__ and not self._direct_parquet[si]:
+          print(
+              f"[data] Schema CastError on {self.data_mix[si]['repo']}; switching to direct parquet streaming.",
+              flush=True,
+          )
+          self._direct_parquet[si] = True
+          self._iters[si] = self._open_src(self.data_mix[si], si, force_direct_parquet=True)
+          row = next(self._iters[si])
+        else:
+          raise
       txt = row.get(self.data_mix[si].get("text_field", "text"), "")
       if isinstance(txt, str) and txt:
         # Partition BEFORE char_cap slicing so an entire document stays 100% in train OR 100% in val!
