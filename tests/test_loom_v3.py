@@ -1,0 +1,198 @@
+"""Unit & invariant tests for Loom-YAM v3 (`yam/loom_v3.py`)."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from yam.config import TrainConfig
+from yam.loom_v3 import (
+    LoomYAMv3Config,
+    LoomYAMv3Model,
+    count_v3_parameters,
+    create_v3_train_state,
+    init_coupled_v3_params,
+    make_doc_ids_and_positions,
+    make_v3_train_step,
+)
+
+
+def test_v3_doc_ids_and_positions():
+  ids = jnp.array([[5, 6, 0, 7, 8, 9, 0, 10]], dtype=jnp.int32)
+  doc_ids, doc_pos = make_doc_ids_and_positions(ids, eos_token_id=0)
+  np.testing.assert_array_equal(np.array(doc_ids[0]), [0, 0, 0, 1, 1, 1, 1, 2])
+  np.testing.assert_array_equal(np.array(doc_pos[0]), [0, 1, 2, 0, 1, 2, 3, 0])
+
+
+def test_v3_forward_and_custom_vjp_gradient_parity():
+  # Use K=2 loop schedule (7 exec trunk blocks + 4 YOCO Coda) for fast CPU XLA compile
+  cfg = LoomYAMv3Config.tiny_test(
+      eos_token_id=0,
+      donor_embed_dim=32,
+      trunk_block_schedule=(0, 1, 2, 3, 1, 2, 3),
+      kv_write_after_exec_blocks=(3, 5, 6),
+  )
+  model = LoomYAMv3Model(cfg)
+  rng = jax.random.PRNGKey(7)
+  bsz = 2
+  ids = jax.random.randint(rng, (bsz, cfg.seq_len), 1, cfg.vocab_size, dtype=jnp.int32)
+  # Inject an <EOS> boundary across chunks to test doc-isolated custom VJP!
+  ids = ids.at[0, 10].set(0).at[1, 19].set(0)
+  targets = jax.random.randint(jax.random.PRNGKey(8), (bsz, cfg.seq_len), 0, cfg.vocab_size, dtype=jnp.int32)
+  e23 = jax.random.normal(jax.random.PRNGKey(9), (bsz, cfg.seq_len, cfg.external_engram_dim_23))
+  e2 = jax.random.normal(jax.random.PRNGKey(10), (bsz, cfg.seq_len, cfg.external_engram_dim_2))
+  donor = jax.random.normal(jax.random.PRNGKey(11), (bsz, cfg.seq_len, cfg.donor_embed_dim))
+
+  params = model.init(
+      jax.random.PRNGKey(0), ids, engram_23=e23, engram_2=e2, donor_embed=donor
+  )["params"]
+  params = init_coupled_v3_params(params, cfg)
+
+  @jax.jit
+  def _vg_cvjp(p):
+    return jax.value_and_grad(
+        lambda q: model.apply(
+            {"params": q}, ids, targets=targets, engram_23=e23, engram_2=e2,
+            donor_embed=donor, use_custom_vjp=True,
+        )
+    )(p)
+
+  @jax.jit
+  def _vg_ref(p):
+    return jax.value_and_grad(
+        lambda q: model.apply(
+            {"params": q}, ids, targets=targets, engram_23=e23, engram_2=e2,
+            donor_embed=donor, use_custom_vjp=False,
+        )
+    )(p)
+
+  loss_cvjp, grads_cvjp = _vg_cvjp(params)
+  loss_ref, grads_ref = _vg_ref(params)
+
+  assert jnp.isfinite(loss_cvjp)
+  np.testing.assert_allclose(float(loss_cvjp), float(loss_ref), rtol=1e-5, atol=1e-5)
+
+  max_abs = 0.0
+  for g1, g2 in zip(jax.tree.leaves(grads_cvjp), jax.tree.leaves(grads_ref)):
+    assert jnp.all(jnp.isfinite(g1)), "Non-finite gradient in custom VJP!"
+    max_abs = max(max_abs, float(jnp.max(jnp.abs(g1 - g2))))
+  assert max_abs < 1e-4, f"Custom VJP vs autodiff grad mismatch: max_abs={max_abs}"
+
+
+def test_v3_exact_document_boundary_isolation():
+  """Corrupting Document 0 must produce ZERO change in Document 1 logits across chunks (K=4!)."""
+  cfg = LoomYAMv3Config.tiny_test(eos_token_id=0, donor_embed_dim=32)
+  model = LoomYAMv3Model(cfg)
+  # Pack [doc_0 (10 tok), EOS (pos 10), doc_1 (21 tok spanning chunks 1, 2, 3)]
+  doc_b = jax.random.randint(jax.random.PRNGKey(101), (1, 21), 1, cfg.vocab_size, dtype=jnp.int32)
+  doc_a1 = jax.random.randint(jax.random.PRNGKey(102), (1, 10), 1, cfg.vocab_size, dtype=jnp.int32)
+  doc_a2 = jax.random.randint(jax.random.PRNGKey(103), (1, 10), 1, cfg.vocab_size, dtype=jnp.int32)
+  eos = jnp.zeros((1, 1), dtype=jnp.int32)
+  ids1 = jnp.concatenate([doc_a1, eos, doc_b], axis=1)
+  ids2 = jnp.concatenate([doc_a2, eos, doc_b], axis=1)
+
+  e23_b = jax.random.normal(jax.random.PRNGKey(104), (1, 21, cfg.external_engram_dim_23))
+  e2_b = jax.random.normal(jax.random.PRNGKey(105), (1, 21, cfg.external_engram_dim_2))
+  don_b = jax.random.normal(jax.random.PRNGKey(106), (1, 21, cfg.donor_embed_dim))
+  e23_1 = jnp.concatenate([jax.random.normal(jax.random.PRNGKey(107), (1, 11, cfg.external_engram_dim_23)), e23_b], axis=1)
+  e23_2 = jnp.concatenate([jax.random.normal(jax.random.PRNGKey(108), (1, 11, cfg.external_engram_dim_23)), e23_b], axis=1)
+  e2_1 = jnp.concatenate([jax.random.normal(jax.random.PRNGKey(109), (1, 11, cfg.external_engram_dim_2)), e2_b], axis=1)
+  e2_2 = jnp.concatenate([jax.random.normal(jax.random.PRNGKey(110), (1, 11, cfg.external_engram_dim_2)), e2_b], axis=1)
+  don_1 = jnp.concatenate([jax.random.normal(jax.random.PRNGKey(111), (1, 11, cfg.donor_embed_dim)), don_b], axis=1)
+  don_2 = jnp.concatenate([jax.random.normal(jax.random.PRNGKey(112), (1, 11, cfg.donor_embed_dim)), don_b], axis=1)
+
+  params = model.init(
+      jax.random.PRNGKey(0), ids1, engram_23=e23_1, engram_2=e2_1, donor_embed=don_1
+  )["params"]
+  # Activate non-zero Engram & donor weights so conv/engram leakage would show up if buggy!
+  params["donor_proj"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(201), params["donor_proj"]["kernel"].shape
+  ) * 0.05
+  params["trunk"]["ext_engram"]["w_v23"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(202), params["trunk"]["ext_engram"]["w_v23"]["kernel"].shape
+  ) * 0.05
+  params["trunk"]["ext_engram"]["w_v2"]["kernel"] = jax.random.normal(
+      jax.random.PRNGKey(203), params["trunk"]["ext_engram"]["w_v2"]["kernel"].shape
+  ) * 0.05
+  # Non-identity 4-tap convs to stress-test cross-doc conv masking!
+  for k_path in ("conv_k_loc", "conv_v_loc"):
+    params["trunk"]["trunk_cores"][k_path] = (
+        params["trunk"]["trunk_cores"][k_path] + 0.2
+    )
+  params["trunk"]["ext_engram"]["conv_engram"] = (
+      params["trunk"]["ext_engram"]["conv_engram"] + 0.2
+  )
+
+  @jax.jit
+  def _fwd(p, ids, e23, e2, don):
+    return model.apply({"params": p}, ids, engram_23=e23, engram_2=e2, donor_embed=don)
+
+  logits1 = _fwd(params, ids1, e23_1, e2_1, don_1)
+  logits2 = _fwd(params, ids2, e23_2, e2_2, don_2)
+
+  # Document 0 (0..9) MUST differ, Document 1 (11..31) MUST be identically isolated!
+  diff_doc0 = float(jnp.max(jnp.abs(logits1[:, :10] - logits2[:, :10])))
+  diff_doc1 = float(jnp.max(jnp.abs(logits1[:, 11:] - logits2[:, 11:])))
+  assert diff_doc0 > 1e-2, f"Expected Doc 0 logits to differ, got {diff_doc0}"
+  assert diff_doc1 < 1e-5, f"Document-Boundary Isolation leaked into Doc 1! max_diff={diff_doc1}"
+
+
+def test_v3_coupled_pass_init_and_small_100m_budget():
+  # 1. Verify coupled pass init shares w_ctrl_down across passes 1..4 of B1, B2, B3
+  tiny_cfg = LoomYAMv3Config.tiny_test()
+  model = LoomYAMv3Model(tiny_cfg)
+  dummy = jnp.zeros((1, tiny_cfg.seq_len), dtype=jnp.int32)
+  params = init_coupled_v3_params(model.init(jax.random.PRNGKey(0), dummy)["params"], tiny_cfg)
+  w_down = params["trunk"]["exec_ctrls"]["attn_ports"]["w_ctrl_down"]["kernel"]
+  # Physical block B1 executes at exec indices 1, 4, 7, 10
+  for e in (4, 7, 10):
+    np.testing.assert_array_equal(np.array(w_down[1]), np.array(w_down[e]))
+
+  # 2. Fast eval_shape parameter & KV-cache audit of Kaggle v5e `small_100m` preset!
+  cfg100 = LoomYAMv3Config.small_100m(donor_embed_dim=2048)
+  m100 = LoomYAMv3Model(cfg100)
+  shapes = jax.eval_shape(
+      m100.init,
+      jax.random.PRNGKey(0),
+      jax.ShapeDtypeStruct((1, cfg100.seq_len), jnp.int32),
+      engram_23=jax.ShapeDtypeStruct((1, cfg100.seq_len, cfg100.external_engram_dim_23), cfg100.dtype),
+      engram_2=jax.ShapeDtypeStruct((1, cfg100.seq_len, cfg100.external_engram_dim_2), cfg100.dtype),
+      donor_embed=jax.ShapeDtypeStruct((1, cfg100.seq_len, cfg100.donor_embed_dim), cfg100.dtype),
+  )["params"]
+  counts = count_v3_parameters(shapes)
+  assert cfg100.n_physical_layers == 12
+  assert cfg100.n_exec_layers == 30
+  assert cfg100.global_kv_bytes_per_token_bf16 == 6144  # 3 groups x 4 H_kv x 128 x 2 x 2B
+  assert 70_000_000 < counts["total"] < 140_000_000, f"Unexpected small_100m param count: {counts}"
+  assert counts["exec_ctrls_per_pass"] / counts["total"] < 0.12
+
+
+def test_v3_train_step_and_stream_stability():
+  cfg = LoomYAMv3Config.tiny_test(eos_token_id=0)
+  tcfg = TrainConfig(
+      muon_lr=3e-3,
+      adamw_lr=3e-3,
+      warmup_steps=1,
+      total_steps=5,
+      grad_accum_steps=2,
+  )
+  model, tx, params, opt_state = create_v3_train_state(jax.random.PRNGKey(42), cfg, tcfg)
+  step_fn = make_v3_train_step(model, tx, tcfg)
+
+  ids = jax.random.randint(jax.random.PRNGKey(99), (4, cfg.seq_len), 1, cfg.vocab_size, dtype=jnp.int32)
+  ids = ids.at[:, 15].set(0)
+  targets = jnp.roll(ids, -1, axis=1)
+  batch = {
+      "input_ids": ids,
+      "targets": targets,
+      "engram_23": jnp.zeros((4, cfg.seq_len, cfg.external_engram_dim_23), dtype=cfg.dtype),
+      "engram_2": jnp.zeros((4, cfg.seq_len, cfg.external_engram_dim_2), dtype=cfg.dtype),
+  }
+
+  losses = []
+  for _ in range(3):
+    params, opt_state, metrics = step_fn(params, opt_state, batch)
+    assert jnp.isfinite(metrics["loss"]) and jnp.isfinite(metrics["grad_norm"])
+    losses.append(float(metrics["loss"]))
+  assert losses[-1] < losses[0], f"Expected loss to decrease over 3 steps, got {losses}"
