@@ -72,7 +72,7 @@ SEQ_LEN = 2048                  # 8 chunks of CHUNK_SIZE = 256 (or 4 chunks of 5
 CHUNK_SIZE = 256
 
 D_MODEL = 512
-D_FF = 1536
+D_FF = 1792                     # 14 x 128 (0% TPU v5e padding; puts capacity in SwiGLU neurons instead of extra FFN_M_WRITES)
 
 N_TRUNK_BLOCKS = 4              # B0 Prologue + B1, B2, B3 Looped Core (2 layers/block: Mamba-3 + Attn)
 TRUNK_BLOCK_SCHEDULE = (0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3)  # K=4 loops -> 26 trunk + 4 Coda = 30 eff. layers!

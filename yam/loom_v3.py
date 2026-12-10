@@ -65,7 +65,7 @@ class LoomYAMv3Config:
   chunk_size: int = 256  # M = 8 chunks at T = 2048 (2x less scan HBM than v2 W=128)
 
   d_model: int = 512
-  d_ff: int = 1536  # 12 x 128
+  d_ff: int = 1792  # 14 x 128 (0% TPU v5e MXU padding)
 
   # Physical topology:
   #   - 4 physical trunk blocks (B0 Prologue + B1, B2, B3 Looped Core), 2 layers/block (Mamba-3 + Attn)
@@ -278,7 +278,7 @@ class LoomYAMv3Config:
         seq_len=2048,
         chunk_size=256,
         d_model=512,
-        d_ff=1536,
+        d_ff=1792,
         n_trunk_blocks=4,
         trunk_block_schedule=(0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3),
         n_coda_layers=4,
