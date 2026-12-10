@@ -8,11 +8,11 @@ Architecture (default `small_100m` Kaggle TPU v5e-8 toy run):
   - Per-Pass Control Matrix (`loom_ctrl_rank = 128`, 1x v5e MXU tile) + Execution-Indexed
     Depth-Scaled Sandwich Norms (`FP32` `x` & `M` streams), initialized coupled to Pass 0
     per MiMiMo (`arXiv:2612.13385`).
-  - 3-Group Shared Global GQA (`H_kv = 2`, 4:1 GQA -> `3.0 KiB/tok` BF16, zero TPA!):
-      * `g0` (written after Pass 1, `exec_blk=3`) -> read by `B0, B1`
-      * `g1` (written after Pass 2 mid-trunk hub, `exec_blk=6`) -> read by `B2, B3`
-      * `g2` (written at Trunk exit, `exec_blk=12`) -> read by all 4 YOCO Coda layers (`B4, B5`)
-    Trunk layers keep per-pass local SWA-256 (`chunk_size = 256`, `M = 8` chunks at `T = 2048`).
+  - Decoupled Local SWA-256 GQA (`H_kv = 2`) + 6-Group Global MQA (`H_kv_glob = 1` -> `3.00 KiB/tok` BF16,
+    zero TPA, `2.0x` lower decode KV bandwidth!):
+      * `g0..g3` (tapped at `exec_blk = 0, 3, 6, 9`): 1 dedicated MQA global cache per Trunk block `B0..B3`
+      * `g4, g5` (both tapped at Trunk exit `exec_blk = 12`): tied 2-layer YOCO Coda groups (`(4, 4, 5, 5)`)
+    Trunk layers keep per-pass local SWA-256 GQA (`chunk_size = 256`, `M = 8` chunks at `T = 2048`).
   - Exact 4-Point Document-Boundary Isolation (`eos_token_id` -> `doc_ids` + per-doc RoPE +
     Mamba-3 SSD/phase reset + `LoomMShift`/4-tap conv reset).
   - Section-6 Data Recipe & Sampler Hygiene: high-quality long raw-text mix (`FinePDFs-Edu`,
@@ -52,15 +52,18 @@ _DONOR_BUNDLE_SRC = _V2_CELL_10.split("donor_bundle = DonorArtifactBundle.discov
 
 CELL_01_HYPERPARAMS = '''\
 # =============================================================================
-# CELL 1: LOOM-YAM v3 (K=4 LOOPED, 3-GROUP GLOBAL GQA, YOCO CODA) CONFIG
+# CELL 1: LOOM-YAM v3 (K=4 LOOPED, 6-GROUP GLOBAL MQA + SWA GQA, YOCO CODA) CONFIG
 # =============================================================================
-# Toy-scale Kaggle TPU v5e-8 configuration (~100M params, 12 physical / 30 effective layers):
+# Toy-scale Kaggle TPU v5e-8 configuration (~90M params, 12 physical / 30 effective layers):
 #   - 2-layer Trunk Blocks (1 Mamba-3 + 1 Loom-Attn): B0 Prologue -> Engram@L02 -> (B1,B2,B3) x 4
 #   - 4 pure YOCO Global Cross-Attn Coda layers (B4, B5 — zero Mamba-3, zero local KV!)
-#   - 3-Group Shared Global GQA (NO TPA!):
-#       g0 (Pass-1 exit) -> B0, B1 | g1 (Pass-2 mid-hub) -> B2, B3 | g2 (Trunk exit) -> YOCO Coda
-#   - Per-pass untied control matrices (`loom_ctrl_rank=128`, MiMiMo coupled init) + Depth-Scaled
-#     Sandwich Norm (FP32 x & M) + Pre-MRead RMSNorm + 2*sigmoid RoPE scaler + Exact LSE Sink
+#   - Decoupled Local SWA-256 GQA (`N_KV_HEADS=2`) + 6-Group Global MQA (`N_GLOBAL_KV_HEADS=1`, NO TPA!):
+#       g0..g3 (tapped at exec 0,3,6,9) -> dedicated MQA cache per Trunk block B0..B3
+#       g4, g5 (both tapped at Trunk exit exec 12) -> tied 2-layer YOCO Coda groups (4,4,5,5)
+#       Exact same 3.00 KiB/tok BF16 (1.50 KiB/tok FP8) RAM at 2.0x lower long-context decode bandwidth!
+#   - Matrix memory `LOOM_D_K=16` (4x d_model, exact vanilla LoomPythia d_k/H_q=2.0!) + per-pass untied
+#     control matrices (`loom_ctrl_rank=128`, MiMiMo coupled init) + Depth-Scaled Sandwich Norm (FP32 x & M)
+#     + Pre-MRead RMSNorm + 2*sigmoid RoPE scaler + Exact LSE Sink + One-sided ReLU XSA+
 #   - Exact 4-Point Document-Boundary Isolation + Window Shuffle Buffer + Per-Doc Cap!
 
 MODEL_PRESET = "small_100m"     # "small_100m" | "tiny" | "custom"
@@ -78,13 +81,13 @@ N_TRUNK_BLOCKS = 4              # B0 Prologue + B1, B2, B3 Looped Core (2 layers
 TRUNK_BLOCK_SCHEDULE = (0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3)  # K=4 loops -> 26 trunk + 4 Coda = 30 eff. layers!
 N_CODA_LAYERS = 4               # 4 pure YOCO Global Cross-Attn layers (B4, B5)
 
-# 3-Group Shared Global GQA (NO TPA!): 6.0 KiB/tok BF16 (3.0 KiB/tok FP8) at H_kv=4; 3.0 KiB/tok BF16 at H_kv=2
-N_GLOBAL_KV_GROUPS = 3
-TRUNK_KV_GROUP_OF_BLOCK = (0, 0, 1, 1)
-KV_WRITE_AFTER_EXEC_BLOCKS = (3, 6, 12)   # Tap after Pass 1 (L07), Pass 2 hub (L13), Trunk exit (L25)
-CODA_KV_GROUP = 2
+# 6-Group Global MQA (H_kv_glob=1, NO TPA!): 3.00 KiB/tok BF16 (1.50 KiB/tok FP8), 2x faster decode!
+N_GLOBAL_KV_GROUPS = 6
+TRUNK_KV_GROUP_OF_BLOCK = (0, 1, 2, 3)
+KV_WRITE_AFTER_EXEC_BLOCKS = (0, 3, 6, 9, 12, 12)  # Tap B0..B3 at Pass 0/1/2/3 + tied Coda groups g4,g5 at Trunk exit
+CODA_KV_GROUP_OF_LAYER = (4, 4, 5, 5)              # Tied 2-layer YOCO Coda groups: (Coda0,1)->g4, (Coda2,3)->g5
 
-LOOM_D_K = 32                   # Matrix memory M [B, W, 32, 128] FP32
+LOOM_D_K = 16                   # Matrix memory M [B, W, 16, 128] FP32 (4x d_model; exact vanilla d_k/H_q=2.0)
 LOOM_CTRL_RANK = 128            # Per-pass untied control bottleneck (exact 1x v5e MXU tile!)
 LOOM_DYN_GATE_INIT_BIAS = -2.0
 LOOM_MSHIFT_AT_BLOCK_START = True
@@ -100,11 +103,12 @@ MAMBA3_CHUNK_SIZE = 32
 MAMBA3_OUTPROJ_NORM = True
 
 N_HEADS = 8
-N_KV_HEADS = 2                  # 4:1 GQA -> 3.0 KiB/tok BF16 (1.5 KiB/tok FP8) across all 3 global groups!
+N_KV_HEADS = 2                  # Local SWA-256 GQA-2 (constant O(256) cache -> free local syntax/copying)
+N_GLOBAL_KV_HEADS = 1           # Global MQA-1 x 6 groups -> 3.00 KiB/tok BF16 (1.50 KiB/tok FP8) & 2x faster decode!
 HEAD_DIM = 128
 ROPE_FRACTION = 0.25
 ROPE_THETA = 10_000.0
-CODA_ROPE = True                # Trunk SWA & g0/g1 ALWAYS match 25% partial RoPE; toggle False for NoPE on YOCO Coda (g2) only
+CODA_ROPE = True                # Trunk SWA & g0..g3 ALWAYS match 25% partial RoPE; toggle False for NoPE on YOCO Coda (g4,g5) only
 ATTN_XSA_MODE = "xsa_relu"      # "none" | "xsa" (vanilla XSA) | "xsa_relu" (one-sided ReLU XSA+ preserving -v wipe-out)
 KV_CONV_KERNEL = 4
 KV_HOP_GAMMA = 1.0
@@ -178,7 +182,7 @@ LOG_EVERY = 10
 EVAL_EVERY = 250
 EVAL_STEPS = 10
 
-CKPT_DIR = "/kaggle/working/checkpoints/loom_v3_k4_3gqa_16k"
+CKPT_DIR = "/kaggle/working/checkpoints/loom_v3_k4_6mqa_16k"
 CKPT_EVERY = 500
 KEEP_LAST_N_CKPTS = 2
 SAVE_FINAL_CKPT = True
@@ -214,13 +218,14 @@ if _active_preset == "tiny":
   CHUNK_SIZE = 8
   D_MODEL = 64
   D_FF = 128
-  LOOM_D_K = 16
+  LOOM_D_K = 8
   LOOM_CTRL_RANK = 32
   MAMBA3_D_STATE = 16
   MAMBA3_HEADDIM = 16
   MAMBA3_CHUNK_SIZE = 4
   N_HEADS = 4
   N_KV_HEADS = 2
+  N_GLOBAL_KV_HEADS = 1
   HEAD_DIM = 16
   FFN_M_WRITES = 2
   EXTERNAL_ENGRAM_DIM_23 = 64
@@ -301,7 +306,7 @@ model_cfg = LoomYAMv3Config(
     n_global_kv_groups=N_GLOBAL_KV_GROUPS,
     trunk_kv_group_of_block=tuple(TRUNK_KV_GROUP_OF_BLOCK),
     kv_write_after_exec_blocks=tuple(KV_WRITE_AFTER_EXEC_BLOCKS),
-    coda_kv_group=CODA_KV_GROUP,
+    coda_kv_group_of_layer=tuple(CODA_KV_GROUP_OF_LAYER),
     loom_d_k=LOOM_D_K,
     loom_ctrl_rank=LOOM_CTRL_RANK,
     loom_dyn_gate_init_bias=LOOM_DYN_GATE_INIT_BIAS,
@@ -316,6 +321,7 @@ model_cfg = LoomYAMv3Config(
     mamba3_outproj_norm=MAMBA3_OUTPROJ_NORM,
     n_heads=N_HEADS,
     n_kv_heads=N_KV_HEADS,
+    n_global_kv_heads=N_GLOBAL_KV_HEADS,
     head_dim=HEAD_DIM,
     rope_fraction=ROPE_FRACTION,
     rope_theta=ROPE_THETA,
@@ -372,9 +378,13 @@ print(
     f"Effective layers: {model_cfg.n_exec_layers} (schedule={model_cfg.trunk_block_schedule})"
 )
 print(
-    f"  Global GQA KV   : {model_cfg.n_global_kv_groups} groups x H_kv={model_cfg.n_kv_heads} x d={model_cfg.head_dim} "
+    f"  Global MQA KV   : {model_cfg.n_global_kv_groups} groups x H_kv_glob={model_cfg.n_global_kv_heads} x d={model_cfg.head_dim} "
     f"-> {model_cfg.global_kv_bytes_per_token_bf16 / 1024:.2f} KiB/tok BF16 ({model_cfg.global_kv_bytes_per_token_bf16 / 2048:.2f} KiB/tok FP8) | "
-    f"chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks) | xsa={model_cfg.attn_xsa_mode} | coda_rope={model_cfg.coda_rope}"
+    f"Local SWA GQA H_kv={model_cfg.n_kv_heads} | M=({model_cfg.loom_d_k}x{model_cfg.head_dim})"
+)
+print(
+    f"  Chunk/Attn cfg  : chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks) | "
+    f"coda_groups={model_cfg.coda_kv_group_of_layer} | xsa={model_cfg.attn_xsa_mode} | coda_rope={model_cfg.coda_rope}"
 )
 print(
     f"  Vocab: {model_cfg.vocab_size:,d} (tie={model_cfg.tie_embeddings}) | "
@@ -1368,16 +1378,18 @@ def build_loom_v3_train_notebook() -> dict:
   cells = [
       _code_cell(CELL_01_HYPERPARAMS, "cell-01-hyperparams"),
       _md_cell(
-          "## Loom-YAM v3 — Kaggle TPU v5e-8 Training Notebook (`K=4`, 3-Group Global GQA, YOCO Coda)\n\n"
+          "## Loom-YAM v3 — Kaggle TPU v5e-8 Training Notebook (`K=4`, 6-Group Global MQA + SWA GQA, YOCO Coda)\n\n"
           "Self-contained JAX/Flax training notebook for **Loom-YAM v3** (`small_100m`, "
           "`TRUNK_BLOCK_SCHEDULE = (0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3)` → **12 physical / 30 effective layers**):\n"
           "1. **2-Layer Serial Trunk Blocks (`1 Mamba-3 + 1 Loom-Attn`) + 4 Pure YOCO Global Cross-Attn Coda Layers:** "
           "Eliminates v2's parallel-collapsed `Attn0 -> Attn1` trunk pairs and enables 100% parallel Coda & prefill early-exit.\n"
-          "2. **3-Group Shared Global GQA (`H_kv = 2`, 4:1 GQA -> `3.0 KiB/tok` BF16, Zero TPA) + Per-Pass `loom_ctrl_rank = 128`:** "
-          "`g0` (Pass-1 exit) serves `B0, B1`; `g1` (Pass-2 mid-hub) serves `B2, B3`; `g2` (Trunk exit) serves all 4 YOCO Coda layers. "
-          "Per-pass routing is coupled to Pass 0 at init per MiMiMo (`arXiv:2612.13385`).\n"
-          "3. **Depth-Scaled Sandwich Norm (FP32 `x` & `M`) + Pre-`MRead` RMSNorm + `2*sigmoid` RoPE Scaler + Exact LSE Sink:** "
-          "Prevents Pass-2..4 norm blowup and late-layer overwrite.\n"
+          "2. **Decoupled Local SWA-256 GQA (`H_kv = 2`) + 6-Group Global MQA (`H_kv_glob = 1` -> `3.00 KiB/tok` BF16, Zero TPA) + `LOOM_D_K = 16`:** "
+          "`g0..g3` (tapped at `exec_blk = 0, 3, 6, 9`) give each physical Trunk block `B0..B3` its own MQA global cache; "
+          "`g4, g5` (both tapped at Trunk exit `exec_blk = 12`) form tied 2-layer YOCO Coda groups `(4, 4, 5, 5)` — "
+          "cutting long-context decode KV reads in half (`2.0x` faster decode at equal `3.00 KiB/tok` RAM) while keeping local SWA GQA-2 free. "
+          "Per-pass `loom_ctrl_rank = 128` routing is coupled to Pass 0 at init per MiMiMo (`arXiv:2612.13385`).\n"
+          "3. **Depth-Scaled Sandwich Norm (FP32 `x` & `M`) + Pre-`MRead` RMSNorm + `2*sigmoid` RoPE Scaler + Exact LSE Sink + ReLU XSA+:** "
+          "Prevents Pass-2..4 norm blowup, late-layer overwrite, and redundant positive self-echo.\n"
           "4. **4-Point Document-Boundary Isolation & Section-6 Long Data Hygiene:** "
           "Exact `<EOS>` reset across attention, RoPE, Mamba-3 SSM/phase, `LoomMShift`, and 4-tap convs + "
           "`MAX_DOC_TOKENS` cap + reservoir window shuffle buffer + rolling `train_metrics.jsonl`.",

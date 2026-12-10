@@ -1,6 +1,6 @@
 """Loom-YAM v3: 2-Layer Hybrid Blocks (Mamba-3 + Loom-Attn), K-Pass Looped Trunk,
-3-Group Shared Global GQA (No TPA), Pure YOCO Coda, Depth-Scaled Sandwich Norm,
-and Exact 4-Point Document-Boundary Isolation.
+Decoupled Local SWA GQA + 6-Group Shared Global MQA (No TPA), Pure YOCO Coda,
+Depth-Scaled Sandwich Norm, and Exact 4-Point Document-Boundary Isolation.
 
 Key v3 architectural upgrades (driven by v2 step_006000, LoomPythia-2.8B causal depth,
 MiMiMo arXiv:2612.13385, Universal YOCO arXiv:2604.01220, and Quark-150M):
@@ -12,16 +12,17 @@ MiMiMo arXiv:2612.13385, Universal YOCO arXiv:2604.01220, and Quark-150M):
   3. Per-pass control matrices (`loom_ctrl_rank = 128`) & execution-indexed Depth-Scaled
      Sandwich Norms (`<5%` untied routing/norm params, initialized coupled to Pass 0 per
      MiMiMo's from-scratch rule) while keeping >95% of heavy Mamba/Attn/FFN matmuls tied.
-  4. 3-Group Shared Global GQA (`n_global_kv_groups = 3`, zero TPA overhead!):
-       - Group 0 (`g0`, written at Pass-1 exit): shared by physical blocks `B0, B1`.
-       - Group 1 (`g1`, written at Pass-2 mid-trunk hub): shared by physical blocks `B2, B3`.
-       - Group 2 (`g2`, written at Trunk exit): shared by all 4 pure YOCO Coda layers (`B4, B5`),
-         enabling 100% parallel Coda execution and HySparse2/YOCO prefill early-exit.
-     Trunk layers keep per-pass local SWA-256 (`O(W)` constant cache) merged via Joint-Softmax.
-  5. FP32 Dual Residual Streams (`x` and `M`) + Execution-Indexed Depth-Scaled Sandwich Norm
-     + Pre-`MRead` Frobenius RMSNorm + Pre-Add Bounded `2*sigmoid` RoPE Scaler + Exact LSE Sink.
+  4. Decoupled Local SWA-256 GQA (`n_kv_heads = 2`) + 6-Group Global MQA (`n_global_kv_heads = 1`,
+     zero TPA -> exact `3.00 KiB/tok` BF16 / `1.50 KiB/tok` FP8 and 2.0x lower decode KV bandwidth!):
+       - `g0..g3` (tapped at `exec_blk = 0, 3, 6, 9`): 1 dedicated MQA global cache per Trunk block `B0..B3`.
+       - `g4, g5` (both tapped at Trunk exit `exec_blk = 12`): tied 2-layer YOCO Coda groups
+         (`(4, 4, 5, 5)`), keeping Coda 100% parallel and YOCO prefill early-exit intact.
+     Trunk layers keep per-pass local SWA-256 GQA (`O(W)` constant cache) merged via Joint-Softmax.
+  5. FP32 Dual Residual Streams (`x` and `M`, `loom_d_k = 16` = 4x `d_model`) + Execution-Indexed
+     Depth-Scaled Sandwich Norm + Pre-`MRead` Frobenius RMSNorm + Pre-Add Bounded `2*sigmoid`
+     RoPE Scaler + Exact LSE Sink + One-Sided ReLU XSA+ (`attn_xsa_mode = "xsa_relu"`).
   6. Exact 4-Point Document-Boundary Isolation (`doc_ids`): isolates packed documents across
-     (1) SWA-256 & Global GQA masks, (2) per-doc RoPE positions, (3) Mamba-3 SSM & rotary phase,
+     (1) SWA-256 & Global MQA masks, (2) per-doc RoPE positions, (3) Mamba-3 SSM & rotary phase,
      and (4) `LoomMShift` & 4-tap causal convs.
 """
 
@@ -75,17 +76,17 @@ class LoomYAMv3Config:
   trunk_block_schedule: tuple[int, ...] = (0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3)
   n_coda_layers: int = 4
 
-  # 3-Group Shared Global GQA (NO TPA!):
-  #   - g0 (written after Pass 1, exec_blk=3) -> read by physical blocks B0, B1
-  #   - g1 (written after Pass 2, exec_blk=6) -> read by physical blocks B2, B3
-  #   - g2 (written at Trunk exit, exec_blk=12) -> read by all 4 YOCO Coda layers (B4, B5)
-  n_global_kv_groups: int = 3
-  trunk_kv_group_of_block: tuple[int, ...] = (0, 0, 1, 1)
-  kv_write_after_exec_blocks: tuple[int, ...] = (3, 6, 12)
-  coda_kv_group: int = 2
+  # 6-Group Shared Global MQA (`n_global_kv_heads = 1`, zero TPA -> 3.0 KiB/tok BF16, 2x faster decode!):
+  #   - g0..g3 (tapped at exec_blk = 0, 3, 6, 9) -> 1 dedicated MQA cache per physical Trunk block B0..B3
+  #   - g4, g5 (both tapped at Trunk exit exec_blk = 12) -> tied 2-layer YOCO Coda groups: (Coda0,1 -> g4; Coda2,3 -> g5)
+  #   Trunk layers keep local SWA-256 GQA (`n_kv_heads = 2`) so local information flows freely!
+  n_global_kv_groups: int = 6
+  trunk_kv_group_of_block: tuple[int, ...] = (0, 1, 2, 3)
+  kv_write_after_exec_blocks: tuple[int, ...] = (0, 3, 6, 9, 12, 12)
+  coda_kv_group_of_layer: tuple[int, ...] = (4, 4, 5, 5)
 
-  # Loom dual-stream parameters (128-aligned for TPU v5e MXU)
-  loom_d_k: int = 32
+  # Loom dual-stream parameters (`d_k=16` -> `16x128 = 2048 = 4x d_model`, exact `d_k/n_heads = 2.0` of vanilla LoomPythia!)
+  loom_d_k: int = 16
   loom_ctrl_rank: int = 128  # Per-pass untied control bottleneck (exact 1x v5e MXU tile)
   loom_dyn_gate_init_bias: float = -2.0
   loom_mshift_at_block_start: bool = True
@@ -100,14 +101,15 @@ class LoomYAMv3Config:
   mamba3_chunk_size: int = 32
   mamba3_outproj_norm: bool = True
 
-  # Attention (4:1 GQA default -> 3.0 KiB/tok BF16 across 3 global groups; strictly causal s < t + o_bypass + LSE sink)
+  # Attention: local SWA-256 keeps GQA (`n_kv_heads=2`), Global KV uses MQA (`n_global_kv_heads=1` x 6 groups = 3.0 KiB/tok BF16)
   n_heads: int = 8
   n_kv_heads: int = 2
+  n_global_kv_heads: int = 1
   head_dim: int = 128
   rope_fraction: float = 0.25
   rope_theta: float = 10_000.0
-  # Trunk Q, K_loc, and Trunk global KV groups (g0, g1) ALWAYS share matched partial RoPE
-  # because Trunk SWA & Global GQA share Q in Joint-Softmax. Only YOCO Coda (g2) can toggle NoPE.
+  # Trunk Q, K_loc, and Trunk global KV groups (g0..g3) ALWAYS share matched partial RoPE
+  # because Trunk SWA & Global MQA share Q in Joint-Softmax. Only YOCO Coda groups (g4, g5) can toggle NoPE.
   coda_rope: bool = True
   # Attention Exclusive Self-Attention mode:
   #   - "none"     : disabled
@@ -142,6 +144,10 @@ class LoomYAMv3Config:
       raise ValueError(f"seq_len ({self.seq_len}) must be divisible by chunk_size ({self.chunk_size})")
     if self.n_heads % self.n_kv_heads != 0:
       raise ValueError(f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})")
+    if self.n_heads % self.n_global_kv_heads != 0:
+      raise ValueError(
+          f"n_heads ({self.n_heads}) must be divisible by n_global_kv_heads ({self.n_global_kv_heads})"
+      )
     if self.mamba3_headdim != self.head_dim:
       raise ValueError(f"mamba3_headdim ({self.mamba3_headdim}) must equal head_dim ({self.head_dim})")
     if self.attn_xsa_mode not in ("none", "xsa", "xsa_relu"):
@@ -159,6 +165,8 @@ class LoomYAMv3Config:
       raise ValueError("trunk_kv_group_of_block length must equal n_trunk_blocks")
     if len(self.kv_write_after_exec_blocks) != self.n_global_kv_groups:
       raise ValueError("kv_write_after_exec_blocks length must equal n_global_kv_groups")
+    if len(self.coda_kv_group_of_layer) != self.n_coda_layers:
+      raise ValueError("coda_kv_group_of_layer length must equal n_coda_layers")
     n_eb = len(self.trunk_block_schedule)
     for g, eb in enumerate(self.kv_write_after_exec_blocks):
       if not (0 <= eb < n_eb):
@@ -166,12 +174,13 @@ class LoomYAMv3Config:
     for b, g in enumerate(self.trunk_kv_group_of_block):
       if not (0 <= g < self.n_global_kv_groups):
         raise ValueError(f"trunk_kv_group_of_block[{b}]={g} out of [0, {self.n_global_kv_groups})")
-    if not (0 <= self.coda_kv_group < self.n_global_kv_groups):
-      raise ValueError(f"coda_kv_group={self.coda_kv_group} out of [0, {self.n_global_kv_groups})")
-    if (not self.coda_rope) and (self.coda_kv_group in self.trunk_kv_group_of_block):
+    for i, g in enumerate(self.coda_kv_group_of_layer):
+      if not (0 <= g < self.n_global_kv_groups):
+        raise ValueError(f"coda_kv_group_of_layer[{i}]={g} out of [0, {self.n_global_kv_groups})")
+    if (not self.coda_rope) and not set(self.coda_kv_group_of_layer).isdisjoint(set(self.trunk_kv_group_of_block)):
       raise ValueError(
-          f"coda_rope=False requires coda_kv_group={self.coda_kv_group} not to be shared with Trunk blocks "
-          f"{self.trunk_kv_group_of_block} (Trunk SWA and Global GQA share Q and must share RoPE)"
+          f"coda_rope=False requires coda_kv_group_of_layer={self.coda_kv_group_of_layer} not to overlap with "
+          f"trunk_kv_group_of_block={self.trunk_kv_group_of_block} (Trunk SWA and Global share Q and must share RoPE)"
       )
     if self.use_external_engram and not (0 <= self.external_engram_after_exec_block < n_eb):
       raise ValueError(
@@ -193,6 +202,10 @@ class LoomYAMv3Config:
   @property
   def kv_groups(self) -> int:
     return self.n_heads // self.n_kv_heads
+
+  @property
+  def global_kv_groups(self) -> int:
+    return self.n_heads // self.n_global_kv_heads
 
   @property
   def n_exec_trunk_blocks(self) -> int:
@@ -220,7 +233,7 @@ class LoomYAMv3Config:
 
   @property
   def global_kv_bytes_per_token_bf16(self) -> int:
-    return self.n_global_kv_groups * self.n_kv_heads * self.head_dim * 2 * 2
+    return self.n_global_kv_groups * self.n_global_kv_heads * self.head_dim * 2 * 2
 
   def to_mamba_yam_cfg(self) -> YAMConfig:
     return YAMConfig(
@@ -249,7 +262,7 @@ class LoomYAMv3Config:
 
   @classmethod
   def tiny_test(cls, **overrides) -> "LoomYAMv3Config":
-    """Tiny fast config exercising K=4 loops, 3 global GQA groups, and 4 YOCO Coda layers."""
+    """Tiny fast config exercising K=4 loops, 6-group MQA Global + GQA-2 SWA, and 2-group YOCO Coda."""
     defaults = dict(
         vocab_size=256,
         seq_len=32,
@@ -259,11 +272,11 @@ class LoomYAMv3Config:
         n_trunk_blocks=4,
         trunk_block_schedule=(0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3),
         n_coda_layers=4,
-        n_global_kv_groups=3,
-        trunk_kv_group_of_block=(0, 0, 1, 1),
-        kv_write_after_exec_blocks=(3, 6, 12),
-        coda_kv_group=2,
-        loom_d_k=16,
+        n_global_kv_groups=6,
+        trunk_kv_group_of_block=(0, 1, 2, 3),
+        kv_write_after_exec_blocks=(0, 3, 6, 9, 12, 12),
+        coda_kv_group_of_layer=(4, 4, 5, 5),
+        loom_d_k=8,
         loom_ctrl_rank=32,
         mamba3_d_state=16,
         mamba3_expand=2,
@@ -272,6 +285,7 @@ class LoomYAMv3Config:
         mamba3_chunk_size=4,
         n_heads=4,
         n_kv_heads=2,
+        n_global_kv_heads=1,
         head_dim=16,
         ffn_m_writes=2,
         use_external_engram=True,
@@ -286,7 +300,7 @@ class LoomYAMv3Config:
 
   @classmethod
   def small_100m(cls, **overrides) -> "LoomYAMv3Config":
-    """Kaggle TPU v5e-8 toy v3 preset (~100M params, 12 physical / 30 effective layers, K=4)."""
+    """Kaggle TPU v5e-8 toy v3 preset (~90M params, 12 physical / 30 eff. layers, K=4, 6xMQA Global + GQA-2 SWA)."""
     defaults = dict(
         vocab_size=50_304,
         seq_len=2048,
@@ -296,11 +310,11 @@ class LoomYAMv3Config:
         n_trunk_blocks=4,
         trunk_block_schedule=(0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3),
         n_coda_layers=4,
-        n_global_kv_groups=3,
-        trunk_kv_group_of_block=(0, 0, 1, 1),
-        kv_write_after_exec_blocks=(3, 6, 12),
-        coda_kv_group=2,
-        loom_d_k=32,
+        n_global_kv_groups=6,
+        trunk_kv_group_of_block=(0, 1, 2, 3),
+        kv_write_after_exec_blocks=(0, 3, 6, 9, 12, 12),
+        coda_kv_group_of_layer=(4, 4, 5, 5),
+        loom_d_k=16,
         loom_ctrl_rank=128,
         mamba3_d_state=64,
         mamba3_expand=2,
@@ -309,6 +323,7 @@ class LoomYAMv3Config:
         mamba3_chunk_size=32,
         n_heads=8,
         n_kv_heads=2,
+        n_global_kv_heads=1,
         head_dim=128,
         ffn_m_writes=4,
         use_external_engram=True,
@@ -573,7 +588,7 @@ def loom_v3_arch_signature(model_cfg: LoomYAMv3Config) -> dict[str, Any]:
       "n_global_kv_groups": int(model_cfg.n_global_kv_groups),
       "trunk_kv_group_of_block": [int(x) for x in model_cfg.trunk_kv_group_of_block],
       "kv_write_after_exec_blocks": [int(x) for x in model_cfg.kv_write_after_exec_blocks],
-      "coda_kv_group": int(model_cfg.coda_kv_group),
+      "coda_kv_group_of_layer": [int(x) for x in model_cfg.coda_kv_group_of_layer],
       "loom_d_k": int(model_cfg.loom_d_k),
       "loom_ctrl_rank": int(model_cfg.loom_ctrl_rank),
       "loom_mshift_at_block_start": bool(model_cfg.loom_mshift_at_block_start),
@@ -585,6 +600,7 @@ def loom_v3_arch_signature(model_cfg: LoomYAMv3Config) -> dict[str, Any]:
       "mamba3_outproj_norm": bool(model_cfg.mamba3_outproj_norm),
       "n_heads": int(model_cfg.n_heads),
       "n_kv_heads": int(model_cfg.n_kv_heads),
+      "n_global_kv_heads": int(model_cfg.n_global_kv_heads),
       "head_dim": int(model_cfg.head_dim),
       "coda_rope": bool(model_cfg.coda_rope),
       "attn_xsa_mode": str(model_cfg.attn_xsa_mode),
@@ -856,14 +872,17 @@ def _strictly_causal_joint_chunk_attn_v3(
     attn_sink: jax.Array,
     cfg: LoomYAMv3Config,
 ) -> jax.Array:
-  """Strictly causal (`s < t`, same doc) Joint-Softmax GQA (SWA-W + Global GQA) + Exact LSE Sink."""
+  """Strictly causal (`s < t`, same doc) Joint-Softmax (Local SWA GQA + Global MQA/GQA) + Exact LSE Sink."""
   bsz, n_heads, w, head_dim = q.shape
-  n_kv = cfg.n_kv_heads
-  g = cfg.kv_groups
+  n_loc_kv = cfg.n_kv_heads
+  g_loc = cfg.kv_groups
+  n_glob_kv = cfg.n_global_kv_heads
+  g_glob = cfg.global_kv_groups
   scale = head_dim ** -0.5
 
-  q_g = q.reshape(bsz, n_kv, g, w, head_dim)
-  k_loc = jnp.concatenate([k_loc_prev, k_loc_curr], axis=2)  # [B, H_kv, 2W, d_h]
+  # 1. Local SWA-W (keeps GQA so local token-to-token information flows freely!)
+  q_loc = q.reshape(bsz, n_loc_kv, g_loc, w, head_dim)
+  k_loc = jnp.concatenate([k_loc_prev, k_loc_curr], axis=2)  # [B, H_loc_kv, 2W, d_h]
   v_loc = jnp.concatenate([v_loc_prev, v_loc_curr], axis=2)
   loc_doc = jnp.concatenate([prev_loc_doc, doc_ids_c], axis=1)  # [B, 2W]
 
@@ -872,24 +891,30 @@ def _strictly_causal_joint_chunk_attn_v3(
   loc_causal = (loc_pos >= 0) & (loc_pos < q_pos) & (loc_pos >= (q_pos - w + 1))  # [W, 2W]
   loc_same_doc = doc_ids_c[:, :, None] == loc_doc[:, None, :]  # [B, W, 2W]
   loc_mask = loc_causal[None, :, :] & loc_same_doc  # [B, W, 2W]
-  has_loc = jnp.any(loc_mask, axis=-1)[:, None, None, :]  # [B, 1, 1, W]
+  has_loc = jnp.any(loc_mask, axis=-1)[:, None, :]  # [B, 1, W]
 
-  out_loc, lse_loc = _masked_sdpa_with_lse(
-      q_g, k_loc, v_loc, loc_mask[:, None, None, :, :], scale
+  out_loc_g, lse_loc_g = _masked_sdpa_with_lse(
+      q_loc, k_loc, v_loc, loc_mask[:, None, None, :, :], scale
   )
+  out_loc = out_loc_g.reshape(bsz, n_heads, w, head_dim)
+  lse_loc = lse_loc_g.reshape(bsz, n_heads, w)
 
+  # 2. Global KV (MQA H_kv=1 -> 2x faster long-context decode at equal 3.0 KiB/tok RAM!)
+  q_glob = q.reshape(bsz, n_glob_kv, g_glob, w, head_dim)
   t_glob = k_glob_buf.shape[2]
   glob_pos = jnp.arange(t_glob, dtype=jnp.int32)[None, :]  # [1, T]
   glob_causal = glob_pos <= (q_pos - w)  # [W, T]
   glob_same_doc = doc_ids_c[:, :, None] == doc_glob_buf[:, None, :]  # [B, W, T]
   glob_mask = glob_causal[None, :, :] & glob_same_doc  # [B, W, T]
-  has_glob = jnp.any(glob_mask, axis=-1)[:, None, None, :]  # [B, 1, 1, W]
+  has_glob = jnp.any(glob_mask, axis=-1)[:, None, :]  # [B, 1, W]
 
-  out_glob, lse_glob = _masked_sdpa_with_lse(
-      q_g, k_glob_buf, v_glob_buf, glob_mask[:, None, None, :, :], scale
+  out_glob_g, lse_glob_g = _masked_sdpa_with_lse(
+      q_glob, k_glob_buf, v_glob_buf, glob_mask[:, None, None, :, :], scale
   )
+  out_glob = out_glob_g.reshape(bsz, n_heads, w, head_dim)
+  lse_glob = lse_glob_g.reshape(bsz, n_heads, w)
 
-  # Exact NaN-safe Joint-Softmax merge + exact zero-value LSE attention sink:
+  # 3. Exact NaN-safe Joint-Softmax merge + exact zero-value LSE attention sink in [B, H_q, W] space:
   #   attn_sink_out = sigmoid(lse_joint - sink_h) * attn_joint
   lse_loc_eff = jnp.where(has_loc, lse_loc, _NEG_INF)
   lse_glob_eff = jnp.where(has_glob, lse_glob, _NEG_INF)
@@ -899,12 +924,11 @@ def _strictly_causal_joint_chunk_attn_v3(
   denom = jnp.maximum(w_loc + w_glob, 1e-30)
   out = (w_loc[..., None] * out_loc + w_glob[..., None] * out_glob) / denom[..., None]
 
-  lse_joint = m_max + jnp.log(denom)  # [B, H_kv, g, W]
-  sink_g = attn_sink.reshape(n_kv, g)[None, :, :, None]
-  sink_scale = jax.nn.sigmoid(lse_joint - sink_g)
+  lse_joint = m_max + jnp.log(denom)  # [B, H_q, W]
+  sink_scale = jax.nn.sigmoid(lse_joint - attn_sink[None, :, None])
   has_any = has_loc | has_glob
   out = jnp.where(has_any[..., None], out * sink_scale[..., None], 0.0)
-  return out.reshape(bsz, n_heads, w, head_dim).astype(q.dtype)
+  return out.astype(q.dtype)
 
 
 class TrunkBlockCoreV3(nn.Module):
@@ -1134,7 +1158,7 @@ class GlobalGQAWriterV3(nn.Module):
   ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     cfg = self.cfg
     bsz, w, _ = x_f32.shape
-    hkv, dh = cfg.n_kv_heads, cfg.head_dim
+    hkv, dh = cfg.n_global_kv_heads, cfg.head_dim
     dtype = cfg.dtype
     eps = cfg.rms_norm_eps
 
@@ -1277,7 +1301,7 @@ class YOCOCodaAttentionLayerV3(nn.Module):
   ) -> tuple[jax.Array, jax.Array]:
     cfg = self.cfg
     bsz, w, _ = x_f32.shape
-    hq, hkv, dh, g = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.kv_groups
+    hq, hkv, dh, g = cfg.n_heads, cfg.n_global_kv_heads, cfg.head_dim, cfg.global_kv_groups
     dtype = cfg.dtype
     eps = cfg.rms_norm_eps
 
@@ -1376,8 +1400,8 @@ def make_zero_v3_trunk_boundary(bsz: int, cfg: LoomYAMv3Config) -> LoomV3TrunkBo
       prev_loc_v=jnp.zeros((bsz, n_eb, cfg.n_kv_heads, cfg.chunk_size, cfg.head_dim), dtype=dtype),
       prev_conv_k=jnp.zeros((bsz, n_eb, k_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
       prev_conv_v=jnp.zeros((bsz, n_eb, k_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
-      prev_glob_conv_k=jnp.zeros((bsz, n_g, k_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
-      prev_glob_conv_v=jnp.zeros((bsz, n_g, k_pad, cfg.n_kv_heads, cfg.head_dim), dtype=dtype),
+      prev_glob_conv_k=jnp.zeros((bsz, n_g, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
+      prev_glob_conv_v=jnp.zeros((bsz, n_g, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
       prev_mamba=make_zero_mamba3_state(bsz, n_eb, cfg.to_mamba_yam_cfg()),
       prev_m_shift=jnp.zeros((bsz, n_eb, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
       prev_engram_conv=jnp.zeros((bsz, e_pad, cfg.d_model), dtype=dtype),
@@ -1544,10 +1568,11 @@ class LoomV3RecurrentTrunkStep(nn.Module):
          mamba_prev_xs, mshift_prev_xs, kl_prev_xs, vl_prev_xs, ck_prev_xs, cv_prev_xs),
     )
 
-    # Direct 3-Group Global GQA KV write (g0, g1, g2 -> [B, G, H_kv, W, d_h])
-    # Trunk global groups always stay RoPE-matched to Trunk Q/K_loc; only coda_kv_group toggles on coda_rope.
+    # Direct G-Group Global MQA/GQA KV write ([B, G, H_glob_kv, W, d_h])
+    # Trunk global groups always stay RoPE-matched to Trunk Q/K_loc; only Coda groups toggle on coda_rope.
+    coda_grps = set(cfg.coda_kv_group_of_layer)
     apply_rope_g = jnp.array(
-        [(g != cfg.coda_kv_group) or cfg.coda_rope for g in range(n_g)], dtype=jnp.bool_
+        [(g not in coda_grps) or cfg.coda_rope for g in range(n_g)], dtype=jnp.bool_
     )
     new_k_g, new_v_g, next_gck_g, next_gcv_g = self.glob_kv_vmap(
         x_taps,
@@ -1559,7 +1584,7 @@ class LoomV3RecurrentTrunkStep(nn.Module):
         prev_conv_doc_ids,
         apply_rope_g,
     )
-    new_k_glob = jnp.swapaxes(new_k_g, 0, 1)  # [B, G, H_kv, W, d_h]
+    new_k_glob = jnp.swapaxes(new_k_g, 0, 1)  # [B, G, H_glob_kv, W, d_h]
     new_v_glob = jnp.swapaxes(new_v_g, 0, 1)
     if cfg.kv_hop_gamma < 1.0:
       g_h = cfg.kv_hop_gamma
@@ -1591,8 +1616,8 @@ def _loom_v3_trunk_fwd(
   dtype = cfg.dtype
   n_g = cfg.n_global_kv_groups
 
-  k_buf0 = jnp.zeros((bsz, n_g, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
-  v_buf0 = jnp.zeros((bsz, n_g, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  k_buf0 = jnp.zeros((bsz, n_g, cfg.n_global_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
+  v_buf0 = jnp.zeros((bsz, n_g, cfg.n_global_kv_heads, seq_len, cfg.head_dim), dtype=dtype)
   bnd0 = make_zero_v3_trunk_boundary(bsz, cfg)
 
   def _body(carry, xs):
@@ -1636,8 +1661,8 @@ def _loom_v3_trunk_bwd(cfg: LoomYAMv3Config, residuals, cotangents):
   def _rev(carry, xs):
     dp, dka, dva, dbnd_next = carry
     c, tok_c, e23_c, e2_c, doc_c, pos_c, bnd_c, dx_c, dm_c = xs
-    dnk_f32 = jax.lax.dynamic_slice(dka, (0, 0, 0, c * w, 0), (bsz, n_g, cfg.n_kv_heads, w, cfg.head_dim))
-    dnv_f32 = jax.lax.dynamic_slice(dva, (0, 0, 0, c * w, 0), (bsz, n_g, cfg.n_kv_heads, w, cfg.head_dim))
+    dnk_f32 = jax.lax.dynamic_slice(dka, (0, 0, 0, c * w, 0), (bsz, n_g, cfg.n_global_kv_heads, w, cfg.head_dim))
+    dnv_f32 = jax.lax.dynamic_slice(dva, (0, 0, 0, c * w, 0), (bsz, n_g, cfg.n_global_kv_heads, w, cfg.head_dim))
 
     def _one(p, tok, e23, e2, bnd_diff, kb, vb):
       bnd_full = bnd_diff._replace(prev_loc_doc=bnd_c.prev_loc_doc)
@@ -1684,7 +1709,7 @@ _run_loom_v3_trunk_custom_vjp.defvjp(_loom_v3_trunk_fwd, _loom_v3_trunk_bwd)
 # Pure YOCO Global Cross-Attention Coda (100% Parallel Across Chunks!)
 # =============================================================================
 class LoomV3YOCOCoda(nn.Module):
-  """4-layer Pure YOCO Global Cross-Attn Coda reading shared `g2` cache (chunk-checkpointed for HBM)."""
+  """4-layer Pure YOCO Global Cross-Attn Coda reading tied 2-layer MQA groups (chunk-checkpointed)."""
 
   cfg: LoomYAMv3Config
 
@@ -1704,8 +1729,8 @@ class LoomV3YOCOCoda(nn.Module):
       self,
       x_c: jax.Array,
       m_c: jax.Array,
-      k_glob: jax.Array,
-      v_glob: jax.Array,
+      k_glob_all: jax.Array,
+      v_glob_all: jax.Array,
       doc_c: jax.Array,
       pos_c: jax.Array,
       doc_glob_buf: jax.Array,
@@ -1715,8 +1740,9 @@ class LoomV3YOCOCoda(nn.Module):
     q_global_pos = chunk_idx * w + jnp.arange(w, dtype=jnp.int32)
     base_write_idx = 2 + 4 * self.cfg.n_exec_trunk_blocks
     for i, layer in enumerate(self.layers):
+      g_i = self.cfg.coda_kv_group_of_layer[i]
       x_c, m_c = layer(
-          x_c, m_c, k_glob, v_glob, q_global_pos, pos_c, doc_c, doc_glob_buf,
+          x_c, m_c, k_glob_all[:, g_i], v_glob_all[:, g_i], q_global_pos, pos_c, doc_c, doc_glob_buf,
           write_idx_start=base_write_idx + 2 * i,
       )
     return self.final_norm(x_c.astype(self.cfg.dtype))
@@ -1840,8 +1866,8 @@ class LoomYAMv3Model(nn.Module):
 
     if self.is_initializing():
       bnd0 = make_zero_v3_trunk_boundary(bsz, cfg)
-      k_buf0 = jnp.zeros((bsz, cfg.n_global_kv_groups, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
-      v_buf0 = jnp.zeros((bsz, cfg.n_global_kv_groups, cfg.n_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+      k_buf0 = jnp.zeros((bsz, cfg.n_global_kv_groups, cfg.n_global_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
+      v_buf0 = jnp.zeros((bsz, cfg.n_global_kv_groups, cfg.n_global_kv_heads, seq_len, cfg.head_dim), dtype=cfg.dtype)
       x0, m0, nk0, nv0, _ = self.trunk(
           tok_chunks[0],
           e23_chunks[0] if e23_chunks is not None else None,
@@ -1869,9 +1895,7 @@ class LoomYAMv3Model(nn.Module):
             trunk_params, tok_chunks, e23_chunks, e2_chunks, doc_chunks, pos_chunks, doc_ids, cfg
         )
 
-    k_coda = k_buf[:, cfg.coda_kv_group]  # [B, H_kv, T, d_h]
-    v_coda = v_buf[:, cfg.coda_kv_group]
-    hidden = self.coda(x_chunks, m_chunks_out, k_coda, v_coda, doc_chunks, pos_chunks, doc_ids)
+    hidden = self.coda(x_chunks, m_chunks_out, k_buf, v_buf, doc_chunks, pos_chunks, doc_ids)
 
     # lm_w has shape [vocab_size, d_model] matching chunked_linear_cross_entropy
     if cfg.tie_embeddings:

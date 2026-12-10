@@ -60,7 +60,7 @@ def test_v3_forward_and_custom_vjp_gradient_parity():
       eos_token_id=0,
       donor_embed_dim=32,
       trunk_block_schedule=(0, 1, 2, 3, 1, 2, 3),
-      kv_write_after_exec_blocks=(3, 5, 6),
+      kv_write_after_exec_blocks=(0, 2, 4, 5, 6, 6),
   )
   model = LoomYAMv3Model(cfg)
   rng = jax.random.PRNGKey(7)
@@ -205,7 +205,12 @@ def test_v3_coupled_pass_init_and_small_100m_budget():
   counts = count_v3_parameters(shapes)
   assert cfg100.n_physical_layers == 12
   assert cfg100.n_exec_layers == 30
-  assert cfg100.global_kv_bytes_per_token_bf16 == 3072  # 3 groups x 2 H_kv x 128 x 2 x 2B
+  assert cfg100.loom_d_k == 16
+  assert cfg100.n_kv_heads == 2
+  assert cfg100.n_global_kv_heads == 1
+  assert cfg100.n_global_kv_groups == 6
+  assert cfg100.coda_kv_group_of_layer == (4, 4, 5, 5)
+  assert cfg100.global_kv_bytes_per_token_bf16 == 3072  # 6 groups x 1 H_kv_glob x 128 x 2 x 2B
   assert 70_000_000 < counts["total"] < 140_000_000, f"Unexpected small_100m param count: {counts}"
   assert counts["exec_ctrls_per_pass"] / counts["total"] < 0.12
 
@@ -233,16 +238,37 @@ def test_v3_coupled_pass_init_and_small_100m_budget():
     if grp == "muon":
       assert k_path.endswith("/kernel") and "lm_head" not in k_path, f"Non-kernel {k_path} got muon!"
 
-  # 4. Verify coda_rope=False rejects sharing coda_kv_group with Trunk blocks (SWA/Global Q parity)
+  # 4. Verify coda_rope=False rejects overlapping coda_kv_group_of_layer with Trunk blocks (SWA/Global Q parity)
   try:
     LoomYAMv3Config.tiny_test(
         coda_rope=False,
-        trunk_kv_group_of_block=(0, 0, 1, 2),
-        coda_kv_group=2,
+        trunk_kv_group_of_block=(0, 1, 2, 3),
+        coda_kv_group_of_layer=(3, 3, 5, 5),
     )
-    raise AssertionError("Expected ValueError when coda_rope=False shares coda_kv_group with Trunk")
+    raise AssertionError("Expected ValueError when coda_rope=False overlaps coda_kv_group_of_layer with Trunk")
   except ValueError:
     pass
+
+  # 5. Verify coda_rope=True vs False leaves Trunk global keys g0..g3 bit-exact identical while changing g4, g5
+  from yam.loom_v3 import _loom_v3_trunk_fwd
+
+  cfg_r1 = LoomYAMv3Config.tiny_test(coda_rope=True)
+  cfg_r0 = LoomYAMv3Config.tiny_test(coda_rope=False)
+  ids = jax.random.randint(jax.random.PRNGKey(77), (1, cfg_r1.seq_len), 1, cfg_r1.vocab_size, dtype=jnp.int32)
+  doc_ids, doc_pos = make_doc_ids_and_positions(ids, cfg_r1.eos_token_id)
+  p_r1 = LoomYAMv3Model(cfg_r1).init(jax.random.PRNGKey(1), ids)["params"]
+  tok_e = p_r1["tok_emb"]["embedding"][ids].astype(cfg_r1.dtype)
+  w = cfg_r1.chunk_size
+  m_c = cfg_r1.seq_len // w
+  tok_c = tok_e.reshape(1, m_c, w, cfg_r1.d_model).swapaxes(0, 1)
+  doc_c = doc_ids.reshape(1, m_c, w).swapaxes(0, 1)
+  pos_c = doc_pos.reshape(1, m_c, w).swapaxes(0, 1)
+  e23_c = jnp.zeros((m_c, 1, w, cfg_r1.external_engram_dim_23), dtype=cfg_r1.dtype)
+  e2_c = jnp.zeros((m_c, 1, w, cfg_r1.external_engram_dim_2), dtype=cfg_r1.dtype)
+  (_, _, k_buf_r1, _), _ = _loom_v3_trunk_fwd(p_r1["trunk"], tok_c, e23_c, e2_c, doc_c, pos_c, doc_ids, cfg_r1)
+  (_, _, k_buf_r0, _), _ = _loom_v3_trunk_fwd(p_r1["trunk"], tok_c, e23_c, e2_c, doc_c, pos_c, doc_ids, cfg_r0)
+  np.testing.assert_array_equal(np.array(k_buf_r1[:, :4]), np.array(k_buf_r0[:, :4]))
+  assert float(jnp.max(jnp.abs(k_buf_r1[:, 4:] - k_buf_r0[:, 4:]))) > 1e-4
 
 
 def test_v3_train_step_and_stream_stability():

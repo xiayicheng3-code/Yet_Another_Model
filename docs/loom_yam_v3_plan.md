@@ -224,8 +224,14 @@ $$\text{Bytes/tok (BF16)} = 2\,d\,B_{\text{tot}} + 4\,\frac{L\,H_{\text{kv}}}{G}
 
 ## 10. Locked Loom-YAM v3 Toy-Scale Decisions (`yam/loom_v3.py`)
 
-- **Attention Exclusive Self-Attention (`attn_xsa_mode`):** Supports all three modes (`"none"`, `"xsa"`, `"xsa_relu"`) on both Trunk Loom-Attn (against `v_loc`) and YOCO Coda (against token $t$'s own `g2` value in `v_glob`), **defaulting to `"xsa_relu"`** in Loom-YAM v3:
+- **Attention Exclusive Self-Attention (`attn_xsa_mode`):** Supports all three modes (`"none"`, `"xsa"`, `"xsa_relu"`) on both Trunk Loom-Attn (against `v_loc`) and YOCO Coda (against token $t$'s own assigned Coda global value in `v_glob`), **defaulting to `"xsa_relu"`** in Loom-YAM v3:
   $$y_t^{\text{XSA+}} = y_t - \operatorname{ReLU}(\langle y_t, \hat{v}_t \rangle)\,\hat{v}_t$$
   Because attention weights $\alpha_{t,s} \ge 0$, the sign of $\langle y_t, \hat{v}_t \rangle$ is strictly basis-invariant under any orthogonal transform or sign flip of $W_V / W_O$. One-sided `"xsa_relu"` strips redundant positive self-echo (already carried by `o_bypass`) while preserving negative $-v_t$ cancellation / wipe-out across `K = 4` looped passes, at zero extra parameters and zero KV cost.
-- **3-Group Shared Global GQA & Matched RoPE:** `4:1` GQA (`N_HEADS = 8`, `N_KV_HEADS = 2`, `3.00 KiB/tok` BF16 / `1.50 KiB/tok` FP8 across `g0, g1, g2`, zero TPA). Trunk `Q`, `K_loc`, `g0`, and `g1` are always RoPE-matched (`25%` partial RoPE / `75%` NoPE); only YOCO Coda (`g2` + Coda `Q`) toggles via `coda_rope` (default `True`).
+- **Matrix Memory Width (`LOOM_D_K = 16`):** Reduced from `32` (`8× d_model`) to `16` (`16 × 128 = 2,048 = 4× d_model`), matching vanilla LoomPythia-2.8B's exact slots-per-head ratio (`d_k / n_heads = 2.0`), halving FP32 `M` HBM/VPU traffic (`16 → 8 MiB/chunk`), and tightening attention/FFN port specialization.
+- **Decoupled Local SWA GQA (`H_kv = 2`) + 6-Group Global MQA (`H_kv_glob = 1`) & Matched RoPE:**
+  - **Local SWA-256 (Causal Trunk):** Keeps `4:1` GQA (`N_HEADS = 8`, `N_KV_HEADS = 2`, constant `O(256)` cache) so local syntax/copying information flows freely inside the trunk.
+  - **Global KV (6-Group MQA, zero TPA):** `N_GLOBAL_KV_GROUPS = 6`, `N_GLOBAL_KV_HEADS = 1` → exact same **`3.00 KiB/tok` BF16 / `1.50 KiB/tok` FP8** RAM as `3 × GQA-2`, while cutting long-context decode global KV reads in **exact half** (`17` vs `34` head-reads/tok = `8.5` vs `17.0 KiB/tok`):
+    - `g0..g3` (`trunk_kv_group_of_block = (0, 1, 2, 3)`, tapped at `exec_blk = 0, 3, 6, 9`): 1 dedicated MQA global cache per physical Trunk block `B0..B3`.
+    - `g4, g5` (both tapped at Trunk exit `exec_blk = 12`): tied 2-layer YOCO Coda groups (`coda_kv_group_of_layer = (4, 4, 5, 5)`, i.e. `Coda_0,1 → g4` and `Coda_2,3 → g5`), keeping Coda 100% YOCO-parallel.
+  - **Matched RoPE:** Trunk `Q`, `K_loc`, and `g0..g3` are always RoPE-matched (`25%` partial RoPE / `75%` NoPE); only YOCO Coda (`g4, g5` + Coda `Q`) toggles via `coda_rope` (default `True`).
 - **FFN Orthogonalization (`XSA+` on FFN):** Deferred until after training and probing Toy Run 1.
