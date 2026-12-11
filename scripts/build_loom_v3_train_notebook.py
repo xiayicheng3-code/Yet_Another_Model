@@ -665,6 +665,8 @@ class _CachedLiveValSampler:
     if len(self._cache) < self._eval_steps:
       batch = self._inner.sample_windows(n_seqs, step=0)
       self._cache.append(batch)
+      if len(self._cache) == self._eval_steps:
+        self._inner = None  # The fixed validation set no longer needs live iterators or shuffle buffers.
       return batch
     batch = self._cache[self._cursor % len(self._cache)]
     self._cursor += 1
@@ -1134,6 +1136,7 @@ else:
                 params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding),
                 jax.device_put(vde, eval_donor_sharding), jax.device_put(ve23, eval_donor_sharding),
             )
+            del vde, ve23
           else:
             vl, n_valid = eval_step(params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding))
           val_losses.append((float(vl), int(n_valid)))
