@@ -13,7 +13,7 @@ from scripts.build_loom_v3_train_notebook import CELL_10_V3_DONOR_AND_PREFETCH
 
 
 def _classes(**overrides):
-  names = {"DonorArtifactBundle", "LoomDonorPrefetchLoader", "_LiveOverTokStreamSamplerV3"}
+  names = {"DonorArtifactBundle", "LoomDonorPrefetchLoader", "_LiveOverTokStreamSamplerV3", "_PreTokSplitSampler"}
   nodes = [node for node in ast.parse(CELL_10_V3_DONOR_AND_PREFETCH).body
            if isinstance(node, ast.ClassDef) and node.name in names]
   ns = dict(np=np, queue=queue, threading=threading, os=os, ThreadPoolExecutor=ThreadPoolExecutor, **overrides)
