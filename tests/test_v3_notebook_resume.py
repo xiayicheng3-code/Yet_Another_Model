@@ -28,7 +28,8 @@ def test_v3_pretokenized_resume_with_changed_batch(tmp_path):
       src = "".join(cell["source"])
       if cell["id"] == "cell-01-hyperparams":
         exec(src.replace("QUICK_TINY_TEST = False", "QUICK_TINY_TEST = True"), ns)
-        ns.update(DONOR_SEARCH_DIRS=[str(tmp_path)], CKPT_DIR=str(ckpts), CKPT_SEARCH_DIRS=[str(ckpts)],
+        ns.update(AUTO_INSTALL_DEPS=False, DONOR_SEARCH_DIRS=[str(tmp_path)],
+                  CKPT_DIR=str(ckpts), CKPT_SEARCH_DIRS=[str(ckpts)],
                   AUTO_RESUME_LATEST=True, SAVE_FINAL_CKPT=True, TOTAL_STEPS=total,
                   BATCH_PER_DEV=batch, GRAD_ACCUM=1, LOG_EVERY=1, EVAL_EVERY=1, EVAL_STEPS=1,
                   SEQ_LEN=8, CHUNK_SIZE=4, TRUNK_BLOCK_SCHEDULE=(0,), N_TRUNK_BLOCKS=1,
@@ -38,6 +39,7 @@ def test_v3_pretokenized_resume_with_changed_batch(tmp_path):
         exec(compile(src, cell["id"], "exec"), ns)
     assert ns["ACTIVE_DATA_MODE"] == "pretokenized"
     assert ns["history"]["step"] == [total]
+    assert ns["history"]["val_step"] == [total]
     assert np.isfinite(ns["history"]["loss"] + ns["history"]["val_loss"]).all()
     ndev = ns["n_devices"]
     expected_tokens = (8 if total == 1 else 24) * ndev
