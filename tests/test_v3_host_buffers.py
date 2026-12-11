@@ -13,12 +13,33 @@ from scripts.build_loom_v3_train_notebook import CELL_10_V3_DONOR_AND_PREFETCH
 
 
 def _classes(**overrides):
-  names = {"DonorArtifactBundle", "LoomDonorPrefetchLoader", "_LiveOverTokStreamSamplerV3", "_PreTokSplitSampler"}
+  names = {"DonorArtifactBundle", "LoomDonorPrefetchLoader", "_LiveOverTokStreamSamplerV3",
+           "_CachedLiveValSampler", "_PreTokSplitSampler"}
   nodes = [node for node in ast.parse(CELL_10_V3_DONOR_AND_PREFETCH).body
            if isinstance(node, ast.ClassDef) and node.name in names]
   ns = dict(np=np, queue=queue, threading=threading, os=os, ThreadPoolExecutor=ThreadPoolExecutor, **overrides)
   exec("from __future__ import annotations\n" + "\n".join(ast.unparse(node) for node in nodes), ns)
   return ns
+
+
+def test_filled_validation_cache_releases_live_sampler():
+  ns = _classes()
+
+  class Live:
+    def __init__(self, **kwargs):
+      self.calls = 0
+
+    def sample_windows(self, n_seqs, step):
+      self.calls += 1
+      return (np.full(n_seqs, self.calls),) * 5
+
+  ns["_LiveOverTokStreamSamplerV3"] = Live
+  val = ns["_CachedLiveValSampler"]([], None, 4, 8, 1, eval_steps=2)
+  first = val.sample_windows(2)
+  assert val._inner is not None
+  second = val.sample_windows(2)
+  assert val._inner is None
+  assert val.sample_windows(2) is first and val.sample_windows(2) is second
 
 
 @pytest.mark.parametrize("depth", [0, 2])
