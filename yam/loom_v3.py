@@ -1562,7 +1562,9 @@ class LoomV3RecurrentTrunkStep(nn.Module):
       return (x_c, m_c, ec_c, xt_buf, mt_buf), (m_next, ms_next, kl_n, vl_n, ck_n, cv_n)
 
     (x_out, m_out, next_ec, x_taps, m_taps), (mamba_xs, ms_xs, kl_xs, vl_xs, ck_xs, cv_xs) = jax.lax.scan(
-        _exec_block_body,
+        # The chunk VJP replays this scan. Save block inputs, not 13 sets of
+        # attention, Mamba and FFN intermediates, for its reverse pass.
+        jax.checkpoint(_exec_block_body, prevent_cse=False),
         (x_f32, m_f32, boundary.prev_engram_conv, x_taps0, m_taps0),
         (exec_idx_xs, phys_blk_xs, kv_grp_xs, write_idx_xs, ctrl_params,
          mamba_prev_xs, mshift_prev_xs, kl_prev_xs, vl_prev_xs, ck_prev_xs, cv_prev_xs),
