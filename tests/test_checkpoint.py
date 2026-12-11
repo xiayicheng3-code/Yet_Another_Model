@@ -189,6 +189,26 @@ def test_discover_picks_newest_step_across_multiple_mounted_kaggle_datasets(tmp_
   assert selected.path == ds3_flat.resolve()
   assert selected.step == 12000
 
+  # Deep Kaggle mount layout (depth 6 under /kaggle/input):
+  # /kaggle/input/datasets/<user>/<slug>/checkpoints/<run>/step_015000
+  deep_ckpt = _make_fake_orbax_dir(
+      kaggle_input / "datasets" / "alice" / "yam2small96m-base" / "checkpoints" / "loom_v2_loop2_16k" / "step_015000",
+      step=15000,
+      model_cfg=cfg_800m,
+      saved_at_unix=4000.0,
+  )
+  selected_deep = resolve_resume_checkpoint(
+      resume_ckpt_path=None,
+      auto_resume_latest=True,
+      search_dirs=[kaggle_input],
+      ckpt_dir=working,
+      model_cfg=cfg_800m,
+      verbose=False,
+  )
+  assert selected_deep is not None
+  assert selected_deep.path == deep_ckpt.resolve()
+  assert selected_deep.step == 15000
+
 
 def test_arch_signature_allows_seq_len_and_backend_changes():
   # Stage 2/3 long-context extension or backend switch (online_einsum -> coda_splash) stays compatible
@@ -358,3 +378,24 @@ def test_config_validations():
     TrainConfig(remaining_quota_hours=-0.5)
   with pytest.raises(ValueError, match="quota_safety_margin_hours"):
     TrainConfig(quota_safety_margin_hours=-1.0)
+
+
+def test_discover_kaggle_notebook_output_mount_depth_6(tmp_path):
+  """Kaggle mounts attached notebook outputs under /kaggle/input/notebooks/<user>/<slug>/... (depth 6)."""
+  cfg = YAMConfig.small_150m()
+  kaggle_input = tmp_path / "kaggle" / "input"
+  nb_ckpt = _make_fake_orbax_dir(
+      kaggle_input / "notebooks" / "xiayicheng3gmailcom" / "yam2small96m" / "checkpoints" / "loom_v2_loop2_16k" / "step_006000",
+      step=6000,
+      model_cfg=cfg,
+  )
+  selected = resolve_resume_checkpoint(
+      auto_resume_latest=True,
+      search_dirs=[kaggle_input],
+      model_cfg=cfg,
+      verbose=False,
+  )
+  assert selected is not None
+  assert selected.step == 6000
+  assert selected.path == nb_ckpt.resolve()
+

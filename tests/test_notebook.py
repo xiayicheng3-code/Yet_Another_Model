@@ -31,6 +31,10 @@ def test_committed_notebooks_match_builders():
       ("build_loom_v2_bench_notebook.py", "build_loom_v2_notebook", "yam_loom_v2_bench_tpu_v5e8.ipynb"),
       ("build_loom_v2_cpu_prep_notebook.py", "build_loom_v2_cpu_prep_notebook", "yam_loom_v2_cpu_prep_kaggle.ipynb"),
       ("build_loom_v2_train_notebook.py", "build_loom_v2_train_notebook", "yam_loom_v2_train_kaggle_tpu_v5e8.ipynb"),
+      ("build_loom_v2_probe_notebook.py", "build_loom_v2_probe_notebook", "yam_loom_v2_probe_kaggle.ipynb"),
+      ("build_loom_v2_causal_depth_probe_notebook.py", "build_loom_v2_causal_depth_probe_notebook", "yam_loom_v2_causal_depth_probe_kaggle.ipynb"),
+      ("build_loompythia_causal_depth_probe_notebook.py", "build_loompythia_causal_depth_probe_notebook", "loompythia_causal_depth_probe_kaggle.ipynb"),
+      ("build_loom_v3_train_notebook.py", "build_loom_v3_train_notebook", "yam_loom_v3_train_kaggle_tpu_v5e8.ipynb"),
   ]
   for script_name, fn_name, nb_name in pairs:
     mod = _load_builder(script_name)

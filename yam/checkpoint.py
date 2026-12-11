@@ -323,7 +323,7 @@ def _build_candidate(
 def discover_checkpoints(
     search_dirs: Sequence[str | Path],
     model_cfg: YAMConfig | None = None,
-    max_depth: int = 5,
+    max_depth: int = 8,
 ) -> tuple[list[CheckpointCandidate], list[CheckpointCandidate]]:
   """Recursively find all valid Orbax checkpoints under `search_dirs`.
 
@@ -627,7 +627,7 @@ def restore_checkpoint(
 def restore_jax_compilation_cache(
     cache_dir: str | Path,
     search_dirs: Sequence[str | Path] = ("/kaggle/input",),
-    max_depth: int = 4,
+    max_depth: int = 8,
     configure_jax: bool = True,
 ) -> tuple[Path, int, list[Path]]:
   """Seed a writable JAX persistent compilation cache from read-only mounted datasets.

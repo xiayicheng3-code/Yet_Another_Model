@@ -451,7 +451,7 @@ class DonorArtifactBundle:
       self._gather_pool = None
 
   @classmethod
-  def discover(cls, search_dirs: Sequence[str | Path], max_depth: int = 4) -> "DonorArtifactBundle":
+  def discover(cls, search_dirs: Sequence[str | Path], max_depth: int = 8) -> "DonorArtifactBundle":
     """Scan `search_dirs` for one or more `qwen4_donor_manifest.json` files and merge them."""
     bundle = cls()
     found_paths: list[Path] = []
