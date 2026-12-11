@@ -670,14 +670,17 @@ class DonorArtifactBundle:
         e23_f[s0:s1] = vals_s.reshape(s1 - s0, self.engram_dim_23)
 
     n_workers = self.gather_workers
+    # Bound advanced-indexing and dequantization scratch independently of the
+    # optimizer batch size (2048 tokens x 2048 FP16 features = 8 MiB/worker).
+    tile = min(2048, max(1, (n_tok + n_workers - 1) // n_workers))
+    slices = ((i, min(i + tile, n_tok)) for i in range(0, n_tok, tile))
     if n_workers > 1 and n_tok >= 4096:
       if self._gather_pool is None:
         self._gather_pool = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="loom-gather")
-      chunk = (n_tok + n_workers - 1) // n_workers
-      slices = [(i, min(i + chunk, n_tok)) for i in range(0, n_tok, chunk)]
       list(self._gather_pool.map(_fill_slice, slices))
     else:
-      _fill_slice((0, n_tok))
+      for bounds in slices:
+        _fill_slice(bounds)
 
     donor_emb = donor_emb_f.reshape(lead + (self.donor_embed_dim if do_de else 1,))
     e23 = e23_f.reshape(lead + (self.engram_dim_23 if do_eg else 1,))

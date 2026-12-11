@@ -134,7 +134,7 @@ DTYPE = "auto"
 
 # --- 2. Training & Optimizer (Muon + AdamW) ---
 # On TPU v5e-8 (8 chips): B/dev=4 x accum=4 = 128 seqs/step = 262,144 tok/step
-# (Keep B/dev=4 at chunk_size=256 + 30 eff. layers for safe <12 GiB/chip HBM on 16 GiB v5e!)
+# Use scripts/profile_loom_v3_step.py to check the compile-time per-chip buffer budget.
 BATCH_PER_DEV = 4
 GRAD_ACCUM = 4
 TOTAL_STEPS = 6_000
@@ -157,10 +157,10 @@ DONOR_SEARCH_DIRS = (
     "/kaggle/working/qwen4_donor_16k",
 )
 AUTO_SYNC_VOCAB_FROM_DONOR = True
-PRELOAD_DONOR_TO_RAM = "auto"
+PRELOAD_DONOR_TO_RAM = False    # Mmap the tables; opt into eager copies only with enough host RAM.
 
 DATA_MODE = "auto"              # "auto" -> pretokenized if mounted else live "mix" (or "synthetic" in tiny)
-PREFETCH_BATCHES = 2            # 2 steps x ~2 GiB donor tensors = ~4 GiB host RAM (plenty of slack for TPU overlap)
+PREFETCH_BATCHES = 2            # Queue compact token IDs; expand donor features only for the current step.
 OVERTOK_WORKERS = 4
 GATHER_WORKERS = 0
 ENABLE_WSD_STAGE2_MIX = True
@@ -747,7 +747,7 @@ class LoomDonorPrefetchLoader:
     self._thread: threading.Thread | None = None
     self._sentinel = object()
 
-  def _make_one_step_batch(self, step_i: int):
+  def _sample_ids(self, step_i: int):
     n_seqs = self.grad_accum * self.global_batch
     if isinstance(self.sampler, _LiveOverTokStreamSamplerV3):
       x, y, u2, u1, u0 = self.sampler.sample_windows(n_seqs, step=step_i)
@@ -761,6 +761,12 @@ class LoomDonorPrefetchLoader:
     u2 = u2.reshape(self.grad_accum, self.global_batch, seq_len)
     u1 = u1.reshape(self.grad_accum, self.global_batch, seq_len)
     u0 = u0.reshape(self.grad_accum, self.global_batch, seq_len)
+    return (x, y, u2, u1, u0)
+
+  def _materialize(self, ids):
+    if not self.use_donor_inputs:
+      return ids
+    x, y, u2, u1, u0 = ids
     de, e23 = self.donor.gather_donor_tensors(
         u2, u1, u0, want_donor_embed=self.want_donor_embed, want_engram=self.want_engram
     )
@@ -771,7 +777,7 @@ class LoomDonorPrefetchLoader:
       for step_i in range(self.start_step + 1, self.total_steps + 1):
         if self._stop.is_set():
           break
-        batch = self._make_one_step_batch(step_i)
+        batch = self._sample_ids(step_i)
         while not self._stop.is_set():
           try:
             self._q.put(batch, timeout=0.2)
@@ -804,7 +810,7 @@ class LoomDonorPrefetchLoader:
       effective_session_minutes: float | None = None,
   ):
     if self.prefetch_batches <= 0:
-      return self._make_one_step_batch(step_i)
+      return self._materialize(self._sample_ids(step_i))
     while True:
       try:
         item = self._q.get(timeout=0.5)
@@ -824,7 +830,7 @@ class LoomDonorPrefetchLoader:
         if self._error is not None:
           raise self._error
         raise StopIteration("Prefetch queue exhausted early")
-      return item
+      return self._materialize(item)
 
   def __exit__(self, exc_type, exc_val, exc_tb) -> None:
     self._stop.set()
@@ -1122,12 +1128,14 @@ else:
             jax.device_put(x_np, batch_sharding), jax.device_put(y_np, batch_sharding),
             jax.device_put(de_np, donor_sharding), jax.device_put(e23_np, donor_sharding),
         )
+        del de_np, e23_np
       else:
         x_np, y_np = batch
         step, params, opt_state, metrics = train_step(
             step, params, opt_state,
             jax.device_put(x_np, batch_sharding), jax.device_put(y_np, batch_sharding),
         )
+      del batch, x_np, y_np
       steps_since_t0 += 1
       lv_now = float(metrics["loss"])
       gn_now = float(metrics["grad_norm"])
