@@ -235,3 +235,52 @@ $$\text{Bytes/tok (BF16)} = 2\,d\,B_{\text{tot}} + 4\,\frac{L\,H_{\text{kv}}}{G}
     - `g4, g5` (both tapped at Trunk exit `exec_blk = 12`): tied 2-layer YOCO Coda groups (`coda_kv_group_of_layer = (4, 4, 5, 5)`, i.e. `Coda_0,1 → g4` and `Coda_2,3 → g5`), keeping Coda 100% YOCO-parallel.
   - **Matched RoPE:** Trunk `Q`, `K_loc`, and `g0..g3` are always RoPE-matched (`25%` partial RoPE / `75%` NoPE); only YOCO Coda (`g4, g5` + Coda `Q`) toggles via `coda_rope` (default `True`).
 - **FFN Orthogonalization (`XSA+` on FFN):** Deferred until after training and probing Toy Run 1.
+
+---
+
+## 11. Related Work & Research Lineage: Chunkwise Recurrent Global KV
+
+Loom-YAM's **Chunkwise Recurrent Global KV** (intra-chunk parallel `SWA-256 (GQA-2)` + `Mamba-3` + `Loom` matrix memory `M`, cross-chunk deep-to-shallow multi-group `MQA-1` global KV taps `g0..g3` merged via Joint-Softmax, exact chunk-checkpointed `custom_vjp` BPTT, and 100% parallel YOCO Coda `g4, g5`) sits at the intersection of four distinct literature branches:
+
+### 11.1 Deep-to-Shallow (Top-Down) Cross-Layer KV Feedback
+*Exposing deeper past-token representations to shallower layers of future tokens.*
+
+| Paper | Year / arXiv | Core Mechanism | Difference from Loom-YAM v3 |
+|---|---|---|---|
+| **Feedback Transformer** (Fan et al.) | 2020/21 · `2002.09402` | Every layer attends to a weighted sum of all layers (or top layer) of past tokens. | Strictly $O(T)$ token-sequential training — unscalable. |
+| **Block-Recurrent Transformers (§4.4 Block Feedback)** (Hutchins et al.) | 2022 · `2203.07852` | Chunk-parallel SWA (`W = 512`) + all layers cross-attend to recurrent block states from prior chunks. | Compresses prior chunks into a fixed-size state bank rather than exact per-token global KV. |
+| **Layer-Condensed KV Cache (LCKV)** (Wu & Tu) | 2024 · `2405.10637` | Condensed layers read KV from the top layer (+ shallow warmup layers with same-depth KV). | Uses **Jacobi iteration** for approximate parallel training (extra full passes + train–inference mismatch). |
+| **WhiteMatter** | Aug/Sep 2026 · `2608.18486` | Token-adaptive router mixes all $L$ layer states into $k$ KV channels (`-7.7%` PPL full-cache, `-5.9%` half-cache). | Upgrades Jacobi to **Cyclic Gauss–Seidel** (strided groups) — still an approximate multi-pass solver with higher prefill cost. |
+| **Full-Bandwidth Transformer** & **Recurrent Looped Transformer (RLT)** (Zhang et al.) | Aug–Oct 2026 · `2608.08888`, `2610.07591` | Feeds top-layer state back into future steps; RLT pairs a causal encoder + recurrent decoder (per-layer SWA + global KV) and ablates **chunked feedback**. | Feeds back a single latent vector rather than multi-group per-token global KV taps; evaluates tiny 4-token chunks on algorithmic tasks. |
+
+### 11.2 Feedforward Cross-Layer KV Sharing & Causal Encoder–Decoder (CED) Asymmetry
+*Shrinking KV across layers and enabling decoder prefill bypass — strictly bottom-up (no deep-to-shallow feedback).*
+
+| Paper | Year / arXiv | Core Mechanism | Relation to Loom-YAM v3 |
+|---|---|---|---|
+| **Cross-Layer Attention (CLA)** (Brandon et al.) | 2024 · `2405.12981` | Adjacent layers share a single KV projection. | Direct ancestor of v3's tied 2-layer YOCO Coda groups `(4, 4, 5, 5)`. |
+| **You Only Cache Once (YOCO)** (Sun et al.) | 2024 · `2405.05254` | Constant-memory Self-Decoder writes 1 global KV read by Cross-Decoder layers (prefill early-exit). | Direct ancestor of v3's 4-layer pure YOCO Coda (`g4, g5`). |
+| **FusedKV / FusedKV-Lite** (Lin et al.) | ICLR 2026 · `2512.03870` | Reconstructs top-half KV from bottom/middle layers (`-50%` KV, lower PPL than vanilla). | Strictly feedforward: shallow layers cannot read deeper past-token KV. |
+| **Causal Encoder–Decoder (CED)** (DeepSeek-V4.1-Flash, formalized in Looped CED) | 2026 · `2611.13378` | Per-layer bounded SWA + sparse encoder global KV sources merged via **one unified Joint-Softmax**; decoder shares boundary KV. | Exact structural counterpart of v3's Joint-Softmax (`_strictly_causal_joint_chunk_attn_v3`), except strictly feedforward (no chunkwise deep-to-shallow feedback). |
+
+### 11.3 Looped / Recurrent-Depth Models with Shared KV Caches
+*Scaling computational depth $K\times$ without multiplying resident KV cache by $K$.*
+
+| Paper | Year / arXiv | Core Mechanism | Relation to Loom-YAM v3 |
+|---|---|---|---|
+| **Universal YOCO (YOCO-U)** (Sun et al.) | Apr 2026 · `2604.01220` | Places weight-tied recursion in the Self-Decoder *upstream* of the single global KV write. | Directly motivates looping the trunk upstream of the unlooped YOCO Coda. |
+| **LSTM-Style Looped Transformers with Shared KV Caches** | Oct 2026 · `2610.33360` | Prologue–tied-core–epilogue (`P + 1 + E` caches) trained with a 2-pass KV-consistency loss (`CE_1 + CE_2`). | Requires 2-pass approximate training due to token-level shared donor KV. |
+| **Looping Deeper Without Growing the KV Cache (Looped CED)** | Nov 2026 · `2611.13378` | Proves recurrence belongs in the **encoder** (refining global KV) and stochastic depth induces a fixed point making last-round KV sharing lossless (`36.8×` less KV, `3.6×` throughput on 552B MoE). | Validates v3's trunk-loop + YOCO-coda split; stochastic loop depth is a clean future ablation if we want variable-$K$ test-time unrolling. |
+| **Mixture-of-Loops Transformer (MoLT)** (Zhu et al., ByteDance Seed & HUST) | Nov 2026 · `2611.34923` | `MoLA` uses prior-loop KVs as cross-loop memory for parallel cross-layer recurrence at 400B-token scale. | Cross-loop KV reuse without chunkwise deep-to-shallow feedback across distant chunks. |
+
+### 11.4 Chunkwise / Segment Recurrence & Sequence-Axis KV Compression
+- **Transformer-XL** (Dai et al., 2019 · `1901.02860`) — segment-level KV carry (stop-grad lookback).
+- **Recurrent Memory Transformer (RMT)** (Bulatov et al., 2022 · `2207.06881`) — full BPTT across chunks via memory tokens.
+- **Key-Value Means (KVM)** (May 2026 · `2605.09877`) & **Kwai Summary Attention (KSA)** (EMNLP 2026) — chunk-parallel local SWA + compressed/summary distant KV.
+
+### 11.5 Positioning Summary
+- **Feedback Transformer (`2002.09402`)** achieves exact deep-to-shallow KV feedback but pays $O(T)$ token-sequential training.
+- **LCKV (`2405.10637`)** and **WhiteMatter (`2608.18486`)** restore parallel training via iterative solvers (Jacobi / Cyclic Gauss–Seidel), paying multi-pass compute and train–inference mismatch.
+- **YOCO (`2405.05254`)**, **YOCO-U (`2604.01220`)**, and **Looped CED (`2611.13378`)** keep exact parallel training and minimal KV, but remain strictly feedforward (shallow trunk layers cannot read deeper past-token KV).
+- **Loom-YAM v3** unifies all three with **zero solver approximation**: within each $W = 256$ chunk, all layers run fully parallel via local `SWA-256 (GQA-2)` + `Mamba-3` + `Loom` matrix memory `M`; across chunks ($c \to c+1$), deep/mid-trunk passes write exact multi-group `MQA-1` global KV taps (`g0..g3`) readable by all shallower trunk layers on future chunks via Joint-Softmax, trained with **exact chunk-checkpointed BPTT (`custom_vjp`)** and zero train–inference mismatch, topped by a 100% parallel **YOCO Coda (`g4, g5`)**.
+
