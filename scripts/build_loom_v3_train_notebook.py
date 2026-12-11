@@ -967,8 +967,9 @@ selected_ckpt = resolve_resume_checkpoint(
     verbose=True,
 )
 if selected_ckpt is not None:
-  step, params, opt_state = restore_checkpoint(
-      selected_ckpt.path, step, params, opt_state, load_weights_only=LOAD_WEIGHTS_ONLY
+  selected_ckpt, (step, params, opt_state) = restore_selected_checkpoint(
+      selected_ckpt, step, params, opt_state, load_weights_only=LOAD_WEIGHTS_ONLY, model_cfg=model_cfg,
+      fallback_dirs=(*CKPT_SEARCH_DIRS, train_cfg.ckpt_dir) if not RESUME_CKPT_PATH else (),
   )
   print(
       f"Resumed {'weights-only (step=0)' if LOAD_WEIGHTS_ONLY else f'full state @ step {int(step)}'} "

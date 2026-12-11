@@ -597,6 +597,7 @@ def loom_v3_arch_signature(model_cfg: LoomYAMv3Config) -> dict[str, Any]:
       "mamba3_headdim": int(model_cfg.mamba3_headdim),
       "mamba3_ngroups": int(model_cfg.mamba3_ngroups),
       "mamba3_mimo_rank": int(model_cfg.mamba3_mimo_rank),
+      "mamba3_num_rope_angles": model_cfg.to_mamba_yam_cfg().mamba3_num_rope_angles,
       "mamba3_outproj_norm": bool(model_cfg.mamba3_outproj_norm),
       "n_heads": int(model_cfg.n_heads),
       "n_kv_heads": int(model_cfg.n_kv_heads),
@@ -2351,33 +2352,3 @@ def make_v3_train_step(
     return new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm, "valid_tokens": count}
 
   return _single_step
-
-
-def _register_v3_arch_signature() -> None:
-  """Extend `arch_signature` (both in standalone notebook globals and `yam.checkpoint`) for v3."""
-  g = globals()
-  if "arch_signature" in g and callable(g["arch_signature"]):
-    _orig_nb = g["arch_signature"]
-    if not getattr(_orig_nb, "_supports_loom_v3", False):
-      def _wrapped_nb(model_cfg: Any) -> dict[str, Any]:
-        if hasattr(model_cfg, "n_global_kv_groups"):
-          return loom_v3_arch_signature(model_cfg)
-        return _orig_nb(model_cfg)
-      _wrapped_nb._supports_loom_v3 = True  # type: ignore[attr-defined]
-      g["arch_signature"] = _wrapped_nb
-  try:
-    import sys as _sys
-    _ckpt_mod = _sys.modules.get("yam.checkpoint")
-    if _ckpt_mod is not None and not getattr(_ckpt_mod.arch_signature, "_supports_loom_v3", False):
-      _orig_mod = _ckpt_mod.arch_signature
-      def _wrapped_mod(model_cfg: Any) -> dict[str, Any]:
-        if hasattr(model_cfg, "n_global_kv_groups"):
-          return loom_v3_arch_signature(model_cfg)
-        return _orig_mod(model_cfg)
-      _wrapped_mod._supports_loom_v3 = True  # type: ignore[attr-defined]
-      _ckpt_mod.arch_signature = _wrapped_mod
-  except Exception:
-    pass
-
-
-_register_v3_arch_signature()
