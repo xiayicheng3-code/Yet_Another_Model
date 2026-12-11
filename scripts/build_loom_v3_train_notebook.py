@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.build_loom_v2_train_notebook import (
     CELL_02_ENV,
     CELL_10_DONOR_AND_PREFETCH as _V2_CELL_10,
+    _PRETOK_SPLIT_SAMPLER_SRC,
     _code_cell,
     _md_cell,
     _strip_yam_imports,
@@ -134,7 +135,7 @@ DTYPE = "auto"
 
 # --- 2. Training & Optimizer (Muon + AdamW) ---
 # On TPU v5e-8 (8 chips): B/dev=4 x accum=4 = 128 seqs/step = 262,144 tok/step
-# (Keep B/dev=4 at chunk_size=256 + 30 eff. layers for safe <12 GiB/chip HBM on 16 GiB v5e!)
+# Use scripts/profile_loom_v3_step.py to check the compile-time per-chip buffer budget.
 BATCH_PER_DEV = 4
 GRAD_ACCUM = 4
 TOTAL_STEPS = 6_000
@@ -157,10 +158,10 @@ DONOR_SEARCH_DIRS = (
     "/kaggle/working/qwen4_donor_16k",
 )
 AUTO_SYNC_VOCAB_FROM_DONOR = True
-PRELOAD_DONOR_TO_RAM = "auto"
+PRELOAD_DONOR_TO_RAM = False    # Mmap the tables; opt into eager copies only with enough host RAM.
 
 DATA_MODE = "auto"              # "auto" -> pretokenized if mounted else live "mix" (or "synthetic" in tiny)
-PREFETCH_BATCHES = 2            # 2 steps x ~2 GiB donor tensors = ~4 GiB host RAM (plenty of slack for TPU overlap)
+PREFETCH_BATCHES = 2            # Queue compact token IDs; expand donor features only for the current step.
 OVERTOK_WORKERS = 4
 GATHER_WORKERS = 0
 ENABLE_WSD_STAGE2_MIX = True
@@ -399,39 +400,7 @@ class _SessionLimitReached(Exception):
   """Raised when the session/quota guard fires while waiting on data prefetch."""
 
 
-class _PreTokSplitSampler:
-  """Zero-copy memmapped sampler for pre-tokenized `(small_ids.u16, donor_u0/u1/u2.i32)` files."""
-
-  def __init__(self, base_dir: Path, meta: dict[str, Any], seq_len: int, seed: int) -> None:
-    n_tok = int(meta["n_tokens"])
-    small_dt = np.uint16 if meta.get("small_dtype", "uint16") == "uint16" else np.int32
-    self.small = np.memmap(base_dir / meta["small_ids"], dtype=small_dt, mode="r", shape=(n_tok,))
-    self.u0 = np.memmap(base_dir / meta["donor_u0"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.u1 = np.memmap(base_dir / meta["donor_u1"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.u2 = np.memmap(base_dir / meta["donor_u2"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.seq_len = int(seq_len)
-    self.max_start = n_tok - (self.seq_len + 1)
-    if self.max_start <= 0:
-      raise ValueError(f"Pre-tokenized split has {n_tok} tokens <= seq_len+1 ({self.seq_len + 1})")
-    self.base_seed = int(seed)
-    self.rng = np.random.default_rng(self.base_seed)
-
-  def reset_for_step(self, start_step: int, n_seqs_per_step: int) -> None:
-    """Fast-forward RNG to exact step `start_step` so resumed windows match an uninterrupted run."""
-    self.rng = np.random.default_rng(self.base_seed)
-    n_seqs = int(n_seqs_per_step)
-    if start_step > 0 and n_seqs > 0:
-      for _ in range(int(start_step)):
-        self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
-
-  def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    starts = self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
-    offsets = np.arange(self.seq_len + 1, dtype=np.int64)[None, :]
-    idx = starts[:, None] + offsets
-    s_win = self.small[idx].astype(np.int32, copy=False)
-    idx_in = idx[:, :-1]
-    return s_win[:, :-1], s_win[:, 1:], self.u2[idx_in], self.u1[idx_in], self.u0[idx_in]
-
+''' + _PRETOK_SPLIT_SAMPLER_SRC + '''
 
 class _LiveOverTokStreamSamplerV3:
   """Streams weighted HF texts with per-doc token cap & packed-window reservoir shuffle buffer."""
@@ -696,6 +665,8 @@ class _CachedLiveValSampler:
     if len(self._cache) < self._eval_steps:
       batch = self._inner.sample_windows(n_seqs, step=0)
       self._cache.append(batch)
+      if len(self._cache) == self._eval_steps:
+        self._inner = None  # The fixed validation set no longer needs live iterators or shuffle buffers.
       return batch
     batch = self._cache[self._cursor % len(self._cache)]
     self._cursor += 1
@@ -746,8 +717,9 @@ class LoomDonorPrefetchLoader:
     self._error: BaseException | None = None
     self._thread: threading.Thread | None = None
     self._sentinel = object()
+    self.consumed_pretok_rng = None
 
-  def _make_one_step_batch(self, step_i: int):
+  def _sample_ids(self, step_i: int):
     n_seqs = self.grad_accum * self.global_batch
     if isinstance(self.sampler, _LiveOverTokStreamSamplerV3):
       x, y, u2, u1, u0 = self.sampler.sample_windows(n_seqs, step=step_i)
@@ -756,11 +728,20 @@ class LoomDonorPrefetchLoader:
     seq_len = x.shape[1]
     x = x.reshape(self.grad_accum, self.global_batch, seq_len)
     y = y.reshape(self.grad_accum, self.global_batch, seq_len)
+    # Snapshot this batch's cursor before the producer samples the next one.
+    cursor = self.sampler.rng.bit_generator.state if isinstance(self.sampler, _PreTokSplitSampler) else None
     if not self.use_donor_inputs:
-      return (x, y)
+      return (x, y), cursor
     u2 = u2.reshape(self.grad_accum, self.global_batch, seq_len)
     u1 = u1.reshape(self.grad_accum, self.global_batch, seq_len)
     u0 = u0.reshape(self.grad_accum, self.global_batch, seq_len)
+    return (x, y, u2, u1, u0), cursor
+
+  def _materialize(self, item):
+    ids, self.consumed_pretok_rng = item
+    if not self.use_donor_inputs:
+      return ids
+    x, y, u2, u1, u0 = ids
     de, e23 = self.donor.gather_donor_tensors(
         u2, u1, u0, want_donor_embed=self.want_donor_embed, want_engram=self.want_engram
     )
@@ -771,7 +752,7 @@ class LoomDonorPrefetchLoader:
       for step_i in range(self.start_step + 1, self.total_steps + 1):
         if self._stop.is_set():
           break
-        batch = self._make_one_step_batch(step_i)
+        batch = self._sample_ids(step_i)
         while not self._stop.is_set():
           try:
             self._q.put(batch, timeout=0.2)
@@ -804,7 +785,7 @@ class LoomDonorPrefetchLoader:
       effective_session_minutes: float | None = None,
   ):
     if self.prefetch_batches <= 0:
-      return self._make_one_step_batch(step_i)
+      return self._materialize(self._sample_ids(step_i))
     while True:
       try:
         item = self._q.get(timeout=0.5)
@@ -824,7 +805,7 @@ class LoomDonorPrefetchLoader:
         if self._error is not None:
           raise self._error
         raise StopIteration("Prefetch queue exhausted early")
-      return item
+      return self._materialize(item)
 
   def __exit__(self, exc_type, exc_val, exc_tb) -> None:
     self._stop.set()
@@ -961,8 +942,9 @@ selected_ckpt = resolve_resume_checkpoint(
     verbose=True,
 )
 if selected_ckpt is not None:
-  step, params, opt_state = restore_checkpoint(
-      selected_ckpt.path, step, params, opt_state, load_weights_only=LOAD_WEIGHTS_ONLY
+  selected_ckpt, (step, params, opt_state) = restore_selected_checkpoint(
+      selected_ckpt, step, params, opt_state, load_weights_only=LOAD_WEIGHTS_ONLY, model_cfg=model_cfg,
+      fallback_dirs=(*CKPT_SEARCH_DIRS, train_cfg.ckpt_dir) if not RESUME_CKPT_PATH else (),
   )
   print(
       f"Resumed {'weights-only (step=0)' if LOAD_WEIGHTS_ONLY else f'full state @ step {int(step)}'} "
@@ -993,58 +975,6 @@ elif (
     )
 
 
-def make_loom_v3_eval_step(cfg: LoomYAMv3Config, mesh: Mesh, param_shardings: Any, use_donor_inputs: bool):
-  replicated = NamedSharding(mesh, P())
-  model = LoomYAMv3Model(cfg)
-  params_in_specs = jax.tree.map(lambda _: P(), param_shardings)
-
-  if not use_donor_inputs:
-    def _eval(params_fp32, xb, yb):
-      p_comp = jax.tree.map(
-          lambda x: jax.lax.with_sharding_constraint(
-              x.astype(jnp.float32 if x.size <= 65_536 else cfg.dtype), replicated
-          ),
-          params_fp32,
-      )
-      def _local(p, x_l, y_l):
-        loss = model.apply({"params": p}, x_l, targets=y_l)
-        return jax.lax.pmean(loss, "data") if mesh.size > 1 else loss
-      return _run_shard_map(
-          _local, mesh=mesh, in_specs=(params_in_specs, P("data", None), P("data", None)), out_specs=P()
-      )(p_comp, xb, yb)
-    return jax.jit(
-        _eval, in_shardings=(param_shardings, eval_batch_sharding, eval_batch_sharding), out_shardings=replicated
-    )
-
-  def _eval_donor(params_fp32, xb, yb, deb, e23b):
-    p_comp = jax.tree.map(
-        lambda x: jax.lax.with_sharding_constraint(
-            x.astype(jnp.float32 if x.size <= 65_536 else cfg.dtype), replicated
-        ),
-        params_fp32,
-    )
-    def _local(p, x_l, y_l, de_l, e23_l):
-      loss = model.apply(
-          {"params": p}, x_l, targets=y_l,
-          engram_23=e23_l if cfg.use_external_engram else None,
-          engram_2=None,
-          donor_embed=de_l if cfg.donor_embed_dim > 0 else None,
-      )
-      return jax.lax.pmean(loss, "data") if mesh.size > 1 else loss
-    return _run_shard_map(
-        _local,
-        mesh=mesh,
-        in_specs=(params_in_specs, P("data", None), P("data", None), P("data", None, None), P("data", None, None)),
-        out_specs=P(),
-    )(p_comp, xb, yb, deb, e23b)
-
-  return jax.jit(
-      _eval_donor,
-      in_shardings=(param_shardings, eval_batch_sharding, eval_batch_sharding, eval_donor_sharding, eval_donor_sharding),
-      out_shardings=replicated,
-  )
-
-
 print_tpu_hbm("after init")
 history: dict[str, list[float]] = {
     "step": [], "tokens": [], "loss": [], "grad_norm": [], "tok_s": [], "val_step": [], "val_loss": [],
@@ -1057,10 +987,29 @@ start_step = int(step)
 last_saved_step = start_step
 last_loss_val: float | None = None
 
-if hasattr(train_sampler, "reset_for_step"):
+resume_meta = (selected_ckpt.meta or {}) if selected_ckpt is not None and not LOAD_WEIGHTS_ONLY else {}
+tokens_seen = int(resume_meta.get("tokens_seen", start_step * tokens_per_step))
+if start_step and "tokens_seen" not in resume_meta:
+  print("[resume] Legacy checkpoint has no token count; assuming unchanged batch and sequence length.", flush=True)
+
+_restore_pretok_samplers(
+    train_sampler, val_sampler, resume_meta, start_step, tokens_seen, global_batch, EVAL_EVERY, EVAL_STEPS,
+)
+if not isinstance(train_sampler, _PreTokSplitSampler) and hasattr(train_sampler, "reset_for_step"):
   train_sampler.reset_for_step(start_step, n_seqs_per_step=train_cfg.grad_accum_steps * global_batch)
   if start_step > 0:
     print(f"[data] Advanced/re-seeded {ACTIVE_DATA_MODE} train_sampler for resumed step {start_step}", flush=True)
+
+def _save_progress(cur_step, cursor):
+  meta = {
+      **_pretok_checkpoint_meta(cursor, val_sampler),
+      "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
+      "loss": last_loss_val, "tokens_seen": tokens_seen, "data_mode": ACTIVE_DATA_MODE,
+  }
+  return save_checkpoint(
+      train_cfg.ckpt_dir, cur_step, params, opt_state, model_cfg=model_cfg,
+      extra_meta=meta, keep_last_n=train_cfg.keep_last_n_ckpts,
+  )
 
 if effective_session_minutes is not None and effective_session_minutes <= 0.0:
   print("[session guard] Effective budget is 0.0 min; skipping training loop.", flush=True)
@@ -1075,7 +1024,7 @@ else:
 
   t0 = time.perf_counter()
   steps_since_t0 = 0
-  win_losses: list[float] = []
+  win_losses: list[tuple[float, int]] = []
   win_gnorms: list[float] = []
   stopped_by_quota = False
 
@@ -1099,14 +1048,7 @@ else:
         cur_step = int(step)
         print(f"  [session/quota cap] {_lim_exc}", flush=True)
         if train_cfg.ckpt_dir and cur_step > last_saved_step:
-          saved = save_checkpoint(
-              train_cfg.ckpt_dir, cur_step, params, opt_state, model_cfg=model_cfg,
-              extra_meta={
-                  "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-                  "loss": last_loss_val, "tokens_seen": cur_step * tokens_per_step,
-              },
-              keep_last_n=train_cfg.keep_last_n_ckpts,
-          )
+          saved = _save_progress(cur_step, loader.consumed_pretok_rng)
           last_saved_step = cur_step
           print(f"  [session/quota cap] auto-saved -> {saved}", flush=True)
         break
@@ -1122,16 +1064,19 @@ else:
             jax.device_put(x_np, batch_sharding), jax.device_put(y_np, batch_sharding),
             jax.device_put(de_np, donor_sharding), jax.device_put(e23_np, donor_sharding),
         )
+        del de_np, e23_np
       else:
         x_np, y_np = batch
         step, params, opt_state, metrics = train_step(
             step, params, opt_state,
             jax.device_put(x_np, batch_sharding), jax.device_put(y_np, batch_sharding),
         )
+      del batch, x_np, y_np
       steps_since_t0 += 1
       lv_now = float(metrics["loss"])
+      tokens_seen += tokens_per_step
       gn_now = float(metrics["grad_norm"])
-      win_losses.append(lv_now)
+      win_losses.append((lv_now, int(metrics["valid_tokens"])))
       win_gnorms.append(gn_now)
       last_loss_val = lv_now
 
@@ -1139,21 +1084,22 @@ else:
         dt = time.perf_counter() - t0
         n_win = max(steps_since_t0, 1)
         tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
-        l_mean = float(np.mean(win_losses))
-        l_min = float(np.min(win_losses))
-        l_max = float(np.max(win_losses))
+        l_mean, win_valid_tokens = v3_window_loss(win_losses)
+        l_min = min((l for l, n in win_losses if n), default=0.0)
+        l_max = max((l for l, n in win_losses if n), default=0.0)
         g_mean = float(np.mean(win_gnorms))
         g_max = float(np.max(win_gnorms))
 
         history["step"].append(step_i)
-        history["tokens"].append(step_i * tokens_per_step)
+        history["tokens"].append(tokens_seen)
         history["loss"].append(l_mean)
         history["grad_norm"].append(g_mean)
         history["tok_s"].append(tok_s)
 
         if metrics_jsonl_path is not None:
           rec = {
-              "step": step_i, "tokens": step_i * tokens_per_step,
+              "step": step_i, "tokens": tokens_seen,
+              "valid_tokens_window": win_valid_tokens,
               "loss_last": lv_now, "loss_mean": l_mean, "loss_min": l_min, "loss_max": l_max,
               "grad_norm_mean": g_mean, "grad_norm_max": g_max, "tok_s": tok_s,
           }
@@ -1166,7 +1112,7 @@ else:
           _, _elapsed_now = should_stop_for_session_limit(session_t0, effective_session_minutes)
           left_tag = f" | left {max(0.0, effective_session_minutes - _elapsed_now):.0f}m"
         print(
-            f"step {step_i:6d}/{train_cfg.total_steps} | tok {step_i * tokens_per_step / 1e6:7.1f}M | "
+            f"step {step_i:6d}/{train_cfg.total_steps} | tok {tokens_seen / 1e6:7.1f}M | "
             f"loss {l_mean:.4f} [{l_min:.3f},{l_max:.3f}] | gnorm {g_mean:.3f} (max {g_max:.2f}) | "
             f"{tok_s:,.0f} tok/s{left_tag}{suffix}",
             flush=True,
@@ -1186,14 +1132,15 @@ else:
             vde, ve23 = donor_bundle.gather_donor_tensors(
                 vu2, vu1, vu0, want_donor_embed=model_cfg.donor_embed_dim > 0, want_engram=model_cfg.use_external_engram
             )
-            vl = eval_step(
+            vl, n_valid = eval_step(
                 params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding),
                 jax.device_put(vde, eval_donor_sharding), jax.device_put(ve23, eval_donor_sharding),
             )
+            del vde, ve23
           else:
-            vl = eval_step(params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding))
-          val_losses.append(float(vl))
-        vloss = float(np.mean(val_losses))
+            vl, n_valid = eval_step(params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding))
+          val_losses.append((float(vl), int(n_valid)))
+        vloss, _ = v3_window_loss(val_losses)
         history["val_step"].append(step_i)
         history["val_loss"].append(vloss)
         print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
@@ -1201,14 +1148,7 @@ else:
         steps_since_t0 = 0
 
       if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
-        saved = save_checkpoint(
-            train_cfg.ckpt_dir, step_i, params, opt_state, model_cfg=model_cfg,
-            extra_meta={
-                "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-                "loss": last_loss_val, "tokens_seen": step_i * tokens_per_step,
-            },
-            keep_last_n=train_cfg.keep_last_n_ckpts,
-        )
+        saved = _save_progress(step_i, loader.consumed_pretok_rng)
         last_saved_step = step_i
         print(f"  [ckpt] saved -> {saved}", flush=True)
         t0 = time.perf_counter()
@@ -1218,27 +1158,13 @@ else:
       if hit_limit:
         stopped_by_quota = True
         if train_cfg.ckpt_dir and last_saved_step != step_i:
-          saved = save_checkpoint(
-              train_cfg.ckpt_dir, step_i, params, opt_state, model_cfg=model_cfg,
-              extra_meta={
-                  "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-                  "loss": last_loss_val, "tokens_seen": step_i * tokens_per_step,
-              },
-              keep_last_n=train_cfg.keep_last_n_ckpts,
-          )
+          saved = _save_progress(step_i, loader.consumed_pretok_rng)
           last_saved_step = step_i
           print(f"  [session/quota cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
         break
 
   if not stopped_by_quota and SAVE_FINAL_CKPT and train_cfg.ckpt_dir and int(step) > last_saved_step:
-    saved = save_checkpoint(
-        train_cfg.ckpt_dir, int(step), params, opt_state, model_cfg=model_cfg,
-        extra_meta={
-            "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-            "loss": last_loss_val, "tokens_seen": int(step) * tokens_per_step,
-        },
-        keep_last_n=train_cfg.keep_last_n_ckpts,
-    )
+    saved = _save_progress(int(step), loader.consumed_pretok_rng)
     print(f"  [final ckpt] saved -> {saved}", flush=True)
 '''
 
