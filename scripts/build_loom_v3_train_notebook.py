@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.build_loom_v2_train_notebook import (
     CELL_02_ENV,
     CELL_10_DONOR_AND_PREFETCH as _V2_CELL_10,
+    _PRETOK_SPLIT_SAMPLER_SRC,
     _code_cell,
     _md_cell,
     _strip_yam_imports,
@@ -399,39 +400,7 @@ class _SessionLimitReached(Exception):
   """Raised when the session/quota guard fires while waiting on data prefetch."""
 
 
-class _PreTokSplitSampler:
-  """Zero-copy memmapped sampler for pre-tokenized `(small_ids.u16, donor_u0/u1/u2.i32)` files."""
-
-  def __init__(self, base_dir: Path, meta: dict[str, Any], seq_len: int, seed: int) -> None:
-    n_tok = int(meta["n_tokens"])
-    small_dt = np.uint16 if meta.get("small_dtype", "uint16") == "uint16" else np.int32
-    self.small = np.memmap(base_dir / meta["small_ids"], dtype=small_dt, mode="r", shape=(n_tok,))
-    self.u0 = np.memmap(base_dir / meta["donor_u0"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.u1 = np.memmap(base_dir / meta["donor_u1"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.u2 = np.memmap(base_dir / meta["donor_u2"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.seq_len = int(seq_len)
-    self.max_start = n_tok - (self.seq_len + 1)
-    if self.max_start <= 0:
-      raise ValueError(f"Pre-tokenized split has {n_tok} tokens <= seq_len+1 ({self.seq_len + 1})")
-    self.base_seed = int(seed)
-    self.rng = np.random.default_rng(self.base_seed)
-
-  def reset_for_step(self, start_step: int, n_seqs_per_step: int) -> None:
-    """Fast-forward RNG to exact step `start_step` so resumed windows match an uninterrupted run."""
-    self.rng = np.random.default_rng(self.base_seed)
-    n_seqs = int(n_seqs_per_step)
-    if start_step > 0 and n_seqs > 0:
-      for _ in range(int(start_step)):
-        self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
-
-  def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    starts = self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
-    offsets = np.arange(self.seq_len + 1, dtype=np.int64)[None, :]
-    idx = starts[:, None] + offsets
-    s_win = self.small[idx].astype(np.int32, copy=False)
-    idx_in = idx[:, :-1]
-    return s_win[:, :-1], s_win[:, 1:], self.u2[idx_in], self.u1[idx_in], self.u0[idx_in]
-
+''' + _PRETOK_SPLIT_SAMPLER_SRC + '''
 
 class _LiveOverTokStreamSamplerV3:
   """Streams weighted HF texts with per-doc token cap & packed-window reservoir shuffle buffer."""
@@ -746,6 +715,7 @@ class LoomDonorPrefetchLoader:
     self._error: BaseException | None = None
     self._thread: threading.Thread | None = None
     self._sentinel = object()
+    self.consumed_pretok_rng = None
 
   def _sample_ids(self, step_i: int):
     n_seqs = self.grad_accum * self.global_batch
@@ -756,14 +726,17 @@ class LoomDonorPrefetchLoader:
     seq_len = x.shape[1]
     x = x.reshape(self.grad_accum, self.global_batch, seq_len)
     y = y.reshape(self.grad_accum, self.global_batch, seq_len)
+    # Snapshot this batch's cursor before the producer samples the next one.
+    cursor = self.sampler.rng.bit_generator.state if isinstance(self.sampler, _PreTokSplitSampler) else None
     if not self.use_donor_inputs:
-      return (x, y)
+      return (x, y), cursor
     u2 = u2.reshape(self.grad_accum, self.global_batch, seq_len)
     u1 = u1.reshape(self.grad_accum, self.global_batch, seq_len)
     u0 = u0.reshape(self.grad_accum, self.global_batch, seq_len)
-    return (x, y, u2, u1, u0)
+    return (x, y, u2, u1, u0), cursor
 
-  def _materialize(self, ids):
+  def _materialize(self, item):
+    ids, self.consumed_pretok_rng = item
     if not self.use_donor_inputs:
       return ids
     x, y, u2, u1, u0 = ids
@@ -1012,10 +985,29 @@ start_step = int(step)
 last_saved_step = start_step
 last_loss_val: float | None = None
 
-if hasattr(train_sampler, "reset_for_step"):
+resume_meta = (selected_ckpt.meta or {}) if selected_ckpt is not None and not LOAD_WEIGHTS_ONLY else {}
+tokens_seen = int(resume_meta.get("tokens_seen", start_step * tokens_per_step))
+if start_step and "tokens_seen" not in resume_meta:
+  print("[resume] Legacy checkpoint has no token count; assuming unchanged batch and sequence length.", flush=True)
+
+_restore_pretok_samplers(
+    train_sampler, val_sampler, resume_meta, start_step, tokens_seen, global_batch, EVAL_EVERY, EVAL_STEPS,
+)
+if not isinstance(train_sampler, _PreTokSplitSampler) and hasattr(train_sampler, "reset_for_step"):
   train_sampler.reset_for_step(start_step, n_seqs_per_step=train_cfg.grad_accum_steps * global_batch)
   if start_step > 0:
     print(f"[data] Advanced/re-seeded {ACTIVE_DATA_MODE} train_sampler for resumed step {start_step}", flush=True)
+
+def _save_progress(cur_step, cursor):
+  meta = {
+      **_pretok_checkpoint_meta(cursor, val_sampler),
+      "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
+      "loss": last_loss_val, "tokens_seen": tokens_seen, "data_mode": ACTIVE_DATA_MODE,
+  }
+  return save_checkpoint(
+      train_cfg.ckpt_dir, cur_step, params, opt_state, model_cfg=model_cfg,
+      extra_meta=meta, keep_last_n=train_cfg.keep_last_n_ckpts,
+  )
 
 if effective_session_minutes is not None and effective_session_minutes <= 0.0:
   print("[session guard] Effective budget is 0.0 min; skipping training loop.", flush=True)
@@ -1054,14 +1046,7 @@ else:
         cur_step = int(step)
         print(f"  [session/quota cap] {_lim_exc}", flush=True)
         if train_cfg.ckpt_dir and cur_step > last_saved_step:
-          saved = save_checkpoint(
-              train_cfg.ckpt_dir, cur_step, params, opt_state, model_cfg=model_cfg,
-              extra_meta={
-                  "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-                  "loss": last_loss_val, "tokens_seen": cur_step * tokens_per_step,
-              },
-              keep_last_n=train_cfg.keep_last_n_ckpts,
-          )
+          saved = _save_progress(cur_step, loader.consumed_pretok_rng)
           last_saved_step = cur_step
           print(f"  [session/quota cap] auto-saved -> {saved}", flush=True)
         break
@@ -1087,6 +1072,7 @@ else:
       del batch, x_np, y_np
       steps_since_t0 += 1
       lv_now = float(metrics["loss"])
+      tokens_seen += tokens_per_step
       gn_now = float(metrics["grad_norm"])
       win_losses.append((lv_now, int(metrics["valid_tokens"])))
       win_gnorms.append(gn_now)
@@ -1103,14 +1089,14 @@ else:
         g_max = float(np.max(win_gnorms))
 
         history["step"].append(step_i)
-        history["tokens"].append(step_i * tokens_per_step)
+        history["tokens"].append(tokens_seen)
         history["loss"].append(l_mean)
         history["grad_norm"].append(g_mean)
         history["tok_s"].append(tok_s)
 
         if metrics_jsonl_path is not None:
           rec = {
-              "step": step_i, "tokens": step_i * tokens_per_step,
+              "step": step_i, "tokens": tokens_seen,
               "valid_tokens_window": win_valid_tokens,
               "loss_last": lv_now, "loss_mean": l_mean, "loss_min": l_min, "loss_max": l_max,
               "grad_norm_mean": g_mean, "grad_norm_max": g_max, "tok_s": tok_s,
@@ -1124,7 +1110,7 @@ else:
           _, _elapsed_now = should_stop_for_session_limit(session_t0, effective_session_minutes)
           left_tag = f" | left {max(0.0, effective_session_minutes - _elapsed_now):.0f}m"
         print(
-            f"step {step_i:6d}/{train_cfg.total_steps} | tok {step_i * tokens_per_step / 1e6:7.1f}M | "
+            f"step {step_i:6d}/{train_cfg.total_steps} | tok {tokens_seen / 1e6:7.1f}M | "
             f"loss {l_mean:.4f} [{l_min:.3f},{l_max:.3f}] | gnorm {g_mean:.3f} (max {g_max:.2f}) | "
             f"{tok_s:,.0f} tok/s{left_tag}{suffix}",
             flush=True,
@@ -1159,14 +1145,7 @@ else:
         steps_since_t0 = 0
 
       if train_cfg.ckpt_every > 0 and step_i % train_cfg.ckpt_every == 0:
-        saved = save_checkpoint(
-            train_cfg.ckpt_dir, step_i, params, opt_state, model_cfg=model_cfg,
-            extra_meta={
-                "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-                "loss": last_loss_val, "tokens_seen": step_i * tokens_per_step,
-            },
-            keep_last_n=train_cfg.keep_last_n_ckpts,
-        )
+        saved = _save_progress(step_i, loader.consumed_pretok_rng)
         last_saved_step = step_i
         print(f"  [ckpt] saved -> {saved}", flush=True)
         t0 = time.perf_counter()
@@ -1176,27 +1155,13 @@ else:
       if hit_limit:
         stopped_by_quota = True
         if train_cfg.ckpt_dir and last_saved_step != step_i:
-          saved = save_checkpoint(
-              train_cfg.ckpt_dir, step_i, params, opt_state, model_cfg=model_cfg,
-              extra_meta={
-                  "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-                  "loss": last_loss_val, "tokens_seen": step_i * tokens_per_step,
-              },
-              keep_last_n=train_cfg.keep_last_n_ckpts,
-          )
+          saved = _save_progress(step_i, loader.consumed_pretok_rng)
           last_saved_step = step_i
           print(f"  [session/quota cap @ {elapsed_min:.1f} min] auto-saved -> {saved}", flush=True)
         break
 
   if not stopped_by_quota and SAVE_FINAL_CKPT and train_cfg.ckpt_dir and int(step) > last_saved_step:
-    saved = save_checkpoint(
-        train_cfg.ckpt_dir, int(step), params, opt_state, model_cfg=model_cfg,
-        extra_meta={
-            "preset": _active_preset, "schedule": list(model_cfg.trunk_block_schedule),
-            "loss": last_loss_val, "tokens_seen": int(step) * tokens_per_step,
-        },
-        keep_last_n=train_cfg.keep_last_n_ckpts,
-    )
+    saved = _save_progress(int(step), loader.consumed_pretok_rng)
     print(f"  [final ckpt] saved -> {saved}", flush=True)
 '''
 

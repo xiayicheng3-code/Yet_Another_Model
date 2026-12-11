@@ -390,6 +390,87 @@ def print_tpu_hbm(tag: str = "") -> None:
 '''
 
 
+_PRETOK_SPLIT_SAMPLER_SRC = '''\
+class _PreTokSplitSampler:
+  """Sample aligned input, target and donor windows from a memmapped split."""
+
+  def __init__(self, base_dir: Path, meta: dict[str, Any], seq_len: int, seed: int) -> None:
+    n_tok = int(meta["n_tokens"])
+    self.seq_len = int(seq_len)
+    # A window includes the extra token for the last shifted target. Its last
+    # legal start is n_tok - (seq_len + 1), inclusive.
+    self.n_starts = n_tok - self.seq_len
+    if self.n_starts < 1:
+      raise ValueError(f"Pre-tokenized split has {n_tok} tokens; need at least {self.seq_len + 1}")
+    small_dt = np.uint16 if meta.get("small_dtype", "uint16") == "uint16" else np.int32
+    self.small = np.memmap(base_dir / meta["small_ids"], dtype=small_dt, mode="r", shape=(n_tok,))
+    self.u0 = np.memmap(base_dir / meta["donor_u0"], dtype=np.int32, mode="r", shape=(n_tok,))
+    self.u1 = np.memmap(base_dir / meta["donor_u1"], dtype=np.int32, mode="r", shape=(n_tok,))
+    self.u2 = np.memmap(base_dir / meta["donor_u2"], dtype=np.int32, mode="r", shape=(n_tok,))
+    self.base_seed = int(seed)
+    self.reset_for_windows(0)
+
+  def reset_for_windows(self, count: int, *, sampling_version: int = 2) -> None:
+    """Recreate the stream after `count` consumed windows, independent of prefetch/batch size."""
+    if sampling_version not in (1, 2):
+      raise ValueError(f"Unknown pre-tokenized sampling version: {sampling_version!r}")
+    if count < 0:
+      raise ValueError("Consumed window count cannot be negative")
+    self.rng = np.random.default_rng(self.base_seed)
+    # Bounded draws (including rejection and cached half-words) do not consume
+    # one raw RNG word per window. Replay the same draw, in bounded chunks.
+    while count:
+      size = min(count, 65_536)
+      self._draw_starts(size, sampling_version)
+      count -= size
+
+  def reset_for_step(self, start_step: int, n_seqs_per_step: int) -> None:
+    self.reset_for_windows(start_step * n_seqs_per_step)
+
+  def _draw_starts(self, n_seqs: int, sampling_version: int = 2) -> np.ndarray:
+    # Only historical replay uses the old exclusive upper bound.
+    high = self.n_starts if sampling_version == 2 else max(1, self.n_starts - 1)
+    return self.rng.integers(0, high, size=n_seqs, dtype=np.int64)
+
+  def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    starts = self._draw_starts(n_seqs)
+    idx = starts[:, None] + np.arange(self.seq_len + 1, dtype=np.int64)[None, :]
+    s_win = self.small[idx].astype(np.int32, copy=False)
+    idx_in = idx[:, :-1]
+    return s_win[:, :-1], s_win[:, 1:], self.u2[idx_in], self.u1[idx_in], self.u0[idx_in]
+
+  def restore_cursor(self, state, legacy_windows):
+    if state is not None:
+      self.rng.bit_generator.state = state
+    else:
+      self.reset_for_windows(legacy_windows, sampling_version=1)
+
+
+def _restore_pretok_samplers(train, val, meta, start_step, tokens_seen, eval_batch, eval_every, eval_steps):
+  if isinstance(train, _PreTokSplitSampler):
+    if start_step and meta.get("data_mode", "pretokenized") == "pretokenized":
+      train.restore_cursor(meta.get("pretok_rng"), tokens_seen // train.seq_len)
+    else:
+      train.reset_for_windows(0)
+  if isinstance(val, _PreTokSplitSampler):
+    if start_step:
+      # Checkpoints without a validation cursor require the original evaluation cadence/batch size.
+      old_evals = start_step // eval_every if eval_every > 0 else 0
+      val.restore_cursor(meta.get("pretok_val_rng"), old_evals * max(eval_steps, 0) * eval_batch)
+    else:
+      val.reset_for_windows(0)
+
+
+def _pretok_checkpoint_meta(train_cursor, val):
+  out = {}
+  if train_cursor is not None:
+    out["pretok_rng"] = train_cursor  # belongs to the consumed batch, not the prefetch worker
+  if isinstance(val, _PreTokSplitSampler):
+    out["pretok_val_rng"] = val.rng.bit_generator.state  # evaluation is synchronous
+  return out
+'''
+
+
 CELL_10_DONOR_AND_PREFETCH = '''\
 # =============================================================================
 # CELL 10: Donor Manifest Discovery, Host-RAM Mmaps & Background CPU Prefetcher
@@ -826,32 +907,7 @@ for _k, _v in _counts.items():
 
 
 # --- Background CPU Prefetch Loader (Pre-tokenized .bin / Live HF+OverTokenizer / Synthetic) ---
-class _PreTokSplitSampler:
-  """Zero-copy memmapped sampler for Notebook 1's `(small_ids.u16, donor_u0/u1/u2.i32)` files."""
-
-  def __init__(self, base_dir: Path, meta: dict[str, Any], seq_len: int, seed: int) -> None:
-    n_tok = int(meta["n_tokens"])
-    small_dt = np.uint16 if meta.get("small_dtype", "uint16") == "uint16" else np.int32
-    self.small = np.memmap(base_dir / meta["small_ids"], dtype=small_dt, mode="r", shape=(n_tok,))
-    self.u0 = np.memmap(base_dir / meta["donor_u0"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.u1 = np.memmap(base_dir / meta["donor_u1"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.u2 = np.memmap(base_dir / meta["donor_u2"], dtype=np.int32, mode="r", shape=(n_tok,))
-    self.seq_len = int(seq_len)
-    self.max_start = n_tok - (self.seq_len + 1)
-    if self.max_start <= 0:
-      raise ValueError(f"Pre-tokenized split has {n_tok} tokens <= seq_len+1 ({self.seq_len + 1})")
-    self.rng = np.random.default_rng(seed)
-
-  def sample_windows(self, n_seqs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    starts = self.rng.integers(0, self.max_start, size=n_seqs, dtype=np.int64)
-    offsets = np.arange(self.seq_len + 1, dtype=np.int64)[None, :]
-    idx = starts[:, None] + offsets
-    s_win = self.small[idx].astype(np.int32, copy=False)
-    x = s_win[:, :-1]
-    y = s_win[:, 1:]
-    idx_in = idx[:, :-1]
-    return x, y, self.u2[idx_in], self.u1[idx_in], self.u0[idx_in]
-
+''' + _PRETOK_SPLIT_SAMPLER_SRC + '''
 
 class _LiveOverTokStreamSampler:
   """Streams weighted HF texts with WSD Stage-2 annealing & parallel two-pass OverTokenizer."""
@@ -999,32 +1055,34 @@ class LoomDonorPrefetchLoader:
     self._stop = threading.Event()
     self._thread: threading.Thread | None = None
     self._sentinel = object()
+    self.consumed_pretok_rng = None
 
-  def _make_one_step_batch(self, step_i: int):
+  def _make_one_step_item(self, step_i: int):
     n_seqs = self.grad_accum * self.global_batch
     if isinstance(self.sampler, _LiveOverTokStreamSampler):
       x, y, u2, u1, u0 = self.sampler.sample_windows(n_seqs, step=step_i)
     else:
       x, y, u2, u1, u0 = self.sampler.sample_windows(n_seqs)
+    cursor = self.sampler.rng.bit_generator.state if isinstance(self.sampler, _PreTokSplitSampler) else None
     seq_len = x.shape[1]
     x = x.reshape(self.grad_accum, self.global_batch, seq_len)
     y = y.reshape(self.grad_accum, self.global_batch, seq_len)
     if not self.use_donor_inputs:
-      return (x, y)
+      return (x, y), cursor
     u2 = u2.reshape(self.grad_accum, self.global_batch, seq_len)
     u1 = u1.reshape(self.grad_accum, self.global_batch, seq_len)
     u0 = u0.reshape(self.grad_accum, self.global_batch, seq_len)
     de, e23 = self.donor.gather_donor_tensors(
         u2, u1, u0, want_donor_embed=self.want_donor_embed, want_engram=self.want_engram
     )
-    return (x, y, de, e23)
+    return (x, y, de, e23), cursor
 
   def _worker(self) -> None:
     try:
       for step_i in range(self.start_step + 1, self.total_steps + 1):
         if self._stop.is_set():
           break
-        batch = self._make_one_step_batch(step_i)
+        batch = self._make_one_step_item(step_i)
         while not self._stop.is_set():
           try:
             self._q.put(batch, timeout=0.2)
@@ -1050,13 +1108,15 @@ class LoomDonorPrefetchLoader:
 
   def next_batch(self, step_i: int):
     if self.prefetch_batches <= 0:
-      return self._make_one_step_batch(step_i)
-    item = self._q.get()
+      item = self._make_one_step_item(step_i)
+    else:
+      item = self._q.get()
     if isinstance(item, BaseException):
       raise item
     if item is self._sentinel:
       raise StopIteration("Prefetch queue exhausted early")
-    return item
+    batch, self.consumed_pretok_rng = item
+    return batch
 
   def __exit__(self, exc_type, exc_val, exc_tb) -> None:
     self._stop.set()
@@ -1300,6 +1360,11 @@ history: dict[str, list[float]] = {
 start_step = int(step)
 last_saved_step = start_step
 last_loss_val: float | None = None
+_sampler_meta = (selected_ckpt.meta or {}) if start_step and selected_ckpt is not None else {}
+_restore_pretok_samplers(
+    train_sampler, val_sampler, _sampler_meta, start_step, _sampler_meta.get("tokens_seen", start_step * tokens_per_step),
+    global_batch, EVAL_EVERY, EVAL_STEPS,
+)
 
 if effective_session_minutes is not None and effective_session_minutes <= 0.0:
   print(
@@ -1434,6 +1499,7 @@ else:
             opt_state,
             model_cfg=model_cfg,
             extra_meta={
+                **_pretok_checkpoint_meta(loader.consumed_pretok_rng, val_sampler), "data_mode": ACTIVE_DATA_MODE,
                 "preset": _active_preset,
                 "schedule": list(model_cfg.resolved_trunk_schedule),
                 "loss": last_loss_val,
@@ -1457,6 +1523,7 @@ else:
               opt_state,
               model_cfg=model_cfg,
               extra_meta={
+                  **_pretok_checkpoint_meta(loader.consumed_pretok_rng, val_sampler), "data_mode": ACTIVE_DATA_MODE,
                   "preset": _active_preset,
                   "schedule": list(model_cfg.resolved_trunk_schedule),
                   "loss": last_loss_val,
@@ -1490,6 +1557,7 @@ else:
         opt_state,
         model_cfg=model_cfg,
         extra_meta={
+            **_pretok_checkpoint_meta(loader.consumed_pretok_rng, val_sampler), "data_mode": ACTIVE_DATA_MODE,
             "preset": _active_preset,
             "schedule": list(model_cfg.resolved_trunk_schedule),
             "loss": last_loss_val,
