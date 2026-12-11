@@ -2097,6 +2097,19 @@ def init_loom_v3_train_state(
   return (step, params, opt_state), optimizer, (step_sharding, param_shardings, opt_shardings)
 
 
+def _v3_valid_token_count(input_ids: jax.Array, eos_token_id: int | None) -> jax.Array:
+  """Denominator for the model's loss: an EOS input, not an EOS target, is masked."""
+  if eos_token_id is None:
+    return jnp.asarray(input_ids.size, dtype=jnp.int32)
+  return jnp.sum(input_ids != eos_token_id, dtype=jnp.int32)
+
+
+def v3_window_loss(losses_and_counts: list[tuple[float, int]]) -> tuple[float, int]:
+  """Combine host-side train or eval step means across a reporting window."""
+  valid_tokens = sum(n for _, n in losses_and_counts)
+  return sum(loss * n for loss, n in losses_and_counts) / max(valid_tokens, 1), valid_tokens
+
+
 def make_loom_v3_train_step(
     model_cfg: LoomYAMv3Config,
     train_cfg: TrainConfig,
@@ -2117,18 +2130,21 @@ def make_loom_v3_train_step(
   loss_scale = 1024.0 if model_cfg.dtype == jnp.float16 else 1.0
   inv_loss_scale = jnp.asarray(1.0 / loss_scale, dtype=jnp.float32)
 
-  def _reduce_scatter_leaf(g: jax.Array, pspec: P) -> jax.Array:
+  def _reduce_scatter_leaf(g: jax.Array, pspec: P, count: jax.Array) -> jax.Array:
+    # Convert the gradient of a local *mean* to a token sum only after the
+    # backward pass. A raw token sum inside value_and_grad can overflow FP16.
     g_f32 = g.astype(jnp.float32)
     if loss_scale != 1.0:
       g_f32 = g_f32 * inv_loss_scale
+    g_f32 = g_f32 * count
     if n_devices == 1:
       return g_f32
     spec_tuple = tuple(pspec)
     if "data" in spec_tuple:
       return jax.lax.psum_scatter(
           g_f32, "data", scatter_dimension=spec_tuple.index("data"), tiled=True
-      ) / float(n_devices)
-    return jax.lax.psum(g_f32, "data") / float(n_devices)
+      )
+    return jax.lax.psum(g_f32, "data")
 
   def _zero_sharded_leaf(p: jax.Array, pspec: P) -> jax.Array:
     shape = list(p.shape)
@@ -2170,39 +2186,38 @@ def make_loom_v3_train_step(
           raw_loss = model.apply({"params": p}, xb, targets=yb)
         return raw_loss * jnp.asarray(loss_scale, dtype=jnp.float32), raw_loss
 
+      def _microbatch(*mb_args):
+        count = _v3_valid_token_count(mb_args[0], model_cfg.eos_token_id)
+        (_, loss), grads = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, *mb_args)
+        g_sharded = jax.tree.map(lambda g, spec: _reduce_scatter_leaf(g, spec, count), grads, grad_out_specs)
+        return g_sharded, loss * count, count
+
       if train_cfg.grad_accum_steps == 1:
-        (_, loss_mean), grads0 = jax.value_and_grad(_loss_fn, has_aux=True)(
-            p_comp, *(a[0] for a in local_args)
-        )
-        g_acc = jax.tree.map(_reduce_scatter_leaf, grads0, grad_out_specs)
+        g_sum, loss_sum, count = _microbatch(*(a[0] for a in local_args))
       else:
         def _accum_body(carry, batch_slice):
-          g_acc_c, loss_acc = carry
-          (_, loss_b), grads_b = jax.value_and_grad(_loss_fn, has_aux=True)(p_comp, *batch_slice)
-          grads_sharded = jax.tree.map(_reduce_scatter_leaf, grads_b, grad_out_specs)
-          return (jax.tree.map(jnp.add, g_acc_c, grads_sharded), loss_acc + loss_b), None
+          return jax.tree.map(jnp.add, carry, _microbatch(*batch_slice)), None
 
         g_init = jax.tree.map(_zero_sharded_leaf, p_comp, grad_out_specs)
-        loss_init = jnp.asarray(0.0, dtype=jnp.float32)
-        (g_sum, loss_sum), _ = jax.lax.scan(_accum_body, (g_init, loss_init), local_args)
-        inv_ga = 1.0 / float(train_cfg.grad_accum_steps)
-        g_acc = jax.tree.map(lambda g: g * inv_ga, g_sum)
-        loss_mean = loss_sum * inv_ga
-      loss_global = jax.lax.pmean(loss_mean, "data") if n_devices > 1 else loss_mean
-      return g_acc, loss_global
+        init = (g_init, jnp.zeros((), jnp.float32), jnp.zeros((), jnp.int32))
+        (g_sum, loss_sum, count), _ = jax.lax.scan(_accum_body, init, local_args)
+      if n_devices > 1:
+        loss_sum, count = jax.lax.psum((loss_sum, count), "data")
+      denom = jnp.maximum(count, 1)
+      return jax.tree.map(lambda g: g / denom, g_sum), loss_sum / denom, count
 
-    grads_sharded, loss = _run_shard_map(
+    grads_sharded, loss, count = _run_shard_map(
         _local_microbatch_loop,
         mesh=mesh,
         in_specs=(params_in_specs, *batch_specs),
-        out_specs=(grad_out_specs, P()),
+        out_specs=(grad_out_specs, P(), P()),
     )(params_compute, *batch_args)
 
     sq_norm = sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in jax.tree.leaves(grads_sharded))
     grad_norm = jnp.sqrt(sq_norm + 1e-30)
     updates, new_opt_state = optimizer.update(grads_sharded, opt_state, params_fp32)
     new_params = optax.apply_updates(params_fp32, updates)
-    return step + 1, new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm}
+    return step + 1, new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm, "valid_tokens": count}
 
   if use_donor_inputs:
     def _step(step, params_fp32, opt_state, input_ids, targets, donor_embeds, engram_23):
@@ -2226,6 +2241,49 @@ def make_loom_v3_train_step(
       in_shardings=in_shardings,
       out_shardings=(step_sharding, param_shardings, opt_shardings, replicated),
       donate_argnums=(1, 2),
+  )
+
+
+def make_loom_v3_eval_step(
+    cfg: LoomYAMv3Config, mesh: Mesh, param_shardings: Any, use_donor_inputs: bool = False
+):
+  """Return the global mean loss and its valid-token count for one eval batch."""
+  model = LoomYAMv3Model(cfg)
+  replicated = NamedSharding(mesh, P())
+  params_in_specs = jax.tree.map(lambda _: P(), param_shardings)
+  batch_specs = (P("data", None), P("data", None))
+  if use_donor_inputs:
+    batch_specs += (P("data", None, None), P("data", None, None))
+
+  def _local(p, x, y, *donor_inputs):
+    kwargs = {}
+    if use_donor_inputs:
+      de, e23 = donor_inputs
+      kwargs = dict(
+          engram_23=e23 if cfg.use_external_engram else None,
+          donor_embed=de if cfg.donor_embed_dim > 0 else None,
+      )
+    loss = model.apply({"params": p}, x, targets=y, **kwargs)
+    count = _v3_valid_token_count(x, cfg.eos_token_id)
+    if mesh.size > 1:
+      loss_sum, count = jax.lax.psum((loss * count, count), "data")
+      loss = loss_sum / jnp.maximum(count, 1)
+    return loss, count
+
+  eval_shards = _run_shard_map(_local, mesh, (params_in_specs, *batch_specs), (P(), P()))
+
+  def _eval(params_fp32, *batch):
+    p_comp = jax.tree.map(
+        lambda x: jax.lax.with_sharding_constraint(
+            x.astype(jnp.float32 if x.size <= 65_536 else cfg.dtype), replicated
+        ),
+        params_fp32,
+    )
+    return eval_shards(p_comp, *batch)
+
+  return jax.jit(
+      _eval, in_shardings=(param_shardings, *(NamedSharding(mesh, s) for s in batch_specs)),
+      out_shardings=(replicated, replicated),
   )
 
 
@@ -2266,6 +2324,7 @@ def make_v3_train_step(
   def _single_step(params, opt_state, batch):
     x_all = batch["input_ids"]
     y_all = batch["targets"]
+    count = _v3_valid_token_count(x_all, model.cfg.eos_token_id)
     e23_all = batch.get("engram_23")
     e2_all = batch.get("engram_2")
     donor_all = batch.get("donor_embed")
@@ -2280,15 +2339,16 @@ def make_v3_train_step(
         l_acc, g_acc = carry
         xb, yb, e23b, e2b, db = xs
         l_i, g_i = grad_fn(params, xb, yb, e23b, e2b, db)
-        return (l_acc + l_i, jax.tree.map(lambda a, b: a + b.astype(jnp.float32), g_acc, g_i)), None
+        n_i = _v3_valid_token_count(xb, model.cfg.eos_token_id)
+        return (l_acc + l_i * n_i, jax.tree.map(lambda a, b: a + b.astype(jnp.float32) * n_i, g_acc, g_i)), None
       (l_sum, g_sum), _ = jax.lax.scan(_mb_body, (jnp.array(0.0, dtype=jnp.float32), g0), (_r(x_all), _r(y_all), _r(e23_all), _r(e2_all), _r(donor_all)))
-      inv_ga = jnp.array(1.0 / grad_accum, dtype=jnp.float32)
-      loss = l_sum * inv_ga
-      grads = jax.tree.map(lambda g, p: (g * inv_ga).astype(p.dtype), g_sum, params)
+      denom = jnp.maximum(count, 1)
+      loss = l_sum / denom
+      grads = jax.tree.map(lambda g, p: (g / denom).astype(p.dtype), g_sum, params)
     grad_norm = optax.global_norm(grads)
     updates, new_opt_state = tx.update(grads, opt_state, params)
     new_params = optax.apply_updates(params, updates)
-    return new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm}
+    return new_params, new_opt_state, {"loss": loss, "grad_norm": grad_norm, "valid_tokens": count}
 
   return _single_step
 

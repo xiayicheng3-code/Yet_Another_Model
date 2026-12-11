@@ -999,58 +999,6 @@ elif (
     )
 
 
-def make_loom_v3_eval_step(cfg: LoomYAMv3Config, mesh: Mesh, param_shardings: Any, use_donor_inputs: bool):
-  replicated = NamedSharding(mesh, P())
-  model = LoomYAMv3Model(cfg)
-  params_in_specs = jax.tree.map(lambda _: P(), param_shardings)
-
-  if not use_donor_inputs:
-    def _eval(params_fp32, xb, yb):
-      p_comp = jax.tree.map(
-          lambda x: jax.lax.with_sharding_constraint(
-              x.astype(jnp.float32 if x.size <= 65_536 else cfg.dtype), replicated
-          ),
-          params_fp32,
-      )
-      def _local(p, x_l, y_l):
-        loss = model.apply({"params": p}, x_l, targets=y_l)
-        return jax.lax.pmean(loss, "data") if mesh.size > 1 else loss
-      return _run_shard_map(
-          _local, mesh=mesh, in_specs=(params_in_specs, P("data", None), P("data", None)), out_specs=P()
-      )(p_comp, xb, yb)
-    return jax.jit(
-        _eval, in_shardings=(param_shardings, eval_batch_sharding, eval_batch_sharding), out_shardings=replicated
-    )
-
-  def _eval_donor(params_fp32, xb, yb, deb, e23b):
-    p_comp = jax.tree.map(
-        lambda x: jax.lax.with_sharding_constraint(
-            x.astype(jnp.float32 if x.size <= 65_536 else cfg.dtype), replicated
-        ),
-        params_fp32,
-    )
-    def _local(p, x_l, y_l, de_l, e23_l):
-      loss = model.apply(
-          {"params": p}, x_l, targets=y_l,
-          engram_23=e23_l if cfg.use_external_engram else None,
-          engram_2=None,
-          donor_embed=de_l if cfg.donor_embed_dim > 0 else None,
-      )
-      return jax.lax.pmean(loss, "data") if mesh.size > 1 else loss
-    return _run_shard_map(
-        _local,
-        mesh=mesh,
-        in_specs=(params_in_specs, P("data", None), P("data", None), P("data", None, None), P("data", None, None)),
-        out_specs=P(),
-    )(p_comp, xb, yb, deb, e23b)
-
-  return jax.jit(
-      _eval_donor,
-      in_shardings=(param_shardings, eval_batch_sharding, eval_batch_sharding, eval_donor_sharding, eval_donor_sharding),
-      out_shardings=replicated,
-  )
-
-
 print_tpu_hbm("after init")
 history: dict[str, list[float]] = {
     "step": [], "tokens": [], "loss": [], "grad_norm": [], "tok_s": [], "val_step": [], "val_loss": [],
@@ -1081,7 +1029,7 @@ else:
 
   t0 = time.perf_counter()
   steps_since_t0 = 0
-  win_losses: list[float] = []
+  win_losses: list[tuple[float, int]] = []
   win_gnorms: list[float] = []
   stopped_by_quota = False
 
@@ -1139,7 +1087,7 @@ else:
       steps_since_t0 += 1
       lv_now = float(metrics["loss"])
       gn_now = float(metrics["grad_norm"])
-      win_losses.append(lv_now)
+      win_losses.append((lv_now, int(metrics["valid_tokens"])))
       win_gnorms.append(gn_now)
       last_loss_val = lv_now
 
@@ -1147,9 +1095,9 @@ else:
         dt = time.perf_counter() - t0
         n_win = max(steps_since_t0, 1)
         tok_s = (tokens_per_step * n_win) / max(dt, 1e-6)
-        l_mean = float(np.mean(win_losses))
-        l_min = float(np.min(win_losses))
-        l_max = float(np.max(win_losses))
+        l_mean, win_valid_tokens = v3_window_loss(win_losses)
+        l_min = min((l for l, n in win_losses if n), default=0.0)
+        l_max = max((l for l, n in win_losses if n), default=0.0)
         g_mean = float(np.mean(win_gnorms))
         g_max = float(np.max(win_gnorms))
 
@@ -1162,6 +1110,7 @@ else:
         if metrics_jsonl_path is not None:
           rec = {
               "step": step_i, "tokens": step_i * tokens_per_step,
+              "valid_tokens_window": win_valid_tokens,
               "loss_last": lv_now, "loss_mean": l_mean, "loss_min": l_min, "loss_max": l_max,
               "grad_norm_mean": g_mean, "grad_norm_max": g_max, "tok_s": tok_s,
           }
@@ -1194,14 +1143,14 @@ else:
             vde, ve23 = donor_bundle.gather_donor_tensors(
                 vu2, vu1, vu0, want_donor_embed=model_cfg.donor_embed_dim > 0, want_engram=model_cfg.use_external_engram
             )
-            vl = eval_step(
+            vl, n_valid = eval_step(
                 params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding),
                 jax.device_put(vde, eval_donor_sharding), jax.device_put(ve23, eval_donor_sharding),
             )
           else:
-            vl = eval_step(params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding))
-          val_losses.append(float(vl))
-        vloss = float(np.mean(val_losses))
+            vl, n_valid = eval_step(params, jax.device_put(vx, eval_batch_sharding), jax.device_put(vy, eval_batch_sharding))
+          val_losses.append((float(vl), int(n_valid)))
+        vloss, _ = v3_window_loss(val_losses)
         history["val_step"].append(step_i)
         history["val_loss"].append(vloss)
         print(f"  [eval @ step {step_i}] val_loss={vloss:.4f} | val_ppl={math.exp(min(vloss, 20.0)):.2f}", flush=True)
