@@ -329,8 +329,30 @@ import flax
 import flax.linen as nn
 import optax
 
-if HF_TOKEN is None:
+if not HF_TOKEN:
   HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+if not HF_TOKEN:
+  try:
+    from kaggle_secrets import UserSecretsClient
+    _ksc = UserSecretsClient()
+    for _secret_name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "hf_token"):
+      try:
+        _val = _ksc.get_secret(_secret_name)
+        if _val:
+          HF_TOKEN = _val
+          break
+      except Exception:
+        pass
+  except Exception:
+    pass
+if HF_TOKEN:
+  HF_TOKEN = str(HF_TOKEN).strip()
+  os.environ["HF_TOKEN"] = HF_TOKEN
+  os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+  print("[hf] HF_TOKEN configured (authenticated Hub requests enabled).", flush=True)
+else:
+  HF_TOKEN = None
+  print("[hf] HF_TOKEN not set (unauthenticated Hub requests; rate limits apply).", flush=True)
 
 if AUTO_INSTALL_DEPS and not QUICK_TINY_TEST:
   if not hasattr(optax.contrib, "muon"):
