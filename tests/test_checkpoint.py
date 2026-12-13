@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import time
 
@@ -21,6 +22,7 @@ from yam.checkpoint import (
     prune_old_checkpoints,
     resolve_resume_checkpoint,
     restore_checkpoint,
+    restore_selected_checkpoint,
     save_checkpoint,
     should_stop_for_session_limit,
 )
@@ -98,24 +100,18 @@ def test_should_stop_for_session_limit():
   assert not hit
 
 
-def _make_fake_orbax_dir(
+def _make_orbax_dir(
     path: Path,
-    step: int | None,
-    model_cfg: YAMConfig | None = None,
+    step: int,
+    model_cfg: YAMConfig,
     saved_at_unix: float | None = None,
-    write_ready_meta: bool = True,
 ) -> Path:
-  path.mkdir(parents=True, exist_ok=True)
-  (path / "_METADATA").write_text("{}", encoding="utf-8")
-  (path / "commit_success.txt").write_text("ok\n", encoding="utf-8")
-  if write_ready_meta:
-    meta = {
-        "step": step if step is not None else 0,
-        "saved_at_unix": saved_at_unix if saved_at_unix is not None else time.time(),
-    }
-    if model_cfg is not None:
-      meta["arch_signature"] = arch_signature(model_cfg)
-    (path / CKPT_META_FILENAME).write_text(json.dumps(meta), encoding="utf-8")
+  ckpt = save_checkpoint(
+      path.parent, step, {"w": jnp.arange(4)}, (), model_cfg=model_cfg,
+      extra_meta={"saved_at_unix": saved_at_unix} if saved_at_unix else None, keep_last_n=0,
+  )
+  if path != ckpt:
+    ckpt.rename(path)  # flattened Kaggle mount
   return path
 
 
@@ -127,28 +123,28 @@ def test_discover_picks_newest_step_across_multiple_mounted_kaggle_datasets(tmp_
   working = tmp_path / "kaggle_working" / "checkpoints"
 
   # Dataset 1 (older run, step 4000) — deliberately give it a NEWER filesystem mtime!
-  ds1_ckpt = _make_fake_orbax_dir(
+  ds1_ckpt = _make_orbax_dir(
       kaggle_input / "yam-run-1" / "checkpoints" / "yam_800m" / "step_004000",
       step=4000,
       model_cfg=cfg_800m,
       saved_at_unix=1_700_000_000.0,
   )
   # Dataset 2 (newer run, step 8500) — older mtime to prove we sort by step, NOT mtime
-  ds2_ckpt = _make_fake_orbax_dir(
+  ds2_ckpt = _make_orbax_dir(
       kaggle_input / "yam-run-2" / "yam_800m" / "step_008500",
       step=8500,
       model_cfg=cfg_800m,
       saved_at_unix=1_700_100_000.0,
   )
   # Dataset 3 (flattened Kaggle dataset at dataset root, step 12000 — newest!)
-  ds3_flat = _make_fake_orbax_dir(
+  ds3_flat = _make_orbax_dir(
       kaggle_input / "yam-run-3-flattened",
       step=12000,
       model_cfg=cfg_800m,
       saved_at_unix=1_700_200_000.0,
   )
   # Dataset 4 (incompatible 150m checkpoint with HUGE step 99999 — must be skipped!)
-  _make_fake_orbax_dir(
+  _make_orbax_dir(
       kaggle_input / "yam-150m-ablation" / "step_099999",
       step=99999,
       model_cfg=cfg_150m,
@@ -191,7 +187,7 @@ def test_discover_picks_newest_step_across_multiple_mounted_kaggle_datasets(tmp_
 
   # Deep Kaggle mount layout (depth 6 under /kaggle/input):
   # /kaggle/input/datasets/<user>/<slug>/checkpoints/<run>/step_015000
-  deep_ckpt = _make_fake_orbax_dir(
+  deep_ckpt = _make_orbax_dir(
       kaggle_input / "datasets" / "alice" / "yam2small96m-base" / "checkpoints" / "loom_v2_loop2_16k" / "step_015000",
       step=15000,
       model_cfg=cfg_800m,
@@ -227,7 +223,7 @@ def test_explicit_resume_rejects_missing_or_incompatible(tmp_path):
         model_cfg=cfg_800m,
     )
 
-  wrong_ckpt = _make_fake_orbax_dir(
+  wrong_ckpt = _make_orbax_dir(
       tmp_path / "step_001000",
       step=1000,
       model_cfg=cfg_150m,
@@ -237,6 +233,156 @@ def test_explicit_resume_rejects_missing_or_incompatible(tmp_path):
         resume_ckpt_path=wrong_ckpt,
         model_cfg=cfg_800m,
     )
+
+
+def test_discovery_skips_incomplete_foreign_and_stale_checkpoints(tmp_path):
+  import orbax.checkpoint as ocp
+
+  cfg = YAMConfig.tiny_for_test()
+  good = _make_orbax_dir(tmp_path / "step_000002", 2, cfg)
+  # Genuine tree metadata but no array store. Neither a commit marker nor a
+  # ready file left over from an older save should make this selectable.
+  for step, marker_files in ((31, ()), (32, ("commit_success.txt", CKPT_META_FILENAME))):
+    bad = tmp_path / f"step_{step:06d}"
+    bad.mkdir()
+    shutil.copyfile(good / "_METADATA", bad / "_METADATA")
+    for name in marker_files:
+      (bad / name).write_text(json.dumps({"step": step, "arch_signature": arch_signature(cfg)}))
+    assert not is_valid_orbax_ckpt_dir(bad)
+    with pytest.raises(FileNotFoundError):
+      resolve_resume_checkpoint(bad, model_cfg=cfg)
+
+  # A high step in the sidecar (including a flattened mount with no dirname
+  # to check against) cannot outrank the real serialized step.
+  flat = tmp_path / "stale-flat"
+  shutil.copytree(good, flat)
+  marker = flat / CKPT_META_FILENAME
+  marker.write_text(json.dumps({**json.loads(marker.read_text()), "step": 8000}))
+  with pytest.raises(FileNotFoundError):
+    resolve_resume_checkpoint(flat, model_cfg=cfg)
+  # Incompressible values exceed the OCDBT inline-value limit, so these
+  # leaves really do reference data under the writer's directory.
+  truncated = save_checkpoint(tmp_path, 33, {"w": jax.random.normal(jax.random.key(42), (8192,))},
+                              (), model_cfg=cfg, keep_last_n=0)
+  shutil.rmtree(truncated / "ocdbt.process_0")
+  assert not is_valid_orbax_ckpt_dir(truncated)
+
+  # A different project's *valid* Orbax directory with a plausible name.
+  foreign = tmp_path / "step_000100"
+  with ocp.StandardCheckpointer() as ckptr:
+    ckptr.save(foreign, {"model": jnp.ones(2)})
+    ckptr.wait_until_finished()
+  assert not is_valid_orbax_ckpt_dir(foreign)
+  for args in ({"search_dirs": [tmp_path]}, {"resume_ckpt_path": tmp_path}):
+    assert resolve_resume_checkpoint(**args, model_cfg=cfg).path == good
+
+
+def test_unsigned_legacy_checkpoint_requires_exact_path_for_model_match(tmp_path):
+  import orbax.checkpoint as ocp
+
+  cfg = YAMConfig.tiny_for_test()
+  good = _make_orbax_dir(tmp_path / "step_000002", 2, cfg)
+  # Exercise the older standalone per-array Zarr layout as well as today's
+  # default OCDBT layout. This is a genuine checkpoint, just not signed.
+  legacy = tmp_path / "step_000045"
+  params = {"weights": jnp.arange(4)}
+  with ocp.StandardCheckpointer(use_ocdbt=False) as ckptr:
+    ckptr.save(legacy, {"step": jnp.array(45), "params": params, "opt_state": ()})
+    ckptr.wait_until_finished()
+  assert is_valid_orbax_ckpt_dir(legacy)
+  assert resolve_resume_checkpoint(search_dirs=[tmp_path], model_cfg=cfg).path == good
+  assert resolve_resume_checkpoint(tmp_path, model_cfg=cfg).path == good
+  selected = resolve_resume_checkpoint(legacy, model_cfg=cfg)
+  assert selected.arch_compatible is None and selected.step == 45
+  step, restored, _ = restore_checkpoint(selected.path, jnp.array(0), params, ())
+  assert int(step) == 45 and jnp.array_equal(restored["weights"], params["weights"])
+
+
+def test_real_v3_pre_angle_signature_matches_kernel_not_default(tmp_path):
+  from yam.loom_v3 import LoomYAMv3Config, LoomYAMv3Model
+
+  default = LoomYAMv3Config.tiny_test()
+  nondefault = LoomYAMv3Config.tiny_test(mamba3_rope_fraction=1.0)
+  assert arch_signature(default)["mamba3_num_rope_angles"] == 4
+  assert arch_signature(nondefault)["mamba3_num_rope_angles"] == 8
+  # Same number of rotary pairs still gives the same architecture fingerprint.
+  assert arch_signature(LoomYAMv3Config.tiny_test(mamba3_rope_fraction=0.55)) == arch_signature(default)
+
+  for step, cfg in ((5, nondefault), (6, default)):
+    # Real Linen parameter tree (including the leading vmap axis), without
+    # compiling expensive random initialization merely to exercise storage.
+    shapes = jax.eval_shape(
+        LoomYAMv3Model(cfg).init, jax.random.key(0), jax.ShapeDtypeStruct((1, cfg.seq_len), jnp.int32)
+    )["params"]
+    params = jax.tree.map(lambda s: jnp.full(s.shape, step, s.dtype), shapes)
+    # When run with multiple devices, make the stored write_shape differ
+    # from the global kernel shape that the compatibility check must use.
+    if jax.local_device_count() >= 2:
+      mesh = jax.sharding.Mesh(jax.local_devices()[:2], ("data",))
+      sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+      proj = params["trunk"]["trunk_cores"]["mamba"]["in_proj"]
+      proj["kernel"] = jax.device_put(proj["kernel"], sharding)
+    path = save_checkpoint(tmp_path, step, params, (), model_cfg=cfg)
+    if step == 5:
+      lower, target = path, params
+    else:
+      higher = path
+    assert resolve_resume_checkpoint(path, model_cfg=cfg).arch_compatible
+    marker = path / CKPT_META_FILENAME
+    meta = json.loads(marker.read_text())
+    del meta["arch_signature"]["mamba3_num_rope_angles"]  # simulate real pre-fix v3 output
+    marker.write_text(json.dumps(meta))
+
+  selected = resolve_resume_checkpoint(search_dirs=[tmp_path], model_cfg=nondefault)
+  assert selected.arch_compatible and selected.path == lower
+  step, restored, _ = restore_checkpoint(lower, jnp.array(0), target, ())
+  assert int(step) == 5 and all(jnp.array_equal(x, y) for x, y in zip(
+      jax.tree.leaves(restored), jax.tree.leaves(target), strict=True))
+  assert resolve_resume_checkpoint(tmp_path, model_cfg=default).path == higher
+  with pytest.raises(ValueError, match="mamba3_num_rope_angles"):
+    resolve_resume_checkpoint(higher, model_cfg=nondefault)
+  # A copied current sidecar cannot mask an incompatible kernel either.
+  marker = higher / CKPT_META_FILENAME
+  marker.write_text(json.dumps({"step": 6, "arch_signature": arch_signature(nondefault)}))
+  assert resolve_resume_checkpoint(tmp_path, model_cfg=nondefault).path == lower
+  # Deleting a sidecar doesn't make positively incompatible shapes eligible
+  # for manual restore. Unknown but matching shapes can be migrated by path.
+  marker.unlink()
+  assert resolve_resume_checkpoint(higher, model_cfg=default).arch_compatible is None
+  with pytest.raises(ValueError, match="mamba3_num_rope_angles"):
+    resolve_resume_checkpoint(higher, model_cfg=nondefault)
+
+
+def test_weights_only_propagates_restore_errors_instead_of_retrying_full(tmp_path, monkeypatch):
+  import orbax.checkpoint as ocp
+
+  def fail_partial(*args, **kwargs):
+    raise TypeError("incompatible array")
+
+  monkeypatch.setattr(ocp.Checkpointer, "restore", fail_partial)
+  monkeypatch.setattr(ocp.StandardCheckpointer, "restore", lambda *a, **k: pytest.fail("unexpected full restore"))
+  with pytest.raises(TypeError, match="incompatible array"):
+    restore_checkpoint(tmp_path, jnp.array(0), {"w": jnp.ones(2)}, (), load_weights_only=True)
+
+
+def test_missing_ocdbt_chunk_falls_back_only_for_automatic_restore(tmp_path):
+  cfg = YAMConfig.tiny_for_test()
+  params = {"w": jax.random.normal(jax.random.key(42), (8192,))}
+  good = save_checkpoint(tmp_path, 11, params, (), model_cfg=cfg)
+  bad = save_checkpoint(tmp_path, 12, params, (), model_cfg=cfg)
+  # Leave the index, ready marker, step, and per-process directory intact.
+  # Only reading the actual parameter can detect this lost indirect value.
+  blobs = (bad / "ocdbt.process_0" / "d").iterdir()
+  max(blobs, key=lambda p: p.stat().st_size).unlink()
+  selected = resolve_resume_checkpoint(tmp_path, model_cfg=cfg)
+  assert selected.path == bad
+  args = (selected, jnp.array(0), params, ())
+  with pytest.raises(Exception, match="(array index|NOT_FOUND|Truncated)"):
+    restore_selected_checkpoint(*args, load_weights_only=False, model_cfg=cfg)
+  actual, (step, p, _) = restore_selected_checkpoint(
+      *args, load_weights_only=False, model_cfg=cfg, fallback_dirs=[tmp_path],
+  )
+  assert actual.path == good and int(step) == 11 and jnp.array_equal(p["w"], params["w"])
 
 
 def test_real_orbax_save_prune_readonly_restore_and_weights_only(tmp_path):
@@ -384,7 +530,7 @@ def test_discover_kaggle_notebook_output_mount_depth_6(tmp_path):
   """Kaggle mounts attached notebook outputs under /kaggle/input/notebooks/<user>/<slug>/... (depth 6)."""
   cfg = YAMConfig.small_150m()
   kaggle_input = tmp_path / "kaggle" / "input"
-  nb_ckpt = _make_fake_orbax_dir(
+  nb_ckpt = _make_orbax_dir(
       kaggle_input / "notebooks" / "xiayicheng3gmailcom" / "yam2small96m" / "checkpoints" / "loom_v2_loop2_16k" / "step_006000",
       step=6000,
       model_cfg=cfg,
