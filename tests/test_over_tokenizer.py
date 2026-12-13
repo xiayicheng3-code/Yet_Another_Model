@@ -387,3 +387,37 @@ def test_grouped_4bit_nf4_fp4_mxfp4_formats():
   assert errors["nf4_g32"] < errors["int4_row"], f"Expected NF4 < INT4, got {errors}"
 
 
+def test_over_tokenizer_huge_unbroken_string_is_linear_and_stream_exact():
+  """Oversized unbroken strings (e.g. base64/hex/PDF blobs) must not hit O(L^3) blowup and must match stream_state."""
+  import time
+  from yam.over_tokenizer import ByteLevelBPE, OverTokenizer, _B2U_LUT
+
+  vocab = {_B2U_LUT[b]: b for b in range(256)}
+  merges = []
+  for i in range(26):
+    a, b = _B2U_LUT[97 + i], _B2U_LUT[97 + (i + 1) % 26]
+    if (a + b) not in vocab:
+      vocab[a + b] = len(vocab)
+      merges.append((a, b))
+  bpe = ByteLevelBPE(vocab=vocab, merges=merges)
+  ot = OverTokenizer(bpe, bpe, np.arange(bpe.vocab_size, dtype=np.int32), max_pretoken_chars=64)
+
+  # 10,000-char unbroken ASCII token (would hang for minutes under uncapped O(L^3) BPE!)
+  blob = ("abcdefghijklmnopqrstuvwxyz" * 400)[:10_000]
+  t0 = time.perf_counter()
+  enc = ot.encode(blob)
+  dt = time.perf_counter() - t0
+  assert dt < 1.0, f"10k-char unbroken string took {dt:.2f}s (expected < 1.0s)"
+  assert ot.decode_small(enc.small_ids) == blob
+
+  # Exact causal streaming parity across a >64-char unbroken chunk boundary
+  short_blob = "prefix " + ("abcdefghijklmnopqrstuvwxyz" * 8)[:180] + " suffix"
+  enc2 = ot.encode(short_blob)
+  st = ot.stream_state()
+  got_u2, got_u1, got_u0 = [], [], []
+  for sid in enc2.small_ids.tolist():
+    u2, u1, u0 = st.push_small_id(sid)
+    got_u2.append(u2); got_u1.append(u1); got_u0.append(u0)
+  np.testing.assert_array_equal(np.asarray(got_u0), enc2.donor_u0)
+  np.testing.assert_array_equal(np.asarray(got_u1), enc2.donor_u1)
+  np.testing.assert_array_equal(np.asarray(got_u2), enc2.donor_u2)

@@ -1492,6 +1492,24 @@ class LoomV3RecurrentTrunkStep(nn.Module):
             jnp.zeros((1, 1, cfg.external_engram_dim_2), dtype=dtype),
             None,
         )
+      x_f32 = self.emb_norm(tok_emb_c).astype(jnp.float32)
+      m_raw = self.m_init_proj(tok_emb_c).reshape(bsz, w, cfg.loom_d_k, cfg.head_dim).astype(jnp.float32)
+      m_inv = jax.lax.rsqrt(jnp.mean(jnp.square(m_raw), axis=(-2, -1), keepdims=True) + eps)
+      m_f32 = m_raw * m_inv * self.m_init_scale[None, None, None, :]
+      k_pad = max(cfg.kv_conv_kernel - 1, 0)
+      _ = self.glob_kv_vmap(
+          jnp.zeros((n_g, 1, 1, d_model), dtype=jnp.float32),
+          jnp.zeros((n_g, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
+          jnp.zeros((1, 1), dtype=jnp.int32),
+          jnp.zeros((1, 1), dtype=jnp.int32),
+          jnp.zeros((n_g, 1, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
+          jnp.zeros((n_g, 1, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
+          jnp.zeros((1, k_pad), dtype=jnp.int32),
+          jnp.ones((n_g,), dtype=jnp.bool_),
+      )
+      zero_k_glob = jnp.zeros((bsz, n_g, cfg.n_global_kv_heads, w, cfg.head_dim), dtype=dtype)
+      zero_v_glob = jnp.zeros((bsz, n_g, cfg.n_global_kv_heads, w, cfg.head_dim), dtype=dtype)
+      return x_f32, m_f32, zero_k_glob, zero_v_glob, boundary
 
     # Write n = 1: exact unit-RMS FP32 initial streams x and M
     x_f32 = self.emb_norm(tok_emb_c).astype(jnp.float32)
@@ -2077,7 +2095,8 @@ def init_loom_v3_train_state(
   """Initialize FP32 master params (MiMiMo coupled passes) + Muon/AdamW ZeRO-1 state."""
   model = LoomYAMv3Model(model_cfg)
   rng_init, rng_couple = jax.random.split(jax.random.PRNGKey(train_cfg.seed))
-  dummy_ids = jnp.zeros((1, model_cfg.seq_len), dtype=jnp.int32)
+  # Parameter shapes are sequence-length independent; 1 chunk avoids tracing T=2048 during init.
+  dummy_ids = jnp.zeros((1, model_cfg.chunk_size), dtype=jnp.int32)
   param_shapes = jax.eval_shape(model.init, rng_init, dummy_ids)["params"]
   optimizer = build_v3_optimizer(param_shapes, train_cfg)
   opt_shapes = jax.eval_shape(optimizer.init, param_shapes)

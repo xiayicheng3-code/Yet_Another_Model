@@ -453,6 +453,7 @@ class _LiveOverTokStreamSamplerV3:
     self._buf_u1: list[int] = []
     self._buf_u2: list[int] = []
     self._win_pool: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    self._batches_emitted: int = 0
 
   def _doc_is_val(self, raw_txt: str) -> bool:
     """Deterministic content hash on the unsliced document prefix so train & val are 100% disjoint."""
@@ -466,6 +467,7 @@ class _LiveOverTokStreamSamplerV3:
     self._iters = None
     self._buf_s.clear(); self._buf_u0.clear(); self._buf_u1.clear(); self._buf_u2.clear()
     self._win_pool.clear()
+    self._batches_emitted = 0
 
   def _open_src(self, spec: dict[str, Any], src_idx: int, force_direct_parquet: bool = False):
     repo = spec["repo"]
@@ -520,10 +522,21 @@ class _LiveOverTokStreamSamplerV3:
 
   def _ensure_iters(self) -> None:
     if self._iters is None:
-      self._iters = [
-          self._open_src(s, i, force_direct_parquet=self._direct_parquet[i])
-          for i, s in enumerate(self.data_mix)
-      ]
+      import time as _t
+      iters = []
+      for i, s in enumerate(self.data_mix):
+        _t0 = _t.perf_counter()
+        print(
+            f"[data:{self.split_role}] opening {s['name']} ({s['repo']})...",
+            flush=True,
+        )
+        it = self._open_src(s, i, force_direct_parquet=self._direct_parquet[i])
+        print(
+            f"[data:{self.split_role}] opened {s['name']} in {_t.perf_counter() - _t0:.1f}s",
+            flush=True,
+        )
+        iters.append(it)
+      self._iters = iters
 
   def _next_texts(self, n_docs: int, step: int) -> list[str]:
     self._ensure_iters()
@@ -565,8 +578,11 @@ class _LiveOverTokStreamSamplerV3:
         out.append(txt)
     return out
 
-  def _refill_windows(self, target_windows: int, step: int) -> None:
+  def _refill_windows(self, target_windows: int, step: int, log_progress: bool = False) -> None:
+    import time as _t
     win_len = self.seq_len + 1
+    _t0 = _t.perf_counter()
+    _last_log = _t0
     while len(self._win_pool) < target_windows:
       while len(self._buf_s) < win_len:
         docs = self._next_texts(48, step)
@@ -609,11 +625,25 @@ class _LiveOverTokStreamSamplerV3:
       del self._buf_s[:take], self._buf_u0[:take], self._buf_u1[:take], self._buf_u2[:take]
       for i in range(n_ready):
         self._win_pool.append((s_blk[i], u2_blk[i], u1_blk[i], u0_blk[i]))
+      if log_progress:
+        now = _t.perf_counter()
+        if (now - _last_log) >= 10.0 or len(self._win_pool) >= target_windows:
+          print(
+              f"[data:{self.split_role}] batch-1 warmup: {len(self._win_pool)}/{target_windows} windows "
+              f"({now - _t0:.1f}s)",
+              flush=True,
+          )
+          _last_log = now
 
   def sample_windows(
       self, n_seqs: int, step: int = 0
   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    self._refill_windows(max(self.shuffle_buffer_windows, n_seqs), step)
+    # Emit Batch 1 immediately after filling `n_seqs` windows so TPU starts compiling right away;
+    # then expand to the full `shuffle_buffer_windows` reservoir asynchronously on subsequent batches!
+    emitted = getattr(self, "_batches_emitted", 0)
+    target = n_seqs if emitted == 0 else max(self.shuffle_buffer_windows, n_seqs)
+    self._refill_windows(target, step, log_progress=(emitted == 0))
+    self._batches_emitted = emitted + 1
     s_out, u2_out, u1_out, u0_out = [], [], [], []
     for _ in range(n_seqs):
       idx = int(self.rng.integers(0, len(self._win_pool)))
