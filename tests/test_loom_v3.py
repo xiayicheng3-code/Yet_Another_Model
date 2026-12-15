@@ -54,6 +54,34 @@ def test_v3_attn_xsa_modes():
   np.testing.assert_allclose(np.array(y_relu[0, :, 2]), np.array(y[0, :, 2]), atol=1e-5)
 
 
+def test_v3_swiglu_per_branch_softcap():
+  from yam.loom_v3 import SwiGLUFFNCoreV3
+
+  assert LoomYAMv3Config.small_100m().ffn_act_cap == 8.0
+  cfg_cap = LoomYAMv3Config.tiny_test(ffn_act_cap=8.0, dtype_str="float32")
+  cfg_uncap = LoomYAMv3Config.tiny_test(ffn_act_cap=0.0, dtype_str="float32")
+  mod_cap = SwiGLUFFNCoreV3(cfg_cap, write_m=False)
+  mod_uncap = SwiGLUFFNCoreV3(cfg_uncap, write_m=False)
+
+  x = jax.random.normal(jax.random.PRNGKey(3), (1, 4, cfg_cap.d_model), dtype=jnp.float32)
+  params = mod_cap.init(jax.random.PRNGKey(4), x)["params"]
+  # Crank aligned w_gate == w_up 100x to simulate worst-case SwiGLU outlier spikes without sign cancellation!
+  params["w_gate"]["kernel"] = params["w_gate"]["kernel"] * 100.0
+  params["w_up"]["kernel"] = params["w_gate"]["kernel"]
+  params["w_down"]["kernel"] = jnp.ones_like(params["w_down"]["kernel"]) / cfg_cap.d_ff
+
+  dx_cap, _ = mod_cap.apply({"params": params}, x)
+  dx_uncap, _ = mod_uncap.apply({"params": params}, x)
+  # Per-branch cap=8.0 bounds |h_gate| < 8 and |h_up| < 8 -> |silu(h_gate) * h_up| < 64.0!
+  assert float(jnp.max(jnp.abs(dx_cap))) < 64.0
+  assert float(jnp.max(jnp.abs(dx_uncap))) > 1000.0
+
+  # Verify gradients remain finite under extreme pre-cap activations
+  grads = jax.grad(lambda p: jnp.sum(mod_cap.apply({"params": p}, x)[0] ** 2))(params)
+  for leaf in jax.tree.leaves(grads):
+    assert jnp.all(jnp.isfinite(leaf))
+
+
 def test_v3_forward_and_custom_vjp_gradient_parity():
   # Use K=2 loop schedule (7 exec trunk blocks + 4 YOCO Coda) for fast CPU XLA compile
   cfg = LoomYAMv3Config.tiny_test(

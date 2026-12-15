@@ -120,9 +120,9 @@ class LoomYAMv3Config:
   kv_conv_kernel: int = 4
   kv_hop_gamma: float = 1.0
 
-  # FFN -> M bridge
+  # FFN -> M bridge (per-branch smooth SwiGLU softcap `cap * tanh(z / cap)` on both gate & up before multiply)
   ffn_m_writes: int = 4
-  ffn_act_cap: float = 0.0
+  ffn_act_cap: float = 8.0
 
   # Two-branch noise-aware External Engram injection (after Prologue B0 -> Layer 2!)
   use_external_engram: bool = True
@@ -915,10 +915,12 @@ class SwiGLUFFNCoreV3(nn.Module):
     x_norm = RMSNorm(eps=self.cfg.rms_norm_eps, name="ffn_norm")(x_f32.astype(dtype))
     h_gate = nn.Dense(d_ff, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_gate")(x_norm)
     h_up = nn.Dense(d_ff, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_up")(x_norm)
-    h = jax.nn.silu(h_gate) * h_up
     if self.cfg.ffn_act_cap > 0.0:
       cap = self.cfg.ffn_act_cap
-      h = (cap * jnp.tanh(h.astype(jnp.float32) / cap)).astype(dtype)
+      inv_cap = 1.0 / cap
+      h_gate = (cap * jnp.tanh(h_gate.astype(jnp.float32) * inv_cap)).astype(dtype)
+      h_up = (cap * jnp.tanh(h_up.astype(jnp.float32) * inv_cap)).astype(dtype)
+    h = jax.nn.silu(h_gate) * h_up
 
     if self.write_m:
       fused = nn.Dense(

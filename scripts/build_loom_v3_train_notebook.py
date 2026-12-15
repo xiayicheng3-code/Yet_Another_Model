@@ -119,7 +119,7 @@ KV_CONV_KERNEL = 4
 KV_HOP_GAMMA = 1.0
 
 FFN_M_WRITES = 4
-FFN_ACT_CAP = 0.0
+FFN_ACT_CAP = 8.0               # Per-branch smooth SwiGLU softcap `cap*tanh(z/cap)` on gate & up (|h|<64, FP8/BF16-safe!)
 
 # External Qwen4 Donor Interfaces (fires ONCE right after Prologue B0 -> Layer 2!)
 USE_EXTERNAL_ENGRAM = True
@@ -393,7 +393,8 @@ print(
 )
 print(
     f"  Chunk/Attn cfg  : chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks) | "
-    f"coda_groups={model_cfg.coda_kv_group_of_layer} | xsa={model_cfg.attn_xsa_mode} | coda_rope={model_cfg.coda_rope}"
+    f"coda_groups={model_cfg.coda_kv_group_of_layer} | xsa={model_cfg.attn_xsa_mode} | "
+    f"coda_rope={model_cfg.coda_rope} | ffn_act_cap={model_cfg.ffn_act_cap}"
 )
 print(
     f"  TPU Exec cfg    : trunk_splash={model_cfg.trunk_uses_splash} | coda_splash={model_cfg.coda_uses_splash} | "
