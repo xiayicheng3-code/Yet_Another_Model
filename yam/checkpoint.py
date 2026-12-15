@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import json
 import os
 from pathlib import Path
@@ -34,22 +35,6 @@ from yam.config import YAMConfig
 CKPT_META_FILENAME = "yam_ckpt_ready.json"
 _STEP_DIR_RE = re.compile(r"^step_(\d+)$")
 _SKIP_WALK_DIRS = frozenset({".git", ".jax_cache", "__pycache__", ".ipynb_checkpoints"})
-_ORBAX_PAYLOAD_MARKERS = (
-    "_METADATA",
-    "_CHECKPOINT_METADATA",
-    "manifest.ocdbt",
-    "ocdbt.process_0",
-    "array_metadatas",
-    "checkpoint",
-)
-_ORBAX_COMPLETE_MARKERS = (
-    CKPT_META_FILENAME,
-    "commit_success.txt",
-    "_METADATA",
-    "_CHECKPOINT_METADATA",
-    "manifest.ocdbt",
-    "checkpoint",
-)
 
 
 def compute_effective_session_minutes(
@@ -121,11 +106,14 @@ def should_stop_for_session_limit(
 def arch_signature(model_cfg: Any) -> dict[str, Any]:
   """Shape-defining architecture fingerprint for safe checkpoint compatibility checks.
 
-  Supports both YAM v1 (`YAMConfig`) and Loom-YAM v2 (`LoomYAMConfig`).
+  Supports YAM v1 and Loom-YAM v2/v3.
   Deliberately excludes runtime/stage knobs (`seq_len`, `chunk_size`, `attn_backend`,
   `dtype_str`, `rope_theta`, `kv_hop_gamma`, `remat_coda_layers`) so checkpoints can
   be resumed cleanly across backend changes or long-context extension stages.
   """
+  if hasattr(model_cfg, "n_global_kv_groups"):
+    from yam.loom_v3 import loom_v3_arch_signature
+    return loom_v3_arch_signature(model_cfg)
   if hasattr(model_cfg, "loom_d_k"):
     return {
         "arch": "loom_yam_v2",
@@ -218,15 +206,58 @@ def _is_temp_or_hidden_name(name: str) -> bool:
   )
 
 
+def _read_orbax_state(path: Path) -> tuple[int, dict] | None:
+  """Probe a YAM StandardCheckpoint without loading params/optimizer into RAM.
+
+  `_METADATA` describes the tree, not the arrays. Open the backing store to
+  validate its array metadata and read the scalar step (also catches stale
+  sidecars on flattened mounts). This is not a checksum of every chunk.
+  """
+  if _is_temp_or_hidden_name(path.name) or not (path / "_METADATA").is_file():
+    return None
+  ocdbt = (path / "manifest.ocdbt").is_file()
+  if not ocdbt and not (path / "step").is_dir():
+    return None
+
+  import orbax.checkpoint as ocp
+  import tensorstore as ts
+
+  path = path.resolve()
+  try:
+    # Modern Orbax merges per-process OCDBT indices at the root. The merged
+    # index can still describe every shape after a mount loses its data files.
+    if ocdbt:
+      for writer in (path / "array_metadatas").glob("process_*"):
+        data_dir = path / f"ocdbt.{writer.name}" / "d"
+        if not data_dir.is_dir() or not any(data_dir.iterdir()):
+          return None
+    with ocp.StandardCheckpointer() as ckptr:
+      metadata = ckptr.metadata(path)
+    item = getattr(metadata, "item_metadata", metadata)  # older Orbax returns the tree directly
+    tree = getattr(item, "tree", item)
+    if not isinstance(tree, dict) or set(tree) != {"step", "params", "opt_state"}:
+      return None
+    if not isinstance(tree["params"], dict) or not jax.tree.leaves(tree["params"]):
+      return None
+    if tree["step"].shape != () or not jnp.issubdtype(tree["step"].dtype, jnp.integer):
+      return None
+    store = {"driver": "file", "path": str(path)}
+    if ocdbt:
+      store = {"driver": "ocdbt", "base": store}
+    array = ts.open({
+        "driver": "zarr3" if getattr(item, "use_zarr3", False) else "zarr",
+        "kvstore": store, "path": "step", "fill_missing_data_reads": False,
+    }, open=True, read=True).result()
+    step = int(array.read().result().item())
+    return (step, tree["params"]) if step >= 0 else None
+  except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    # Partial copies, malformed Orbax metadata, or foreign trees.
+    return None
+
+
 def is_valid_orbax_ckpt_dir(path: Path) -> bool:
-  """Return True if `path` looks like a completed (non-temp) Orbax checkpoint directory."""
-  if not path.is_dir():
-    return False
-  if _is_temp_or_hidden_name(path.name):
-    return False
-  has_payload = any((path / marker).exists() for marker in _ORBAX_PAYLOAD_MARKERS)
-  has_complete = any((path / marker).exists() for marker in _ORBAX_COMPLETE_MARKERS)
-  return has_payload and has_complete
+  """Whether this directory contains a readable YAM training-state index and step."""
+  return _read_orbax_state(path) is not None
 
 
 def _read_ckpt_meta(ckpt_dir: Path) -> dict[str, Any] | None:
@@ -236,8 +267,41 @@ def _read_ckpt_meta(ckpt_dir: Path) -> dict[str, Any] | None:
   try:
     data = json.loads(meta_path.read_text(encoding="utf-8"))
     return data if isinstance(data, dict) else None
-  except Exception:
+  except (OSError, ValueError):
     return None
+
+
+def _check_architecture(
+    model_cfg: Any, saved_sig: Any, params: dict,
+) -> tuple[bool | None, str]:
+  """Compare signatures, including v3 checkpoints written before the angle count."""
+  current_sig = arch_signature(model_cfg)
+  if saved_sig is not None and not isinstance(saved_sig, dict):
+    return False, "invalid architecture signature"
+  if current_sig.get("arch") == "loom_yam_v3" and (
+      saved_sig is None or saved_sig.get("arch") == "loom_yam_v3"
+  ):
+    # Pre-angle v3 signatures exist for *both* rotary fractions. Validate the
+    # global vmapped kernel shape (write_shape may be only one device's shard).
+    mamba = model_cfg.to_mamba_yam_cfg()
+    width_without_angles = (
+        2 * mamba.mamba3_d_inner
+        + 2 * mamba.mamba3_d_state * mamba.mamba3_ngroups * mamba.mamba3_mimo_rank
+        + 3 * mamba.mamba3_nheads
+    )
+    expected = (model_cfg.n_trunk_blocks, mamba.d_model, width_without_angles + mamba.mamba3_num_rope_angles)
+    try:
+      shape = params["trunk"]["trunk_cores"]["mamba"]["in_proj"]["kernel"].shape
+    except (KeyError, TypeError, AttributeError):
+      shape = None
+    if shape != expected:
+      return False, f"Mamba in_proj kernel (mamba3_num_rope_angles): ckpt={shape} vs cur={expected}"
+    if saved_sig is not None and "mamba3_num_rope_angles" not in saved_sig:
+      saved_sig = {**saved_sig, "mamba3_num_rope_angles": shape[-1] - width_without_angles}
+  if saved_sig is None:
+    return None, "no architecture signature; use the exact checkpoint path for a manual restore"
+  diffs = compare_arch_signatures(saved_sig, current_sig)
+  return not diffs, "; ".join(diffs[:4]) + (" ..." if len(diffs) > 4 else "")
 
 
 @dataclass(frozen=True)
@@ -269,30 +333,22 @@ def _build_candidate(
     model_cfg: YAMConfig | None,
     allow_unnamed: bool = False,
 ) -> CheckpointCandidate | None:
-  if not is_valid_orbax_ckpt_dir(ckpt_dir):
+  name_match = _STEP_DIR_RE.fullmatch(ckpt_dir.name)
+  has_marker = (ckpt_dir / CKPT_META_FILENAME).exists()
+  if not (name_match or has_marker or allow_unnamed):
     return None
-
+  state = _read_orbax_state(ckpt_dir)
+  if state is None:
+    return None
+  step, param_metadata = state
+  if name_match and step != int(name_match.group(1)):
+    return None
   meta = _read_ckpt_meta(ckpt_dir)
-  has_ready_meta = meta is not None
-
-  step: int | None = None
-  if meta is not None and isinstance(meta.get("step"), (int, float)):
-    step = int(meta["step"])
-  else:
-    m = _STEP_DIR_RE.match(ckpt_dir.name)
-    if m is not None:
-      step = int(m.group(1))
-    elif allow_unnamed:
-      step = 0
-    else:
-      # Avoid falsely matching unrelated Orbax folders under `/kaggle/input`
-      return None
-
-  saved_at_unix = (
-      float(meta["saved_at_unix"])
-      if (meta is not None and isinstance(meta.get("saved_at_unix"), (int, float)))
-      else 0.0
-  )
+  if has_marker and (meta is None or type(meta.get("step")) is not int or meta["step"] != step):
+    return None
+  saved_at_unix = meta.get("saved_at_unix", 0.0) if meta else 0.0
+  if not isinstance(saved_at_unix, (int, float)) or not (0 <= saved_at_unix < 253402300800):  # year 10000
+    saved_at_unix = 0.0  # invalid timestamp; don't affect ordering or datetime formatting
   try:
     mtime = float(ckpt_dir.stat().st_mtime)
   except OSError:
@@ -300,20 +356,17 @@ def _build_candidate(
 
   arch_compatible: bool | None = None
   mismatch_summary = ""
-  if model_cfg is not None and meta is not None and isinstance(meta.get("arch_signature"), dict):
-    diffs = compare_arch_signatures(meta["arch_signature"], arch_signature(model_cfg))
-    if diffs:
-      arch_compatible = False
-      mismatch_summary = "; ".join(diffs[:4]) + (" ..." if len(diffs) > 4 else "")
-    else:
-      arch_compatible = True
+  if model_cfg is not None:
+    arch_compatible, mismatch_summary = _check_architecture(
+        model_cfg, (meta or {}).get("arch_signature"), param_metadata
+    )
 
   return CheckpointCandidate(
       path=ckpt_dir.resolve(),
       step=step,
       saved_at_unix=saved_at_unix,
       mtime=mtime,
-      has_ready_meta=has_ready_meta,
+      has_ready_meta=meta is not None,
       meta=meta,
       arch_compatible=arch_compatible,
       mismatch_summary=mismatch_summary,
@@ -352,13 +405,13 @@ def discover_checkpoints(
     if cand is not None:
       if cand.path not in seen_ckpts:
         seen_ckpts.add(cand.path)
-        if cand.arch_compatible is False:
+        if model_cfg is not None and cand.arch_compatible is not True:
           incompatible.append(cand)
         else:
           compatible.append(cand)
       return
 
-    if depth >= max_depth:
+    if depth >= max_depth or (resolved / "_METADATA").is_file():
       return
 
     try:
@@ -398,6 +451,8 @@ def resolve_resume_checkpoint(
     1. If `resume_ckpt_path` is provided:
        - If it points directly to a valid Orbax checkpoint, validate architecture match
          (raising ValueError on mismatch) and return it.
+       - An unsigned legacy checkpoint may be restored by exact path; only the
+         caller knows architectural choices that aren't encoded in parameter shapes.
        - If it points to a parent folder containing `step_*` checkpoints, select the
          newest compatible one inside it.
        - If missing or invalid, raise FileNotFoundError (fail loud on typos).
@@ -422,11 +477,15 @@ def resolve_resume_checkpoint(
       if verbose:
         print(
             f"[ckpt resume] Using explicit checkpoint step={direct.step} "
-            f"({direct.format_timestamp()}) -> {direct.path}",
+            f"({direct.format_timestamp()}) -> {direct.path}"
+            + (" (architecture unverified)" if direct.arch_compatible is None else ""),
             flush=True,
         )
       return direct
 
+    if (_STEP_DIR_RE.fullmatch(explicit.name) or (explicit / "_METADATA").exists()
+        or (explicit / CKPT_META_FILENAME).exists()):
+      raise FileNotFoundError(f"Incomplete or invalid Orbax checkpoint at RESUME_CKPT_PATH={explicit}")
     compatible, incompatible = discover_checkpoints([explicit], model_cfg=model_cfg)
     if not compatible:
       msg = f"No compatible Orbax checkpoints found under RESUME_CKPT_PATH={explicit}"
@@ -455,7 +514,7 @@ def resolve_resume_checkpoint(
   if verbose:
     if incompatible:
       print(
-          f"[ckpt discovery] Skipped {len(incompatible)} architecture-incompatible checkpoint(s):",
+          f"[ckpt discovery] Skipped {len(incompatible)} incompatible or unverified checkpoint(s):",
           flush=True,
       )
       for cand in incompatible[:5]:
@@ -591,37 +650,71 @@ def restore_checkpoint(
   import orbax.checkpoint as ocp
 
   resolved = Path(ckpt_path).resolve()
-  if not load_weights_only:
-    ckptr = ocp.StandardCheckpointer()
-    target = {"step": step, "params": params, "opt_state": opt_state}
-    restored = ckptr.restore(resolved, target=target)
-    return restored["step"], restored["params"], restored["opt_state"]
-
-  # Stage handoff (weights-only): restore only `params` without touching/requiring matching opt_state
-  try:
-    pck = ocp.Checkpointer(ocp.PyTreeCheckpointHandler())
-    target_params = {"params": params}
-    restore_args = ocp.checkpoint_utils.construct_restore_args(target_params)
-    restored = pck.restore(
-        resolved,
-        args=ocp.args.PyTreeRestore(
-            item=target_params,
-            restore_args=restore_args,
-            partial_restore=True,
-        ),
-    )
-    return step, restored["params"], opt_state
-  except (TypeError, AttributeError) as exc:
-    # Fallback strictly for older Orbax versions lacking `partial_restore=True`
+  if load_weights_only:
+    # Decide by API support, not by catching errors from the restore itself:
+    # a corrupt/incompatible checkpoint must not silently trigger a full read.
+    if "partial_restore" in inspect.signature(ocp.args.PyTreeRestore).parameters:
+      target_params = {"params": params}
+      args = ocp.args.PyTreeRestore(
+          item=target_params,
+          restore_args=ocp.checkpoint_utils.construct_restore_args(target_params),
+          partial_restore=True,
+      )
+      with ocp.Checkpointer(ocp.PyTreeCheckpointHandler()) as pck:
+        restored = pck.restore(resolved, args=args)
+      return step, restored["params"], opt_state
     print(
-        f"[checkpoint] Warning: Orbax partial_restore unavailable ({exc}); "
+        "[checkpoint] Warning: Orbax partial_restore unavailable; "
         "falling back to full restore (requires matching opt_state).",
         flush=True,
     )
-    ckptr = ocp.StandardCheckpointer()
-    target = {"step": step, "params": params, "opt_state": opt_state}
+  target = {"step": step, "params": params, "opt_state": opt_state}
+  with ocp.StandardCheckpointer() as ckptr:
     restored = ckptr.restore(resolved, target=target)
+  if load_weights_only:
     return step, restored["params"], opt_state
+  return restored["step"], restored["params"], restored["opt_state"]
+
+
+def restore_selected_checkpoint(
+    selected: CheckpointCandidate, step: jax.Array, params: Any, opt_state: Any, *,
+    load_weights_only: bool, model_cfg: Any, fallback_dirs: Sequence[str | Path] = (),
+) -> tuple[CheckpointCandidate, tuple[jax.Array, Any, Any]]:
+  """For auto-resume only, try the next compatible state if reading this one fails.
+
+  Index/shape validation during discovery cannot prove every optimizer or weight
+  chunk is readable. Never replace an explicitly requested path, or silently
+  start from scratch after a failed restore.
+  """
+  def read(candidate):
+    return restore_checkpoint(candidate.path, step, params, opt_state, load_weights_only=load_weights_only)
+
+  def is_read_error(exc):
+    errors = (OSError, ValueError, KeyError)
+    # Orbax 0.12 wraps TensorStore chunk/decompression errors in a bare
+    # Exception, chaining the original storage error. Do not retry arbitrary
+    # runtime errors (e.g. resource exhaustion or programmer errors).
+    return isinstance(exc, errors) or (type(exc) is Exception and isinstance(exc.__cause__, errors))
+
+  try:
+    return selected, read(selected)
+  except Exception as exc:
+    if not fallback_dirs or not is_read_error(exc):
+      raise
+    print(f"[resume] Could not restore {selected.path}: {exc}", flush=True)
+    last_error = exc
+  compatible, _ = discover_checkpoints(fallback_dirs, model_cfg=model_cfg)
+  for candidate in compatible:
+    if candidate.path == selected.path:
+      continue
+    try:
+      return candidate, read(candidate)
+    except Exception as exc:
+      if not is_read_error(exc):
+        raise
+      print(f"[resume] Could not restore {candidate.path}: {exc}", flush=True)
+      last_error = exc
+  raise ValueError("Auto-resume found checkpoints but could not restore any compatible state") from last_error
 
 
 def restore_jax_compilation_cache(

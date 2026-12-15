@@ -557,7 +557,7 @@ class OverTokenizerStreamState:
         self._advance_donor_history(ids)
         self._buf_bytes = b""
       return
-    chunks = self._tok._pretoken_re.findall(buf_str)
+    chunks = self._tok._split_pretokens(buf_str)
     if force_all:
       for ch in chunks:
         self._advance_donor_history(self._tok.donor_bpe.encode_pretoken(ch))
@@ -568,7 +568,7 @@ class OverTokenizerStreamState:
     # If mid-UTF-8 multibyte char, keep raw bytes in the active chunk!
     try:
       buf_str = self._buf_bytes.decode("utf-8")
-      chunks = self._tok._pretoken_re.findall(buf_str)
+      chunks = self._tok._split_pretokens(buf_str)
       if len(chunks) > 1:
         # Commit all strictly completed preceding word chunks except the active trailing chunk
         for done_w in chunks[:-1]:
@@ -597,6 +597,7 @@ class OverTokenizer:
       small_to_donor: np.ndarray,
       pretoken_pattern: str | None = None,
       max_cache_size: int = 200_000,
+      max_pretoken_chars: int = 64,
   ) -> None:
     self.small_bpe = small_bpe
     self.donor_bpe = donor_bpe
@@ -611,7 +612,23 @@ class OverTokenizer:
     self.small_eos_id = small_bpe.eos_token_id
     self.donor_eos_id = donor_bpe.eos_token_id
     self._max_cache_size = int(max_cache_size)
+    self._max_pretoken_chars = int(max_pretoken_chars)
     self._chunk_cache: dict[str, _ChunkEntry] = {}
+
+  def _split_pretokens(self, text: str) -> list[str]:
+    """Regex pre-tokenize and cap oversized unbroken strings (base64/hex/minified) to avoid O(L^3) BPE."""
+    raw = self._pretoken_re.findall(text)
+    cap = self._max_pretoken_chars
+    if cap <= 0:
+      return raw
+    out: list[str] = []
+    for w in raw:
+      if len(w) <= cap:
+        out.append(w)
+      else:
+        for i in range(0, len(w), cap):
+          out.append(w[i : i + cap])
+    return out
 
   @classmethod
   def from_hf_donor(
@@ -663,10 +680,10 @@ class OverTokenizer:
   def warm_cache_parallel(self, texts: Sequence[str], num_workers: int = 4) -> int:
     """Split texts into word chunks and populate the cache for all unseen chunks in parallel."""
     unseen: set[str] = set()
-    findall = self._pretoken_re.findall
+    split_fn = self._split_pretokens
     cache = self._chunk_cache
     for text in texts:
-      for w in findall(text):
+      for w in split_fn(text):
         if w not in cache:
           unseen.add(w)
     if not unseen:
@@ -686,7 +703,7 @@ class OverTokenizer:
 
   def encode(self, text: str, add_eos: bool = False) -> OverTokenizedSequence:
     """Two-pass encode a single document into aligned `(small_ids, donor_u0, donor_u1, donor_u2)`."""
-    chunks = self._pretoken_re.findall(text)
+    chunks = self._split_pretokens(text)
     out_small: list[int] = []
     out_u0: list[int] = []
     out_u1: list[int] = []
