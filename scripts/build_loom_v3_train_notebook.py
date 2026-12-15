@@ -100,7 +100,7 @@ MAMBA3_HEADDIM = 128
 MAMBA3_NGROUPS = 1
 MAMBA3_MIMO_RANK = 4
 MAMBA3_ROPE_FRACTION = 0.5
-MAMBA3_CHUNK_SIZE = 32
+MAMBA3_CHUNK_SIZE = 64          # Halves Mamba-3 inner scan steps (8->4) & aligns CR=256 to TPU 128x128 MXU!
 MAMBA3_OUTPROJ_NORM = True
 
 N_HEADS = 8
@@ -111,6 +111,10 @@ ROPE_FRACTION = 0.25
 ROPE_THETA = 10_000.0
 CODA_ROPE = True                # Trunk SWA & g0..g3 ALWAYS match 25% partial RoPE; toggle False for NoPE on YOCO Coda (g4,g5) only
 ATTN_XSA_MODE = "xsa_relu"      # "none" | "xsa" (vanilla XSA) | "xsa_relu" (one-sided ReLU XSA+ preserving -v wipe-out)
+ATTN_BACKEND = "auto"           # "auto" -> Pallas Splash Attention on TPU (native SegmentIds + sinks!), else "naive"
+SPLASH_BLOCK_SIZE = 128         # TPU v5e 128x128 MXU tile size for Splash Attention
+REMAT_TRUNK_BLOCKS = "auto"     # "auto" -> False under Splash (kills 5x->4x double-remat!), True under naive
+M_STREAM_DTYPE = "auto"         # "auto" -> BF16 carry on TPU (halves Loom M HBM traffic while norms/adds stay FP32)
 KV_CONV_KERNEL = 4
 KV_HOP_GAMMA = 1.0
 
@@ -328,6 +332,10 @@ model_cfg = LoomYAMv3Config(
     rope_theta=ROPE_THETA,
     coda_rope=CODA_ROPE,
     attn_xsa_mode=ATTN_XSA_MODE,
+    attn_backend=ATTN_BACKEND,
+    splash_block_size=SPLASH_BLOCK_SIZE,
+    remat_trunk_blocks=REMAT_TRUNK_BLOCKS,
+    m_stream_dtype=M_STREAM_DTYPE,
     kv_conv_kernel=KV_CONV_KERNEL,
     kv_hop_gamma=KV_HOP_GAMMA,
     ffn_m_writes=FFN_M_WRITES,
@@ -386,6 +394,11 @@ print(
 print(
     f"  Chunk/Attn cfg  : chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks) | "
     f"coda_groups={model_cfg.coda_kv_group_of_layer} | xsa={model_cfg.attn_xsa_mode} | coda_rope={model_cfg.coda_rope}"
+)
+print(
+    f"  TPU Exec cfg    : trunk_splash={model_cfg.trunk_uses_splash} | coda_splash={model_cfg.coda_uses_splash} | "
+    f"remat_trunk_blocks={model_cfg.should_remat_trunk_blocks} | m_dtype={model_cfg.m_dtype} | "
+    f"mamba3_chunk={model_cfg.mamba3_chunk_size}"
 )
 print(
     f"  Vocab: {model_cfg.vocab_size:,d} (tie={model_cfg.tie_embeddings}) | "

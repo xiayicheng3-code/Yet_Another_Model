@@ -299,3 +299,103 @@ def test_v3_train_step_and_stream_stability():
     assert jnp.isfinite(metrics["loss"]) and jnp.isfinite(metrics["grad_norm"])
     losses.append(float(metrics["loss"]))
   assert losses[-1] < losses[0], f"Expected loss to decrease over 3 steps, got {losses}"
+
+
+def test_v3_tpu_splash_and_mamba3_chunk_parity():
+  """Verify end-to-end TPU Splash Attention (Trunk 4-slot GQA + Coda full-seq MQA + SegmentIds + sinks),
+  double-remat removal, BF16 M-stream carry, and Mamba-3 C=32 vs C=64 mathematical parity."""
+  from yam.loom_v3 import Mamba3MixerV3
+
+  # 1. Standalone Mamba-3 SSD chunk_size=32 vs 64 exact parity with doc boundaries!
+  cfg_m32 = LoomYAMv3Config.tiny_test(
+      seq_len=128, chunk_size=128, d_model=64, head_dim=32, mamba3_headdim=32,
+      mamba3_d_state=16, mamba3_mimo_rank=2, mamba3_chunk_size=32, dtype_str="float32",
+  )
+  cfg_m64 = LoomYAMv3Config.tiny_test(
+      seq_len=128, chunk_size=128, d_model=64, head_dim=32, mamba3_headdim=32,
+      mamba3_d_state=16, mamba3_mimo_rank=2, mamba3_chunk_size=64, dtype_str="float32",
+  )
+  m32 = Mamba3MixerV3(cfg_m32.to_mamba_yam_cfg())
+  m64 = Mamba3MixerV3(cfg_m64.to_mamba_yam_cfg())
+  u = jax.random.normal(jax.random.PRNGKey(11), (2, 128, 64), dtype=jnp.float32)
+  docs = jnp.array([[0] * 45 + [1] * 50 + [2] * 33, [0] * 128], dtype=jnp.int32)
+  prev_doc = jnp.array([0, -1], dtype=jnp.int32)
+  m_params = m32.init(jax.random.PRNGKey(12), u, None, docs, prev_doc, method=Mamba3MixerV3.forward_chunk_doc)["params"]
+  y32, st32 = m32.apply({"params": m_params}, u, None, docs, prev_doc, method=Mamba3MixerV3.forward_chunk_doc)
+  y64, st64 = m64.apply({"params": m_params}, u, None, docs, prev_doc, method=Mamba3MixerV3.forward_chunk_doc)
+  assert float(jnp.max(jnp.abs(y32 - y64))) < 1e-4, f"Mamba-3 C=32 vs C=64 mismatch: {jnp.max(jnp.abs(y32 - y64))}"
+  assert float(jnp.max(jnp.abs(st32.ssm_state - st64.ssm_state))) < 1e-4
+
+  # 2. Full-model end-to-end Splash (interpret=True) vs Naive parity at head_dim=128, W=128, T=256 (M=2 chunks)!
+  shared_kw = dict(
+      vocab_size=128,
+      seq_len=256,
+      chunk_size=128,
+      d_model=128,
+      d_ff=128,
+      n_trunk_blocks=2,
+      trunk_block_schedule=(0, 1, 1),
+      n_coda_layers=2,
+      n_global_kv_groups=3,
+      trunk_kv_group_of_block=(0, 1),
+      kv_write_after_exec_blocks=(0, 1, 2),
+      coda_kv_group_of_layer=(2, 2),
+      loom_d_k=8,
+      loom_ctrl_rank=32,
+      mamba3_d_state=16,
+      mamba3_expand=2,
+      mamba3_headdim=128,
+      mamba3_mimo_rank=2,
+      mamba3_chunk_size=64,
+      n_heads=4,
+      n_kv_heads=2,
+      n_global_kv_heads=1,
+      head_dim=128,
+      ffn_m_writes=2,
+      use_external_engram=False,
+      eos_token_id=0,
+      dtype_str="bfloat16",
+      m_stream_dtype="bfloat16",
+  )
+  cfg_splash = LoomYAMv3Config(**shared_kw, attn_backend="splash", splash_interpret=True, remat_trunk_blocks="auto")
+  cfg_naive = LoomYAMv3Config(**shared_kw, attn_backend="naive", remat_trunk_blocks="always")
+  assert cfg_splash.trunk_uses_splash and cfg_splash.coda_uses_splash
+  assert not cfg_splash.should_remat_trunk_blocks
+  assert cfg_naive.should_remat_trunk_blocks
+
+  m_splash = LoomYAMv3Model(cfg_splash)
+  m_naive = LoomYAMv3Model(cfg_naive)
+  ids = jax.random.randint(jax.random.PRNGKey(21), (2, 256), 1, 128, dtype=jnp.int32)
+  ids = ids.at[0, 60].set(0).at[0, 160].set(0).at[1, 127].set(0)
+  targets = jnp.roll(ids, -1, axis=1)
+  params = m_splash.init(jax.random.PRNGKey(22), ids)["params"]
+
+  @jax.jit
+  def _vg_splash(p):
+    return jax.value_and_grad(lambda q: m_splash.apply({"params": q}, ids, targets=targets))(p)
+
+  @jax.jit
+  def _vg_naive(p):
+    return jax.value_and_grad(lambda q: m_naive.apply({"params": q}, ids, targets=targets))(p)
+
+  l_s, g_s = _vg_splash(params)
+  l_n, g_n = _vg_naive(params)
+  assert jnp.isfinite(l_s) and abs(float(l_s) - float(l_n)) < 2e-2, f"Splash vs Naive loss diff: {l_s} vs {l_n}"
+
+  for path, leaf_s in jax.tree_util.tree_leaves_with_path(g_s):
+    assert jnp.all(jnp.isfinite(leaf_s)), f"Non-finite Splash grad at {path}"
+  # Verify attention sink gradients match closely between native Splash sinks and LSE-sink reference!
+  for label, gs_arr, gn_arr in [
+      ("trunk_sink", g_s["trunk"]["trunk_cores"]["attn_sink"], g_n["trunk"]["trunk_cores"]["attn_sink"]),
+      ("coda0_sink", g_s["coda"]["coda_layer_0"]["attn_sink"], g_n["coda"]["coda_layer_0"]["attn_sink"]),
+  ]:
+    rel = float(jnp.linalg.norm(gs_arr - gn_arr) / (jnp.linalg.norm(gn_arr) + 1e-6))
+    assert rel < 0.05, f"Splash vs Naive {label} grad rel_err={rel:.4f}"
+
+  # 3. Document-boundary zero-leakage under Splash Attention across chunks!
+  ids_corrupt = ids.at[0, :60].set((ids[0, :60] % 120) + 1)
+  logits_1 = jax.jit(lambda p, x: m_splash.apply({"params": p}, x))(params, ids)
+  logits_2 = jax.jit(lambda p, x: m_splash.apply({"params": p}, x))(params, ids_corrupt)
+  assert float(jnp.max(jnp.abs(logits_1[0, :60] - logits_2[0, :60]))) > 1e-2
+  assert float(jnp.max(jnp.abs(logits_1[0, 61:] - logits_2[0, 61:]))) == 0.0
+

@@ -22,9 +22,15 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--batch-per-device", type=int, default=4)
   parser.add_argument("--grad-accum", type=int, default=4)
+  parser.add_argument("--attn-backend", type=str, default="splash", choices=("auto", "splash", "naive"))
+  parser.add_argument("--remat-trunk-blocks", type=str, default="auto", choices=("auto", "always", "never"))
+  parser.add_argument("--m-stream-dtype", type=str, default="auto", choices=("auto", "float32", "bfloat16"))
   args = parser.parse_args()
   cfg = LoomYAMv3Config.small_100m(
       vocab_size=16_384, donor_embed_dim=2048, eos_token_id=256, tie_embeddings=False,
+      attn_backend=args.attn_backend,
+      remat_trunk_blocks=args.remat_trunk_blocks,
+      m_stream_dtype=args.m_stream_dtype,
   )
   train = TrainConfig(
       batch_size_per_device=args.batch_per_device, grad_accum_steps=args.grad_accum,
