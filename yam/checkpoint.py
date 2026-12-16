@@ -111,6 +111,9 @@ def arch_signature(model_cfg: Any) -> dict[str, Any]:
   `dtype_str`, `rope_theta`, `kv_hop_gamma`, `remat_coda_layers`) so checkpoints can
   be resumed cleanly across backend changes or long-context extension stages.
   """
+  if hasattr(model_cfg, "use_value_embeddings"):
+    from yam.loom_v4 import loom_v4_arch_signature
+    return loom_v4_arch_signature(model_cfg)
   if hasattr(model_cfg, "n_global_kv_groups"):
     from yam.loom_v3 import loom_v3_arch_signature
     return loom_v3_arch_signature(model_cfg)
