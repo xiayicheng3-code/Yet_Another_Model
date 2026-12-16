@@ -343,7 +343,7 @@ if DONOR_TABLES is not None:
   if _donor_bpe is not None:
     OVER_TOK = OverTokenizer.load_with_donor(TOK_PATH, _donor_bpe)
     print(
-        f"[donor] Built OverTokenizer pairing checkpoint 16K vocab ({OVER_TOK.small_vocab_size}) "
+        f"[donor] Built OverTokenizer pairing checkpoint 16K vocab ({OVER_TOK.small_bpe.vocab_size}) "
         f"with Qwen4 donor BPE ({_donor_bpe.vocab_size})",
         flush=True,
     )
