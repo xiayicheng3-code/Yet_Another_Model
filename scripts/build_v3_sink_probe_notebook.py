@@ -355,7 +355,7 @@ def _iter_real_docs(target_chars: int = 300_000):
     ds = load_dataset(FALLBACK_HF_DATASET, split="train", streaming=True)
     got = 0
     for ex in ds:
-      txt = ex.get("text", "")
+      txt = ex.get("text") or ""
       if len(txt) < 400:
         continue
       yield txt
@@ -378,12 +378,13 @@ def build_eval_batches(n_windows: int, seq_len: int, eos_id: int = 256):
   target_toks = n_windows * seq_len + 1
 
   # Case 1: Mounted donor dataset has matching 16K tokenizer AND pretokenized val split
+  _pretok = (DONOR_TABLES.manifest.get("pretokenized") or {}) if DONOR_TABLES is not None else {}
   if (
       DONOR_TABLES is not None
-      and "val" in DONOR_TABLES.manifest.get("pretokenized", {})
+      and "val" in _pretok
       and _donor_pretok_matches_checkpoint_tokenizer(DONOR_TABLES)
   ):
-    meta = DONOR_TABLES.manifest["pretokenized"]["val"]
+    meta = _pretok["val"]
     n_tok = int(meta["n_tokens"])
     s_dtype = np.uint16 if meta.get("small_dtype") == "uint16" else np.int32
     small = np.memmap(DONOR_TABLES.donor_dir / meta["small_ids"], mode="r", dtype=s_dtype, shape=(n_tok,))
