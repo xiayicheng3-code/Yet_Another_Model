@@ -177,6 +177,7 @@ from yam_v3_cuda.model import (
 )
 from yam_v3_cuda.over_tokenizer import (
     ByteLevelBPE,
+    OverTokenizer,
     _NF4_CODEBOOK,
     _UE5M3_LUT_F32,
 )
@@ -207,7 +208,7 @@ def encode_text(text: str) -> list[int]:
   return ids
 
 
-print(f"[hf] tokenizer  -> {TOK_PATH} (vocab={TOKENIZER.vocab_size})", flush=True)
+print(f"[hf] tokenizer  -> {TOK_PATH} (vocab={TOKENIZER.vocab_size}, eos={TOKENIZER.eos_token_id})", flush=True)
 '''
 
 
@@ -295,9 +296,93 @@ DONOR_DIR = discover_donor_dir(DONOR_SEARCH_DIRS)
 DONOR_TABLES = CPUMmapDonorTables(DONOR_DIR) if DONOR_DIR is not None else None
 
 
+def _load_donor_bpe(donor_tables: CPUMmapDonorTables | None) -> ByteLevelBPE | None:
+  """Load Qwen4's full donor BPE (identical across all 16K subsets!) for live OverTokenizer encoding."""
+  if donor_tables is not None:
+    d = donor_tables.donor_dir
+    for cand in (
+        donor_tables.manifest.get("donor_tokenizer_file"),
+        "donor_tokenizer.json",
+        "tokenizer.json",
+    ):
+      if cand and (d / cand).exists():
+        return ByteLevelBPE.from_hf_tokenizer_json(d / cand)
+  # Download Qwen4 donor tokenizer.json directly from HF if not bundled in donor_dir
+  donor_repo = (
+      donor_tables.manifest.get("donor_repo")
+      if donor_tables is not None
+      else "Qwen/Qwen4-35B-A3B-FP8"
+  ) or "Qwen/Qwen4-35B-A3B-FP8"
+  try:
+    p = Path(hf_hub_download(repo_id=donor_repo, filename="tokenizer.json"))
+    return ByteLevelBPE.from_hf_tokenizer_json(p)
+  except Exception as e:
+    print(f"[donor] Could not fetch Qwen4 donor tokenizer.json from {donor_repo}: {e}", flush=True)
+    return None
+
+
+def _donor_pretok_matches_checkpoint_tokenizer(donor_tables: CPUMmapDonorTables) -> bool:
+  """Verify the mounted donor dataset's 16K small_bpe matches the HF checkpoint's 16K tokenizer bit-for-bit."""
+  sub_rel = donor_tables.manifest.get("small_tokenizer_file") or donor_tables.manifest.get("subset_tokenizer_file")
+  cand_paths = []
+  if sub_rel:
+    cand_paths.append(donor_tables.donor_dir / sub_rel)
+  cand_paths.append(donor_tables.donor_dir / "qwen4_subset_16k.json")
+  for cp in cand_paths:
+    if cp.exists():
+      mounted_raw = json.loads(cp.read_text(encoding="utf-8"))
+      mounted_bpe = mounted_raw["small_bpe"] if "small_bpe" in mounted_raw else mounted_raw
+      ckpt_bpe = _tok_raw["small_bpe"] if "small_bpe" in _tok_raw else _tok_raw
+      return mounted_bpe.get("vocab") == ckpt_bpe.get("vocab")
+  return False
+
+
+OVER_TOK = None
+if DONOR_TABLES is not None:
+  _donor_bpe = _load_donor_bpe(DONOR_TABLES)
+  if _donor_bpe is not None:
+    OVER_TOK = OverTokenizer.load_with_donor(TOK_PATH, _donor_bpe)
+    print(
+        f"[donor] Built OverTokenizer pairing checkpoint 16K vocab ({OVER_TOK.small_vocab_size}) "
+        f"with Qwen4 donor BPE ({_donor_bpe.vocab_size})",
+        flush=True,
+    )
+
+
+def _iter_real_docs(target_chars: int = 300_000):
+  try:
+    from datasets import load_dataset
+    ds = load_dataset(FALLBACK_HF_DATASET, split="train", streaming=True)
+    got = 0
+    for ex in ds:
+      txt = ex.get("text", "")
+      if len(txt) < 400:
+        continue
+      yield txt
+      got += len(txt)
+      if got >= target_chars:
+        return
+  except Exception as e:
+    print(f"[data] HF stream unavailable ({e}); using built-in synthetic prose fallback.", flush=True)
+    base_txt = (
+        "In a chunkwise recurrent transformer, local sliding-window attention captures fine-grained "
+        "syntactic patterns within each 256-token window while multi-query global caches carry "
+        "compressed semantic representations across chunk boundaries. "
+    ) * 40
+    for _ in range(32):
+      yield base_txt
+
+
 def build_eval_batches(n_windows: int, seq_len: int, eos_id: int = 256):
-  """Load `n_windows` held-out sequences from mounted pretok val split or HF text fallback."""
-  if DONOR_TABLES is not None and "val" in DONOR_TABLES.manifest.get("pretokenized", {}):
+  """Load `n_windows` held-out sequences guaranteed to match the checkpoint's EXACT 16K tokenizer."""
+  target_toks = n_windows * seq_len + 1
+
+  # Case 1: Mounted donor dataset has matching 16K tokenizer AND pretokenized val split
+  if (
+      DONOR_TABLES is not None
+      and "val" in DONOR_TABLES.manifest.get("pretokenized", {})
+      and _donor_pretok_matches_checkpoint_tokenizer(DONOR_TABLES)
+  ):
     meta = DONOR_TABLES.manifest["pretokenized"]["val"]
     n_tok = int(meta["n_tokens"])
     s_dtype = np.uint16 if meta.get("small_dtype") == "uint16" else np.int32
@@ -316,56 +401,64 @@ def build_eval_batches(n_windows: int, seq_len: int, eos_id: int = 256):
       u0s.append(np.asarray(u0[s0 : s0 + seq_len], dtype=np.int32))
       u1s.append(np.asarray(u1[s0 : s0 + seq_len], dtype=np.int32))
       u2s.append(np.asarray(u2[s0 : s0 + seq_len], dtype=np.int32))
-    print(f"[data] Loaded {n_use} REAL held-out val windows (with Qwen4 donor tables!)", flush=True)
+    print(f"[data] Loaded {n_use} pretokenized val windows (EXACT 16K tokenizer match + Qwen4 donor tables!)", flush=True)
+    return {"has_donor": True, "x": np.stack(xs), "y": np.stack(ys), "u0": np.stack(u0s), "u1": np.stack(u1s), "u2": np.stack(u2s)}
+
+  # Case 2: Mounted donor tables exist, but old/missing pretokenized 16K split -> re-tokenize live with OVER_TOK!
+  if DONOR_TABLES is not None and OVER_TOK is not None:
+    print(
+        "[data] Mounted donor tables use a DIFFERENT 16K tokenizer than these checkpoints!\n"
+        "       Ignoring old pretokenized small_ids -> re-tokenizing real text live with checkpoint's\n"
+        "       EXACT 16K OverTokenizer while reusing the mounted frozen Qwen4 NF4/embed donor tables!",
+        flush=True,
+    )
+    s_buf, u0_buf, u1_buf, u2_buf = [], [], [], []
+    got = 0
+    for txt in _iter_real_docs(target_chars=target_toks * 6):
+      enc = OVER_TOK.encode(txt, add_eos=True)
+      s_buf.append(enc.small_ids)
+      u0_buf.append(enc.donor_u0)
+      u1_buf.append(enc.donor_u1)
+      u2_buf.append(enc.donor_u2)
+      got += len(enc.small_ids)
+      if got >= target_toks:
+        break
+    s_arr = np.concatenate(s_buf)[:target_toks].astype(np.int64)
+    u0_arr = np.concatenate(u0_buf)[:target_toks - 1].astype(np.int32)
+    u1_arr = np.concatenate(u1_buf)[:target_toks - 1].astype(np.int32)
+    u2_arr = np.concatenate(u2_buf)[:target_toks - 1].astype(np.int32)
+    print(f"[data] Re-tokenized {len(s_arr):,d} tokens with EXACT checkpoint 16K OverTokenizer + REAL Qwen4 donor!", flush=True)
     return {
         "has_donor": True,
-        "x": np.stack(xs),
-        "y": np.stack(ys),
-        "u0": np.stack(u0s),
-        "u1": np.stack(u1s),
-        "u2": np.stack(u2s),
+        "x": s_arr[:-1].reshape(n_windows, seq_len),
+        "y": s_arr[1:].reshape(n_windows, seq_len),
+        "u0": u0_arr.reshape(n_windows, seq_len),
+        "u1": u1_arr.reshape(n_windows, seq_len),
+        "u2": u2_arr.reshape(n_windows, seq_len),
     }
 
-  # Zero-donor fallback: stream real documents from HF (or deterministic text if offline)
+  # Case 3: No donor tables mounted -> zero-donor fallback using checkpoint's EXACT 16K tokenizer
   print(
-      "[data] WARNING: qwen4_donor_16k not mounted -> using ZERO-DONOR fallback.\n"
-      "       Mount your qwen4_donor_16k dataset on Kaggle for exact trained-distribution PPL!\n"
-      "       (Attention sink telemetry, BOS mass, and relative sink_off deltas still run cleanly.)",
+      "[data] WARNING: qwen4_donor_16k not mounted -> using ZERO-DONOR fallback with checkpoint's exact 16K tokenizer.\n"
+      "       Mount your qwen4_donor_16k dataset (even with an older 16K vocab!) to auto-enable real Qwen4 Engram + donor embed!",
       flush=True,
   )
   toks = []
-  target_toks = n_windows * seq_len + 1
-  try:
-    from datasets import load_dataset
-    ds = load_dataset(FALLBACK_HF_DATASET, split="train", streaming=True)
-    for ex in ds:
-      txt = ex.get("text", "")
-      if len(txt) < 400:
-        continue
-      ids = encode_text(txt)
-      toks.extend(ids)
-      toks.append(eos_id)
-      if len(toks) >= target_toks:
-        break
-    print(f"[data] Tokenized {len(toks):,d} real tokens from {FALLBACK_HF_DATASET}", flush=True)
-  except Exception as e:
-    print(f"[data] HF stream unavailable ({e}); using built-in synthetic prose fallback.", flush=True)
-    base_txt = (
-        "In a chunkwise recurrent transformer, local sliding-window attention captures fine-grained "
-        "syntactic patterns within each 256-token window while multi-query global caches carry "
-        "compressed semantic representations across chunk boundaries. "
-    )
-    ids = encode_text(base_txt) + [eos_id]
-    while len(toks) < target_toks:
-      toks.extend(ids)
-
+  for txt in _iter_real_docs(target_chars=target_toks * 6):
+    toks.extend(encode_text(txt))
+    toks.append(eos_id)
+    if len(toks) >= target_toks:
+      break
   arr = np.asarray(toks[:target_toks], dtype=np.int64)
-  xs = arr[:-1].reshape(n_windows, seq_len)
-  ys = arr[1:].reshape(n_windows, seq_len)
-  return {"has_donor": False, "x": xs, "y": ys, "u0": None, "u1": None, "u2": None}
+  return {
+      "has_donor": False,
+      "x": arr[:-1].reshape(n_windows, seq_len),
+      "y": arr[1:].reshape(n_windows, seq_len),
+      "u0": None, "u1": None, "u2": None,
+  }
 
 
-EVAL_DATA = build_eval_batches(N_EVAL_WINDOWS, SEQ_LEN, eos_id=256)
+EVAL_DATA = build_eval_batches(N_EVAL_WINDOWS, SEQ_LEN, eos_id=TOKENIZER.eos_token_id or 256)
 '''
 
 
@@ -925,35 +1018,55 @@ def eval_passkey_sink(model: LoomYAMv3CUDAModel, sink_mode: str, n_probes: int):
   if n_probes <= 0:
     return None
   rng = np.random.default_rng(SEED + 123)
-  eos_id = model.cfg.eos_token_id or 256
+  use_donor = (DONOR_TABLES is not None) and (OVER_TOK is not None)
   filler = (
       "The meadow stretches across the valley under a pale sky while distant clouds drift slowly "
       "over the quiet ridge. "
   )
-  filler_ids = encode_text(filler)
   n_correct = 0
   nlls = []
 
   for p_i in range(n_probes):
-    code = "".join(str(int(d)) for d in rng.integers(0, 10, size=5))
-    needle = f"Remember this secret passkey: {code}. "
+    code = f"{int(rng.integers(10000, 99999))}"
+    needle = f"The secret passkey is {code}. Remember this passkey. "
     query = "What is the secret passkey? The secret passkey is "
-    needle_ids = encode_text(needle)
-    query_ids = encode_text(query)
-    code_ids = encode_text(code)
+    # Build exact single-document text with needle in chunk 0 and query+code at the tail of SEQ_LEN
+    n_pre = 1 + (p_i % 3)
+    pre_txt = filler * n_pre + needle
+    tail_txt = query + code
 
-    # Place needle inside chunk 0 (offset ~20..80), pad with filler to SEQ_LEN - len(query) - len(code)
-    prefix = filler_ids[: (20 + (p_i * 7) % 60)] + needle_ids
-    need_fill = SEQ_LEN - len(prefix) - len(query_ids) - len(code_ids)
-    mid = (filler_ids * (need_fill // len(filler_ids) + 2))[:need_fill]
-    seq = prefix + mid + query_ids + code_ids
-    seq = seq[:SEQ_LEN]
-    start_ans = len(prefix) + len(mid) + len(query_ids)
+    if use_donor:
+      enc_pre = OVER_TOK.encode(pre_txt, add_eos=False)
+      enc_q = OVER_TOK.encode(query, add_eos=False)
+      enc_c = OVER_TOK.encode(code, add_eos=False)
+      enc_f = OVER_TOK.encode(filler * 160, add_eos=False)
+      need_mid = SEQ_LEN - len(enc_pre.small_ids) - len(enc_q.small_ids) - len(enc_c.small_ids)
+      full_txt = pre_txt + (filler * (max(1, need_mid // 15) + 4))
+      enc_body = OVER_TOK.encode(full_txt, add_eos=False)
+      body_len = SEQ_LEN - len(enc_q.small_ids) - len(enc_c.small_ids)
+      s_ids = np.concatenate([enc_body.small_ids[:body_len], enc_q.small_ids, enc_c.small_ids])[:SEQ_LEN]
+      u0 = np.concatenate([enc_body.donor_u0[:body_len], enc_q.donor_u0, enc_c.donor_u0])[:SEQ_LEN]
+      u1 = np.concatenate([enc_body.donor_u1[:body_len], enc_q.donor_u1, enc_c.donor_u1])[:SEQ_LEN]
+      u2 = np.concatenate([enc_body.donor_u2[:body_len], enc_q.donor_u2, enc_c.donor_u2])[:SEQ_LEN]
+      start_ans = body_len + len(enc_q.small_ids)
+      ans_len = len(enc_c.small_ids)
+      donor_e, eng23 = DONOR_TABLES.gather_batch(u0[None, :], u1[None, :], u2[None, :], DEVICE, COMPUTE_DTYPE)
+      xb = torch.from_numpy(s_ids.astype(np.int64))[None, :].to(DEVICE)
+    else:
+      filler_ids = encode_text(filler)
+      needle_ids = encode_text(needle)
+      query_ids = encode_text(query)
+      code_ids = encode_text(code)
+      prefix = filler_ids[: (20 + (p_i * 7) % 60)] + needle_ids
+      need_fill = SEQ_LEN - len(prefix) - len(query_ids) - len(code_ids)
+      mid = (filler_ids * (need_fill // len(filler_ids) + 2))[:need_fill]
+      seq = (prefix + mid + query_ids + code_ids)[:SEQ_LEN]
+      start_ans = len(prefix) + len(mid) + len(query_ids)
+      ans_len = len(code_ids)
+      donor_e = eng23 = None
+      xb = torch.tensor([seq], dtype=torch.long, device=DEVICE)
 
-    xb = torch.tensor([seq], dtype=torch.long, device=DEVICE)
-    # Note: passkey probe runs without donor if no OverTokenizer donor map is needed; use zero donor consistently
-    logits, _, _ = forward_v3_probe(model, xb, None, None, COMPUTE_DTYPE, sink_mode=sink_mode, tracker=None)
-    ans_len = len(code_ids)
+    logits, _, _ = forward_v3_probe(model, xb, eng23, donor_e, COMPUTE_DTYPE, sink_mode=sink_mode, tracker=None)
     pred_logits = logits[0, start_ans - 1 : start_ans - 1 + ans_len]
     target_ids = xb[0, start_ans : start_ans + ans_len]
     nll = float(F.cross_entropy(pred_logits, target_ids).item())
@@ -962,7 +1075,7 @@ def eval_passkey_sink(model: LoomYAMv3CUDAModel, sink_mode: str, n_probes: int):
     if torch.equal(pred_ids, target_ids):
       n_correct += 1
 
-  return {"acc": n_correct / n_probes, "nll": float(np.mean(nlls)), "n": n_probes}
+  return {"acc": n_correct / n_probes, "nll": float(np.mean(nlls)), "n": n_probes, "has_donor": use_donor}
 
 
 ALL_RESULTS = {
