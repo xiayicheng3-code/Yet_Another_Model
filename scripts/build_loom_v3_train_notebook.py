@@ -162,7 +162,7 @@ DONOR_SEARCH_DIRS = (
     "/kaggle/working/qwen4_donor_16k",
 )
 AUTO_SYNC_VOCAB_FROM_DONOR = True
-PRELOAD_DONOR_TO_RAM = False    # Mmap the tables; opt into eager copies only with enough host RAM.
+PRELOAD_DONOR_TO_RAM = "auto"   # "auto" sequentially preloads ~11 GiB Engram+Embed from /kaggle/input FUSE into RAM when avail >= 32 GiB
 
 DATA_MODE = "auto"              # "auto" -> pretokenized if mounted else live "mix" (or "synthetic" in tiny)
 PREFETCH_BATCHES = 2            # Queue compact token IDs; expand donor features only for the current step.
@@ -786,9 +786,23 @@ class LoomDonorPrefetchLoader:
     if not self.use_donor_inputs:
       return ids
     x, y, u2, u1, u0 = ids
+    import time as _t
+    _log_first = not getattr(self, "_logged_first_materialize", False)
+    if _log_first:
+      self._logged_first_materialize = True
+      _t_m0 = _t.perf_counter()
+      print(
+          f"[data] Batch 1 token IDs ready ({u0.size:,d} tokens) -> gathering donor features...",
+          flush=True,
+      )
     de, e23 = self.donor.gather_donor_tensors(
         u2, u1, u0, want_donor_embed=self.want_donor_embed, want_engram=self.want_engram
     )
+    if _log_first:
+      print(
+          f"[data] Batch 1 donor features gathered in {_t.perf_counter() - _t_m0:.2f}s",
+          flush=True,
+      )
     return (x, y, de, e23)
 
   def _worker(self) -> None:

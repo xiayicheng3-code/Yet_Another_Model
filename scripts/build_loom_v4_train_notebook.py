@@ -166,7 +166,7 @@ DONOR_SEARCH_DIRS = (
     "/kaggle/working/qwen4_donor_16k",
 )
 AUTO_SYNC_VOCAB_FROM_DONOR = True
-PRELOAD_DONOR_TO_RAM = False    # Mmap the tables; opt into eager copies only with enough host RAM.
+PRELOAD_DONOR_TO_RAM = "auto"   # "auto" sequentially preloads ~11 GiB Engram+Embed from /kaggle/input FUSE into RAM when avail >= 32 GiB
 
 DATA_MODE = "auto"              # "auto" -> pretokenized if mounted else live "mix" (or "synthetic" in tiny)
 PREFETCH_BATCHES = 2            # Queue compact token IDs; expand donor features only for the current step.

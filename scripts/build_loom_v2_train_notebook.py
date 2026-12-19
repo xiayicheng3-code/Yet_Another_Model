@@ -497,16 +497,40 @@ CELL_10_DONOR_AND_PREFETCH = '''\
 # =============================================================================
 # CELL 10: Donor Manifest Discovery, Host-RAM Mmaps & Background CPU Prefetcher
 # =============================================================================
-def _should_preload_donor_ram() -> bool:
+def _should_preload_donor_ram(
+    meminfo_path: Path = Path("/proc/meminfo"),
+    cgroup_paths: Sequence[tuple[Path, Path]] = (
+        (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")),
+        (
+            Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            Path("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+        ),
+    ),
+) -> bool:
   if PRELOAD_DONOR_TO_RAM is True:
     return True
   if PRELOAD_DONOR_TO_RAM is False or QUICK_TINY_TEST:
     return False
   try:
-    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-      if line.startswith("MemAvailable:"):
-        avail_gib = int(line.split()[1]) / (1024 * 1024)
-        return avail_gib >= 32.0
+    avail_bytes: int | None = None
+    if meminfo_path.is_file():
+      for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("MemAvailable:"):
+          avail_bytes = int(line.split()[1]) * 1024
+          break
+    # Respect container cgroup v2/v1 caps (e.g. 30 GiB Kaggle CPU/GPU containers
+    # on >32 GiB host nodes), while preloading on ~330 GiB Kaggle TPU v5e-8 VMs.
+    for lim_p, cur_p in cgroup_paths:
+      if lim_p.is_file():
+        raw_lim = lim_p.read_text(encoding="utf-8").strip()
+        if raw_lim and raw_lim != "max":
+          lim_b = int(raw_lim)
+          if 0 < lim_b < (1 << 50):
+            cur_b = int(cur_p.read_text(encoding="utf-8").strip()) if cur_p.is_file() else 0
+            cg_avail = max(0, lim_b - max(0, cur_b))
+            avail_bytes = cg_avail if avail_bytes is None else min(avail_bytes, cg_avail)
+    if avail_bytes is not None:
+      return (avail_bytes / (1024**3)) >= 32.0
   except Exception:
     pass
   return False
@@ -653,6 +677,12 @@ class DonorArtifactBundle:
           else:
             bundle.engram_packed_mm = np.memmap(pk_path, dtype=np.uint8, mode="r", shape=(n_rows, h_dim // 2))
             bundle.engram_scales_mm = np.load(sc_path, mmap_mode="r")
+            if n_rows >= 1_000_000:
+              print(
+                  f"[donor] Mmapped {pk_path.name} ({n_rows:,d}x{h_dim}, "
+                  f"~{n_rows * (h_dim // 2) / (1024**3):.2f} GiB; PRELOAD_DONOR_TO_RAM={PRELOAD_DONOR_TO_RAM!r})",
+                  flush=True,
+              )
           bundle.engram_quant_format = str(eg_meta.get("quant_format", "int4_row"))
           bundle.engram_group_size = int(eg_meta.get("group_size", 32))
           bundle.engram_multipliers = np.asarray(eg_meta["multipliers"], dtype=np.int64)
