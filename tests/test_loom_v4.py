@@ -390,3 +390,95 @@ def test_v4_train_step_and_zero1_mesh_step():
   assert jnp.isfinite(m_z["loss"]) and jnp.isfinite(m_z["grad_norm"])
   ev_loss, ev_cnt = z_eval(p_z, x, y, d_m[0], e_m[0])
   assert jnp.isfinite(ev_loss) and int(ev_cnt) == x.size
+
+
+def test_v4_pre_attn_first_use_kv_write():
+  """Verify `kv_write_point='pre_attn'` taps Trunk KV mid-block (before Layer 1 Attn & ext_engram) with exact VJP."""
+  from yam.loom_v4 import _loom_v4_trunk_fwd
+
+  common = dict(
+      trunk_block_schedule=(0, 1, 2, 3, 1, 2, 3),
+      kv_write_after_exec_blocks=(0, 1, 2, 3, 6, 6),
+      use_external_engram=True,
+      external_engram_after_exec_block=0,
+      donor_embed_dim=32,
+      eos_token_id=0,
+  )
+  cfg_pre = LoomYAMv4Config.tiny_test(**common, kv_write_point="pre_attn")
+  cfg_post = LoomYAMv4Config.tiny_test(**common, kv_write_point="post_block")
+
+  assert loom_v4_arch_signature(cfg_pre)["kv_write_point"] == "pre_attn"
+  assert loom_v4_arch_signature(cfg_post)["kv_write_point"] == "post_block"
+
+  m_pre = LoomYAMv4Model(cfg_pre)
+  x = jax.random.randint(jax.random.PRNGKey(40), (2, cfg_pre.seq_len), 1, cfg_pre.vocab_size, dtype=jnp.int32)
+  y = jnp.roll(x, -1, axis=1)
+  e23_a = jax.random.normal(jax.random.PRNGKey(41), (2, cfg_pre.seq_len, cfg_pre.external_engram_dim_23)) * 0.5
+  e23_b = jax.random.normal(jax.random.PRNGKey(42), (2, cfg_pre.seq_len, cfg_pre.external_engram_dim_23)) * 0.5
+  e2_a = jax.random.normal(jax.random.PRNGKey(43), (2, cfg_pre.seq_len, cfg_pre.external_engram_dim_2)) * 0.5
+  e2_b = jax.random.normal(jax.random.PRNGKey(44), (2, cfg_pre.seq_len, cfg_pre.external_engram_dim_2)) * 0.5
+  donor = jax.random.normal(jax.random.PRNGKey(45), (2, cfg_pre.seq_len, cfg_pre.donor_embed_dim)) * 0.1
+
+  params = _jit_init(
+      m_pre,
+      jax.random.PRNGKey(46),
+      x[:, : cfg_pre.chunk_size],
+      engram_23=e23_a[:, : cfg_pre.chunk_size],
+      engram_2=e2_a[:, : cfg_pre.chunk_size],
+      donor_embed=donor[:, : cfg_pre.chunk_size],
+  )
+  # Perturb zero-init engram v23/v2 projections so ext_engram actually modifies (x, m) after B0!
+  p_mut = jax.tree.map(lambda a: a, params)
+  p_mut["trunk"]["ext_engram"]["w_v23"]["kernel"] = (
+      jax.random.normal(jax.random.PRNGKey(47), p_mut["trunk"]["ext_engram"]["w_v23"]["kernel"].shape) * 0.2
+  )
+
+  # 1. Exact custom_vjp parity for pre_attn mode
+  @jax.jit
+  def _vg_pre_c(p):
+    return jax.value_and_grad(
+        lambda q: m_pre.apply({"params": q}, x, targets=y, engram_23=e23_a, engram_2=e2_a, donor_embed=donor, use_custom_vjp=True)
+    )(p)
+
+  @jax.jit
+  def _vg_pre_r(p):
+    return jax.value_and_grad(
+        lambda q: m_pre.apply({"params": q}, x, targets=y, engram_23=e23_a, engram_2=e2_a, donor_embed=donor, use_custom_vjp=False)
+    )(p)
+
+  lc, gc = _vg_pre_c(p_mut)
+  lr, gr = _vg_pre_r(p_mut)
+  assert float(jnp.abs(lc - lr)) < 1e-5
+  max_gd = max(float(jnp.max(jnp.abs(a - b))) for a, b in zip(jax.tree.leaves(gc), jax.tree.leaves(gr)))
+  assert max_gd < 1e-4, f"pre_attn custom_vjp grad mismatch: {max_gd}"
+
+  # 2. Mid-block causality proof on chunk 0:
+  #    Changing ext_engram (which runs after B0) MUST NOT affect g0's chunk-0 KV under pre_attn,
+  #    MUST affect g1's chunk-0 KV under pre_attn, and MUST affect g0's chunk-0 KV under post_block!
+  w = cfg_pre.chunk_size
+  m_chunks = cfg_pre.seq_len // w
+  id_c = x.reshape(2, m_chunks, w).swapaxes(0, 1)
+  tok_emb = p_mut["tok_emb"]["embedding"][x]
+  tok_c = tok_emb.reshape(2, m_chunks, w, cfg_pre.d_model).swapaxes(0, 1)
+  e23_ca = e23_a.reshape(2, m_chunks, w, cfg_pre.external_engram_dim_23).swapaxes(0, 1)
+  e23_cb = e23_b.reshape(2, m_chunks, w, cfg_pre.external_engram_dim_23).swapaxes(0, 1)
+  e2_ca = e2_a.reshape(2, m_chunks, w, cfg_pre.external_engram_dim_2).swapaxes(0, 1)
+  e2_cb = e2_b.reshape(2, m_chunks, w, cfg_pre.external_engram_dim_2).swapaxes(0, 1)
+  from yam.loom_v3 import make_doc_ids_and_positions
+  doc_ids, doc_pos = make_doc_ids_and_positions(x, cfg_pre.eos_token_id)
+  doc_c = doc_ids.reshape(2, m_chunks, w).swapaxes(0, 1)
+  pos_c = doc_pos.reshape(2, m_chunks, w).swapaxes(0, 1)
+
+  (_, _, kb_pre_a, vb_pre_a), _ = jax.jit(lambda e23, e2: _loom_v4_trunk_fwd(p_mut["trunk"], id_c, tok_c, e23, e2, doc_c, pos_c, doc_ids, cfg_pre))(e23_ca, e2_ca)
+  (_, _, kb_pre_b, vb_pre_b), _ = jax.jit(lambda e23, e2: _loom_v4_trunk_fwd(p_mut["trunk"], id_c, tok_c, e23, e2, doc_c, pos_c, doc_ids, cfg_pre))(e23_cb, e2_cb)
+  (_, _, kb_post_a, _), _ = jax.jit(lambda e23, e2: _loom_v4_trunk_fwd(p_mut["trunk"], id_c, tok_c, e23, e2, doc_c, pos_c, doc_ids, cfg_post))(e23_ca, e2_ca)
+  (_, _, kb_post_b, _), _ = jax.jit(lambda e23, e2: _loom_v4_trunk_fwd(p_mut["trunk"], id_c, tok_c, e23, e2, doc_c, pos_c, doc_ids, cfg_post))(e23_cb, e2_cb)
+
+  # Chunk 0 ([:, :, :, :w, :]): g0 is tapped BEFORE B0 Attn & BEFORE ext_engram in pre_attn!
+  assert float(jnp.max(jnp.abs(kb_pre_a[:, 0, :, :w, :] - kb_pre_b[:, 0, :, :w, :]))) == 0.0
+  assert float(jnp.max(jnp.abs(vb_pre_a[:, 0, :, :w, :] - vb_pre_b[:, 0, :, :w, :]))) == 0.0
+  # g1 (Block 1) runs AFTER ext_engram -> must differ on chunk 0!
+  assert float(jnp.max(jnp.abs(kb_pre_a[:, 1, :, :w, :] - kb_pre_b[:, 1, :, :w, :]))) > 1e-4
+  # Under post_block, g0 is tapped AFTER ext_engram -> must differ on chunk 0!
+  assert float(jnp.max(jnp.abs(kb_post_a[:, 0, :, :w, :] - kb_post_b[:, 0, :, :w, :]))) > 1e-4
+

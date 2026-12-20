@@ -371,37 +371,45 @@ class Mamba3Mixer(nn.Module):
   def _expand_v_mimo(self, x: jax.Array) -> jax.Array:
     """Expand `x [..., H, P]` -> `V [..., R, H, P]` via lightweight `mimo_x`."""
     if self.cfg.mamba3_mimo_rank > 1:
+      mx = jnp.swapaxes(self.mimo_x.astype(x.dtype), 0, 1)  # [R, H, P]
       if x.ndim == 4:  # [B, T, H, P]
-        return jnp.einsum("bthp,hrp->btrhp", x.astype(jnp.float32), self.mimo_x).astype(x.dtype)
+        return x[:, :, None, :, :] * mx[None, None, :, :, :]
       # [B, H, P]
-      return jnp.einsum("bhp,hrp->brhp", x.astype(jnp.float32), self.mimo_x).astype(x.dtype)
+      return x[:, None, :, :] * mx[None, :, :, :]
     return jnp.expand_dims(x, axis=-3)
 
   def _postprocess_and_out_proj(self, y_r: jax.Array, z: jax.Array) -> jax.Array:
     """Apply pre-gate headwise RMSNorm + SiLU gate + MIMO reduction + `out_proj`.
 
     Args:
-      y_r: `[B, T, R, H, P]` FP32 SSM+skip output.
+      y_r: `[B, T, R, H, P]` SSM+skip output (compute dtype or FP32).
       z: `[B, T, H, P]` gate pre-activation.
     """
     bsz, seq_len, _, nheads, headdim = y_r.shape
+    dtype = z.dtype
+    y_in = y_r.astype(dtype)
     if self.cfg.mamba3_mimo_rank > 1:
-      z_r = jnp.einsum("bthp,hrp->btrhp", z.astype(jnp.float32), self.mimo_z)
+      z_r = jnp.einsum("bthp,hrp->btrhp", z, self.mimo_z.astype(dtype))
     else:
-      z_r = z[:, :, None, :, :].astype(jnp.float32)
+      z_r = z[:, :, None, :, :]
 
     if self.cfg.mamba3_outproj_norm:
       y_norm = rms_norm_with_scale(
-          y_r, self.out_norm_scale[None, None, None, :, :], eps=1e-5
+          y_in, self.out_norm_scale[None, None, None, :, :], eps=1e-5
       )
       y_gated = y_norm * jax.nn.silu(z_r)
     else:
-      y_gated = y_r * jax.nn.silu(z_r)
+      y_gated = y_in * jax.nn.silu(z_r)
 
     if self.cfg.mamba3_mimo_rank > 1:
-      y_merged = jnp.einsum("btrhp,hrp->bthp", y_gated, self.mimo_o).astype(z.dtype)
+      y_merged = jnp.einsum(
+          "btrhp,hrp->bthp",
+          y_gated,
+          self.mimo_o.astype(dtype),
+          preferred_element_type=jnp.float32,
+      ).astype(dtype)
     else:
-      y_merged = y_gated[:, :, 0, :, :].astype(z.dtype)
+      y_merged = y_gated[:, :, 0, :, :].astype(dtype)
 
     return self.out_proj(y_merged.reshape(bsz, seq_len, nheads * headdim))
 

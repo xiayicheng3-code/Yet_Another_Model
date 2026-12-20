@@ -91,6 +91,7 @@ class YAMConfig:
   use_custom_vjp_scan: bool = True
   remat_coda_layers: bool = True
   remat_mamba3_subchunks: bool = False  # Trunk & Coda already remat at chunk/macro level; True saves extra HBM
+  use_mamba3_pallas: bool = False       # Optional Mosaic TPU Pallas fused SSD sub-chunk kernel
   remat_coda_attn_chunks: bool = True  # Checkpoint chunk-W Coda attention scan to bound HBM to O(W*T)
 
   def __post_init__(self) -> None:

@@ -88,6 +88,7 @@ N_CODA_LAYERS = 4               # 4 pure YOCO Global Cross-Attn layers (scan-com
 N_GLOBAL_KV_GROUPS = 6
 TRUNK_KV_GROUP_OF_BLOCK = (0, 1, 2, 3)
 KV_WRITE_AFTER_EXEC_BLOCKS = (12, 12, 12, 12, 12, 12)  # Pure Post-Loop: all 6 groups tap at Trunk exit!
+KV_WRITE_POINT = "post_block"                          # "post_block" | "pre_attn" (mid-block first-use control)
 CODA_KV_GROUP_OF_LAYER = (4, 4, 5, 5)                  # Tied 2-layer YOCO Coda groups: (Coda0,1)->g4, (Coda2,3)->g5
 
 # Per-layer Gated Value Embeddings (`[6, vocab_size, 128]`, shared across V_loc & V_glob!)
@@ -314,6 +315,7 @@ model_cfg = LoomYAMv4Config(
     n_global_kv_groups=N_GLOBAL_KV_GROUPS,
     trunk_kv_group_of_block=tuple(TRUNK_KV_GROUP_OF_BLOCK),
     kv_write_after_exec_blocks=tuple(KV_WRITE_AFTER_EXEC_BLOCKS),
+    kv_write_point=KV_WRITE_POINT,
     coda_kv_group_of_layer=tuple(CODA_KV_GROUP_OF_LAYER),
     use_value_embeddings=USE_VALUE_EMBEDDINGS,
     loom_d_k=LOOM_D_K,

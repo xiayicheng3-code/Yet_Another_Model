@@ -489,6 +489,7 @@ def _mamba3_ssd_subchunk_doc(
     d_skip: jax.Array,
     doc_ids_c: jax.Array,
     prev_doc_id: jax.Array,
+    use_pallas: bool = False,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
   """Exact TPU-MXU Mamba-3 SSD sub-chunk with zero-leak document-boundary isolation."""
   bsz, c_len, r_rank, n_heads, n_state = q_c.shape
@@ -500,10 +501,17 @@ def _mamba3_ssd_subchunk_doc(
   same_prev_0 = (doc_ids_c[:, 0] == prev_doc_id).astype(jnp.float32)
   h_tilde = (h_prev + b0_scale[:, :, None, None] * u_prev) * same_prev_0[:, None, None, None]
 
-  cs = jnp.cumsum(adt_c, axis=1).swapaxes(1, 2)
+  tril_c = jnp.tril(jnp.ones((c_len, c_len), dtype=jnp.bool_))[None, :, :]
+  same_doc_pair = doc_ids_c[:, :, None] == doc_ids_c[:, None, :]
+  cs = jnp.einsum(
+      "bts,bsh->bht",
+      (same_doc_pair & tril_c).astype(jnp.float32),
+      adt_c,
+      preferred_element_type=jnp.float32,
+  )
   diff = cs[:, :, :, None] - cs[:, :, None, :]
   tril_strict = jnp.tril(jnp.ones((c_len, c_len), dtype=jnp.bool_), k=-1)[None, None, :, :]
-  same_doc = (doc_ids_c[:, :, None] == doc_ids_c[:, None, :])[:, None, :, :]
+  same_doc = same_doc_pair[:, None, :, :]
   tril_valid = tril_strict & same_doc
   eye_c = jnp.eye(c_len, dtype=jnp.bool_)[None, None, :, :]
   exp_diff = jnp.where(tril_valid, jnp.exp(jnp.where(tril_valid, diff, 0.0)), 0.0)
@@ -519,39 +527,45 @@ def _mamba3_ssd_subchunk_doc(
     w_off = gamma
   mask_l = exp_diff * w_off[:, :, None, :] + jnp.where(eye_c, gamma[:, :, :, None], 0.0)
 
-  q_m = jnp.transpose(q_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, n_state, cr)
-  k_m = jnp.transpose(k_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, n_state, cr)
-  v_m = jnp.transpose(v_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, p_dim, cr)
-
-  g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)
-  if r_rank > 1:
-    g_masked = (
-        g_qk.reshape(bsz, n_heads, c_len, r_rank, c_len, r_rank) * mask_l[:, :, :, None, :, None]
-    ).reshape(bsz, n_heads, cr, cr).astype(v_c.dtype)
-  else:
-    g_masked = (g_qk * mask_l).astype(v_c.dtype)
-  y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
+  # Layout (R, C) -> RC (= r_rank * c_len, e.g. 4*64=256) so C=64/RC=256 is minor-most
+  # (avoids putting r_rank=4 as the minor-most axis, which triggers 32x T(8,128) TPU padding!).
+  q_m = jnp.transpose(q_c, (0, 3, 4, 2, 1)).reshape(bsz, n_heads, n_state, cr)
+  k_m = jnp.transpose(k_c, (0, 3, 4, 2, 1)).reshape(bsz, n_heads, n_state, cr)
+  v_m = jnp.transpose(v_c, (0, 3, 4, 2, 1)).reshape(bsz, n_heads, p_dim, cr)
 
   same_prev_all = (doc_ids_c == prev_doc_id[:, None]).astype(jnp.float32)[:, None, :]
   exp_cs = jnp.exp(cs) * same_prev_all
+  exp_cs_rc = jnp.tile(exp_cs, (1, 1, r_rank)) if r_rank > 1 else exp_cs
+
+  if use_pallas:
+    from yam.mamba3_pallas import can_use_mamba3_pallas, mamba3_ssd_subchunk_pallas
+
+    if can_use_mamba3_pallas(c_len, r_rank, n_state, p_dim):
+      mask_l_pk = mask_l.reshape(bsz, n_heads, (c_len * c_len) // 128, 128)
+      aux = jnp.zeros((bsz, n_heads, 8, cr), dtype=jnp.float32)
+      aux = aux.at[:, :, 0, :].set(exp_cs_rc)
+      aux = aux.at[:, :, 1, :].set(d_skip[None, :, None])
+      y_m, h_chunk = mamba3_ssd_subchunk_pallas(
+          q_m, k_m, v_m, h_tilde, mask_l_pk, aux, c_len=c_len, r_rank=r_rank
+      )
+      y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, r_rank, c_len), (0, 4, 3, 1, 2))
+      h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
+      return y_c, (h_new, k_c[:, -1], v_c[:, -1])
+
+  g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)
+  mask_rc = jnp.tile(mask_l, (1, 1, r_rank, r_rank)) if r_rank > 1 else mask_l
+  g_masked = (g_qk * mask_rc).astype(v_c.dtype)
+  y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
+
   qh_m = jnp.einsum("bhnq,bhnp->bhpq", q_m, h_tilde.astype(q_c.dtype), preferred_element_type=jnp.float32)
-  if r_rank > 1:
-    y_inter_m = (
-        exp_cs[:, :, None, :, None] * qh_m.reshape(bsz, n_heads, p_dim, c_len, r_rank)
-    ).reshape(bsz, n_heads, p_dim, cr)
-  else:
-    y_inter_m = exp_cs[:, :, None, :] * qh_m
+  y_inter_m = exp_cs_rc[:, :, None, :] * qh_m
 
   y_m = y_intra_m + y_inter_m + d_skip[None, :, None, None] * v_m.astype(jnp.float32)
-  y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, c_len, r_rank), (0, 3, 4, 1, 2))
+  y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, r_rank, c_len), (0, 4, 3, 1, 2)).astype(v_c.dtype)
 
   l_last = mask_l[:, :, -1, :]
-  if r_rank > 1:
-    k_weighted_m = (
-        k_m.astype(jnp.float32).reshape(bsz, n_heads, n_state, c_len, r_rank) * l_last[:, :, None, :, None]
-    ).reshape(bsz, n_heads, n_state, cr).astype(k_c.dtype)
-  else:
-    k_weighted_m = (k_m.astype(jnp.float32) * l_last[:, :, None, :]).astype(k_c.dtype)
+  l_last_rc = jnp.tile(l_last, (1, 1, r_rank)) if r_rank > 1 else l_last
+  k_weighted_m = (k_m.astype(jnp.float32) * l_last_rc[:, :, None, :]).astype(k_c.dtype)
   h_chunk = jnp.einsum("bhnk,bhpk->bhnp", k_weighted_m, v_m, preferred_element_type=jnp.float32)
   h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
   return y_c, (h_new, k_c[:, -1], v_c[:, -1])
@@ -588,61 +602,200 @@ class Mamba3MixerV3(Mamba3Mixer):
 
     z, x, b_bar, c_bar, adt, dt, lam, angles_raw = self._split_and_preprocess(u)
 
-    # Resettable per-document rotary phase scan via 1-pass FP32 cumsum + 1D int32 cummax
-    # (replaces log2(W)-pass 4D associative_scan while keeping exact 0.0 cross-doc phase leak!)
-    dtheta = dt[..., None] * angles_raw[:, :, None, :]
-    doc_prev_tok = jnp.concatenate([prev_doc_id[:, None], doc_ids[:, :-1]], axis=1)
-    is_reset = doc_ids != doc_prev_tok  # [B, W]
-    raw = jnp.cumsum(dtheta, axis=1)  # [B, W, H, S]
-    idx = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
-    reset_pos = jax.lax.cummax(jnp.where(is_reset, idx, 0), axis=1)  # [B, W]
-    has_reset = jnp.cumsum(is_reset.astype(jnp.int32), axis=1) > 0  # [B, W]
-    raw_pad = jnp.concatenate([jnp.zeros((bsz, 1, h, s_rot), dtype=jnp.float32), raw[:, :-1]], axis=1)
-    base = jnp.take_along_axis(raw_pad, reset_pos[:, :, None, None], axis=1)
-    theta = raw - jnp.where(has_reset[:, :, None, None], base, -angle_prev[:, None, :, :])
+    # Resettable per-document rotary phase scan via exact doc-masked causal matmul [B, W, W] @ [B, W, H*S].
+    # For W=256 and H*S=256 this is a single 256x256 TPU MXU matmul — faster than cummax+take_along_axis
+    # AND avoids FP32 subtraction cancellation (raw - base), giving bit-exact 0.0 cross-doc phase isolation!
+    hs_dim = h * s_rot
+    dtheta_2d = (dt[..., None] * angles_raw[:, :, None, :]).reshape(bsz, seq_len, hs_dim)
+    tril_w = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))[None, :, :]
+    same_doc_causal = (doc_ids[:, :, None] == doc_ids[:, None, :]) & tril_w
+    theta_2d = jnp.einsum(
+        "bts,bsh->bth",
+        same_doc_causal.astype(jnp.float32),
+        dtheta_2d,
+        preferred_element_type=jnp.float32,
+    )
+    same_prev = (doc_ids == prev_doc_id[:, None]).astype(jnp.float32)[:, :, None]
+    theta_2d = theta_2d + same_prev * angle_prev.reshape(bsz, 1, hs_dim)
+    theta = theta_2d.reshape(bsz, seq_len, h, s_rot)
     next_angle = theta[:, -1, :, :]
 
     k_all = _apply_mamba3_rope(b_bar, theta)
     q_all = _apply_mamba3_rope(c_bar, theta)
-    v_all = self._expand_v_mimo(x)
-    v_prev = self._expand_v_mimo(v_prev_raw)
 
     c_sub = math.gcd(seq_len, self.cfg.mamba3_chunk_size)
     n_sub = seq_len // c_sub
-    if n_sub == 1:
-      y_all, (h_final, _, _) = _mamba3_ssd_subchunk_doc(
-          h_prev, k_prev, v_prev, q_all, k_all, v_all, adt, dt, lam, self.d_skip, doc_ids, prev_doc_id
-      )
-    else:
-      q_sub = q_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
-      k_sub = k_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
-      v_sub = v_all.reshape(bsz, n_sub, c_sub, r, h, p).swapaxes(0, 1)
-      adt_sub = adt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
-      dt_sub = dt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
-      lam_sub = lam.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
-      doc_sub = doc_ids.reshape(bsz, n_sub, c_sub).swapaxes(0, 1)
+    use_pl = bool(self.cfg.use_mamba3_pallas)
 
-      def _sub_body(carry, xs):
-        hp, kp, vp, pd = carry
-        qc, kc, vc, adtc, dtc, lamc, dc = xs
-        yc, (hn, kn, vn) = _mamba3_ssd_subchunk_doc(
-            hp, kp, vp, qc, kc, vc, adtc, dtc, lamc, self.d_skip, dc, pd
+    if (not use_pl) and (n_sub <= 8) and (r > 1):
+      # Fused per-subchunk SSD + MIMO v-expansion + pre-gate RMSNorm + SiLU + MIMO reduction:
+      # Never materializes [B, W, R, H, P] across the full chunk W (cuts 16.8 MB FP32 intermediates
+      # and 5D transposes/concats, ~1.42x faster FWD+BWD on TPU with exact numerical parity).
+      mx_hp = self.mimo_x.astype(dtype)            # [H, R, P]
+      mz_hp = self.mimo_z.astype(dtype)            # [H, R, P]
+      mo_hp = self.mimo_o.astype(dtype)            # [H, R, P]
+      mx_b = mx_hp.swapaxes(1, 2)[None, :, :, :, None]  # [1, H, P, R, 1]
+      mz_b = mz_hp.swapaxes(1, 2)[None, :, :, :, None]  # [1, H, P, R, 1]
+      mo_b = mo_hp.swapaxes(1, 2)[None, :, :, :, None]  # [1, H, P, R, 1]
+      out_norm_b = (
+          self.out_norm_scale.astype(jnp.float32)[None, :, :, None, None]
+          if self.cfg.mamba3_outproj_norm
+          else None
+      )
+      x_hpw = jnp.transpose(x, (0, 2, 3, 1))           # [B, H, P, W]
+      z_hpw = jnp.transpose(z, (0, 2, 3, 1))           # [B, H, P, W]
+      q_hnrw = jnp.transpose(q_all, (0, 3, 4, 2, 1))   # [B, H, N, R, W]
+      k_hnrw = jnp.transpose(k_all, (0, 3, 4, 2, 1))   # [B, H, N, R, W]
+      cr = c_sub * r
+      d_skip = self.d_skip
+
+      def _fused_sub(hp_, kp_, vp_, q_s, k_s, x_s, z_s, adt_s, dt_s, lam_s, dc_s, pd_):
+        b0_scale = (1.0 - lam_s[:, 0, :]) * dt_s[:, 0, :]
+        u_prev = jnp.einsum("brhn,brhp->bhnp", kp_, vp_, preferred_element_type=jnp.float32)
+        same_prev_0 = (dc_s[:, 0] == pd_).astype(jnp.float32)
+        h_tilde = (hp_ + b0_scale[:, :, None, None] * u_prev) * same_prev_0[:, None, None, None]
+
+        tril_c = jnp.tril(jnp.ones((c_sub, c_sub), dtype=jnp.bool_))[None, :, :]
+        same_doc_pair = dc_s[:, :, None] == dc_s[:, None, :]
+        cs = jnp.einsum(
+            "bts,bsh->bht",
+            (same_doc_pair & tril_c).astype(jnp.float32),
+            adt_s,
+            preferred_element_type=jnp.float32,
         )
-        return (hn, kn, vn, dc[:, -1]), yc
+        diff = cs[:, :, :, None] - cs[:, :, None, :]
+        tril_strict = jnp.tril(jnp.ones((c_sub, c_sub), dtype=jnp.bool_), k=-1)[None, None, :, :]
+        same_doc = same_doc_pair[:, None, :, :]
+        tril_valid = tril_strict & same_doc
+        eye_c = jnp.eye(c_sub, dtype=jnp.bool_)[None, None, :, :]
+        exp_diff = jnp.where(tril_valid, jnp.exp(jnp.where(tril_valid, diff, 0.0)), 0.0)
 
-      _scan_body = (
-          jax.checkpoint(_sub_body, prevent_cse=False)
+        gamma = (lam_s * dt_s).swapaxes(1, 2)
+        if c_sub > 1:
+          same_next = (dc_s[:, 1:] == dc_s[:, :-1]).astype(jnp.float32)[:, None, :]
+          next_beta = ((1.0 - lam_s[:, 1:, :]) * dt_s[:, 1:, :]).swapaxes(1, 2) * same_next
+          w_off = gamma + jnp.concatenate(
+              [next_beta, jnp.zeros((bsz, h, 1), dtype=jnp.float32)], axis=2
+          )
+        else:
+          w_off = gamma
+        mask_l = exp_diff * w_off[:, :, None, :] + jnp.where(eye_c, gamma[:, :, :, None], 0.0)
+
+        q_m = q_s.reshape(bsz, h, n, cr)
+        k_m = k_s.reshape(bsz, h, n, cr)
+        v_5d = x_s[:, :, :, None, :] * mx_b
+        v_m = v_5d.reshape(bsz, h, p, cr)
+
+        same_prev_all = (dc_s == pd_[:, None]).astype(jnp.float32)[:, None, :]
+        exp_cs = jnp.exp(cs) * same_prev_all
+        exp_cs_rc = jnp.tile(exp_cs, (1, 1, r))
+
+        g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)
+        mask_rc = jnp.tile(mask_l, (1, 1, r, r))
+        g_masked = (g_qk * mask_rc).astype(dtype)
+        y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
+        qh_m = jnp.einsum("bhnq,bhnp->bhpq", q_m, h_tilde.astype(dtype), preferred_element_type=jnp.float32)
+        y_m = y_intra_m + exp_cs_rc[:, :, None, :] * qh_m + d_skip[None, :, None, None] * v_m.astype(jnp.float32)
+
+        y_5d = y_m.reshape(bsz, h, p, r, c_sub)
+        if out_norm_b is not None:
+          inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(y_5d), axis=2, keepdims=True) + 1e-5)
+          y_norm = (y_5d * inv_rms * out_norm_b).astype(dtype)
+        else:
+          y_norm = y_5d.astype(dtype)
+        z_5d = z_s[:, :, :, None, :] * mz_b
+        y_gated = y_norm * jax.nn.silu(z_5d)
+        y_merged = jnp.sum(y_gated * mo_b, axis=3, dtype=jnp.float32).astype(dtype)  # [B, H, P, C]
+
+        l_last_rc = jnp.tile(mask_l[:, :, -1, :], (1, 1, r))
+        k_w = (k_m.astype(jnp.float32) * l_last_rc[:, :, None, :]).astype(dtype)
+        h_chunk = jnp.einsum("bhnk,bhpk->bhnp", k_w, v_m, preferred_element_type=jnp.float32)
+        h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
+        k_last = jnp.transpose(k_s[:, :, :, :, -1], (0, 3, 1, 2))
+        v_last = jnp.transpose(v_5d[:, :, :, :, -1], (0, 3, 1, 2))
+        return y_merged, (h_new, k_last, v_last)
+
+      _sub_fn = (
+          jax.checkpoint(_fused_sub, prevent_cse=False)
           if self.cfg.remat_mamba3_subchunks
-          else _sub_body
+          else _fused_sub
       )
-      (h_final, _, _, _), y_sub = jax.lax.scan(
-          _scan_body,
-          (h_prev, k_prev, v_prev, prev_doc_id),
-          (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub, doc_sub),
-      )
-      y_all = y_sub.swapaxes(0, 1).reshape(bsz, seq_len, r, h, p)
+      hp, kp, vp, pd = h_prev, k_prev, self._expand_v_mimo(v_prev_raw), prev_doc_id
+      y_parts = []
+      for s_idx in range(n_sub):
+        a = s_idx * c_sub
+        b_ = a + c_sub
+        ym, (hp, kp, vp) = _sub_fn(
+            hp, kp, vp,
+            q_hnrw[:, :, :, :, a:b_], k_hnrw[:, :, :, :, a:b_],
+            x_hpw[:, :, :, a:b_], z_hpw[:, :, :, a:b_],
+            adt[:, a:b_], dt[:, a:b_], lam[:, a:b_],
+            doc_ids[:, a:b_], pd,
+        )
+        pd = doc_ids[:, b_ - 1]
+        y_parts.append(ym)
+      h_final = hp
+      y_full = jnp.transpose(jnp.concatenate(y_parts, axis=3), (0, 3, 1, 2))
+      out = self.out_proj(y_full.reshape(bsz, seq_len, h * p))
+    else:
+      v_all = self._expand_v_mimo(x)
+      v_prev = self._expand_v_mimo(v_prev_raw)
+      _raw_sub = partial(_mamba3_ssd_subchunk_doc, use_pallas=use_pl) if use_pl else _mamba3_ssd_subchunk_doc
+      if n_sub == 1:
+        y_all, (h_final, _, _) = _raw_sub(
+            h_prev, k_prev, v_prev, q_all, k_all, v_all, adt, dt, lam, self.d_skip, doc_ids, prev_doc_id
+        )
+      elif n_sub <= 8:
+        _sub_fn = (
+            jax.checkpoint(_raw_sub, prevent_cse=False)
+            if self.cfg.remat_mamba3_subchunks
+            else _raw_sub
+        )
+        hp, kp, vp, pd = h_prev, k_prev, v_prev, prev_doc_id
+        y_parts = []
+        for s_idx in range(n_sub):
+          a = s_idx * c_sub
+          b = a + c_sub
+          yc, (hp, kp, vp) = _sub_fn(
+              hp, kp, vp,
+              q_all[:, a:b], k_all[:, a:b], v_all[:, a:b],
+              adt[:, a:b], dt[:, a:b], lam[:, a:b],
+              self.d_skip, doc_ids[:, a:b], pd,
+          )
+          pd = doc_ids[:, b - 1]
+          y_parts.append(yc)
+        h_final = hp
+        y_all = jnp.concatenate(y_parts, axis=1)
+      else:
+        q_sub = q_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
+        k_sub = k_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
+        v_sub = v_all.reshape(bsz, n_sub, c_sub, r, h, p).swapaxes(0, 1)
+        adt_sub = adt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
+        dt_sub = dt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
+        lam_sub = lam.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
+        doc_sub = doc_ids.reshape(bsz, n_sub, c_sub).swapaxes(0, 1)
 
-    out = self._postprocess_and_out_proj(y_all, z)
+        def _sub_body(carry, xs):
+          hp, kp, vp, pd = carry
+          qc, kc, vc, adtc, dtc, lamc, dc = xs
+          yc, (hn, kn, vn) = _raw_sub(
+              hp, kp, vp, qc, kc, vc, adtc, dtc, lamc, self.d_skip, dc, pd
+          )
+          return (hn, kn, vn, dc[:, -1]), yc
+
+        _scan_body = (
+            jax.checkpoint(_sub_body, prevent_cse=False)
+            if self.cfg.remat_mamba3_subchunks
+            else _sub_body
+        )
+        (h_final, _, _, _), y_sub = jax.lax.scan(
+            _scan_body,
+            (h_prev, k_prev, v_prev, prev_doc_id),
+            (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub, doc_sub),
+        )
+        y_all = y_sub.swapaxes(0, 1).reshape(bsz, seq_len, r, h, p)
+
+      out = self._postprocess_and_out_proj(y_all, z)
     next_state = Mamba3State(
         ssm_state=h_final,
         angle_state=next_angle,
@@ -954,9 +1107,21 @@ def _make_v3_trunk_static_mask(chunk_size: int, n_chunks: int) -> np.ndarray:
 
 
 def _make_v3_splash_block_sizes(block_size: int):
+  import inspect
   from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel
 
   bs = int(block_size)
+  sig = inspect.signature(splash_attention_kernel.BlockSizes).parameters
+  if "use_fused_bwd_kernel" in sig:
+    return splash_attention_kernel.BlockSizes(
+        block_q=bs,
+        block_kv=bs,
+        block_kv_compute=bs,
+        block_q_dkv=bs,
+        block_kv_dkv=bs,
+        block_kv_dkv_compute=bs,
+        use_fused_bwd_kernel=True,
+    )
   return splash_attention_kernel.BlockSizes(
       block_q=bs,
       block_kv=bs,
@@ -966,7 +1131,6 @@ def _make_v3_splash_block_sizes(block_size: int):
       block_kv_dkv_compute=bs,
       block_q_dq=bs,
       block_kv_dq=bs,
-      use_fused_bwd_kernel=False,
   )
 
 

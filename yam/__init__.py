@@ -1,5 +1,13 @@
 """Yet Another Model (YAM): Chunk-128 Recurrent Unified TPA-KV Transformer."""
 
+import jax as _jax
+try:
+  getattr(_jax.core, "get_opaque_trace_state")
+except AttributeError:
+  import jax.extend.core as _jax_ext_core
+  if hasattr(_jax_ext_core, "get_opaque_trace_state"):
+    _jax.core.get_opaque_trace_state = _jax_ext_core.get_opaque_trace_state
+
 from yam.checkpoint import (
     CheckpointCandidate,
     compute_effective_session_minutes,

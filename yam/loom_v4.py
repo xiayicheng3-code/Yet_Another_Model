@@ -89,6 +89,7 @@ class LoomYAMv4Config:
   n_global_kv_groups: int = 6
   trunk_kv_group_of_block: tuple[int, ...] = (0, 1, 2, 3)
   kv_write_after_exec_blocks: tuple[int, ...] = (12, 12, 12, 12, 12, 12)
+  kv_write_point: Literal["post_block", "pre_attn"] = "post_block"
   coda_kv_group_of_layer: tuple[int, ...] = (4, 4, 5, 5)
 
   # Per-layer gated Value Embeddings (`[G, vocab_size, head_dim]`, shared across V_loc & V_glob!)
@@ -142,7 +143,10 @@ class LoomYAMv4Config:
   attn_backend: Literal["auto", "splash", "naive"] = "auto"
   splash_block_size: int = 128
   splash_interpret: bool = False
-  remat_trunk_blocks: Literal["auto", "always", "never"] = "auto"
+  remat_trunk_blocks: Literal["auto", "always", "never", "selective"] = "auto"
+  use_custom_vjp_scan: Literal["auto", "always", "never"] = "auto"
+  remat_mamba3_subchunks: bool = False
+  use_mamba3_pallas: bool = False
   m_stream_dtype: Literal["auto", "float32", "bfloat16"] = "auto"
 
   tie_embeddings: bool = False
@@ -164,10 +168,14 @@ class LoomYAMv4Config:
       raise ValueError(f"Unknown attn_xsa_mode={self.attn_xsa_mode!r}")
     if self.attn_backend not in ("auto", "splash", "naive"):
       raise ValueError(f"Unknown attn_backend={self.attn_backend!r}")
-    if self.remat_trunk_blocks not in ("auto", "always", "never"):
+    if self.remat_trunk_blocks not in ("auto", "always", "never", "selective"):
       raise ValueError(f"Unknown remat_trunk_blocks={self.remat_trunk_blocks!r}")
+    if self.use_custom_vjp_scan not in ("auto", "always", "never"):
+      raise ValueError(f"Unknown use_custom_vjp_scan={self.use_custom_vjp_scan!r}")
     if self.m_stream_dtype not in ("auto", "float32", "bfloat16"):
       raise ValueError(f"Unknown m_stream_dtype={self.m_stream_dtype!r}")
+    if self.kv_write_point not in ("post_block", "pre_attn"):
+      raise ValueError(f"Unknown kv_write_point={self.kv_write_point!r}")
     if self.splash_block_size <= 0 or (self.splash_block_size % 128 != 0):
       raise ValueError(f"splash_block_size ({self.splash_block_size}) must be a positive multiple of 128")
     if not self.trunk_block_schedule:
@@ -240,11 +248,32 @@ class LoomYAMv4Config:
 
   @property
   def should_remat_trunk_blocks(self) -> bool:
-    if self.remat_trunk_blocks == "always":
+    if self.remat_trunk_blocks in ("always", "selective"):
       return True
     if self.remat_trunk_blocks == "never":
       return False
     return not self.trunk_uses_splash
+
+  @property
+  def should_use_custom_vjp_scan(self) -> bool:
+    """Avoid double-remat: disable outer chunk custom_vjp when inner trunk blocks are already rematted."""
+    if self.use_custom_vjp_scan == "always":
+      return True
+    if self.use_custom_vjp_scan == "never":
+      return False
+    return not self.should_remat_trunk_blocks
+
+  def wrap_trunk_remat(self, fn):
+    """Wrap a trunk-block scan body according to `remat_trunk_blocks`."""
+    if self.remat_trunk_blocks == "selective":
+      return jax.checkpoint(
+          fn,
+          policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+          prevent_cse=False,
+      )
+    if self.should_remat_trunk_blocks:
+      return jax.checkpoint(fn, prevent_cse=False)
+    return fn
 
   @property
   def n_chunks(self) -> int:
@@ -304,6 +333,8 @@ class LoomYAMv4Config:
         mamba3_rope_fraction=self.mamba3_rope_fraction,
         mamba3_chunk_size=self.mamba3_chunk_size,
         mamba3_outproj_norm=self.mamba3_outproj_norm,
+        remat_mamba3_subchunks=self.remat_mamba3_subchunks,
+        use_mamba3_pallas=self.use_mamba3_pallas,
         n_heads=self.n_heads,
         n_kv_heads=self.n_kv_heads,
         head_dim=self.head_dim,
@@ -393,6 +424,53 @@ class LoomYAMv4Config:
     defaults.update(overrides)
     return cls(**defaults)
 
+  @classmethod
+  def ablation_8k_k3(cls, **overrides) -> "LoomYAMv4Config":
+    """Compact Colab ablation preset (~59.7M total w/ Donor+Engram, 8K vocab, 2-block K=3 loop, 3-layer shared-KV Coda)."""
+    defaults = dict(
+        vocab_size=8_192,
+        seq_len=2048,
+        chunk_size=256,
+        d_model=512,
+        d_ff=1280,
+        n_trunk_blocks=3,
+        trunk_block_schedule=(0, 1, 2, 1, 2, 1, 2),
+        n_coda_layers=3,
+        n_global_kv_groups=4,
+        trunk_kv_group_of_block=(0, 1, 2),
+        kv_write_after_exec_blocks=(6, 6, 6, 6),
+        kv_write_point="post_block",
+        coda_kv_group_of_layer=(3, 3, 3),
+        use_value_embeddings=True,
+        loom_d_k=16,
+        loom_ctrl_rank=128,
+        mamba3_d_state=64,
+        mamba3_expand=2,
+        mamba3_headdim=128,
+        mamba3_mimo_rank=4,
+        mamba3_chunk_size=64,
+        n_heads=8,
+        n_kv_heads=2,
+        n_global_kv_heads=1,
+        head_dim=128,
+        ffn_m_writes=4,
+        ffn_act_cap=8.0,
+        use_external_engram=True,
+        external_engram_after_exec_block=0,
+        external_engram_dim_23=2048,
+        external_engram_dim_2=1024,
+        external_engram_m_writes=4,
+        donor_embed_dim=2048,
+        tie_embeddings=False,
+        remat_trunk_blocks="always",
+        use_custom_vjp_scan="auto",
+        splash_block_size=256,
+        m_stream_dtype="auto",
+        dtype_str="bfloat16",
+    )
+    defaults.update(overrides)
+    return cls(**defaults)
+
 
 def loom_v4_arch_signature(model_cfg: LoomYAMv4Config) -> dict[str, Any]:
   """Shape-defining architecture fingerprint for safe Loom-YAM v4 Orbax checkpointing."""
@@ -407,6 +485,7 @@ def loom_v4_arch_signature(model_cfg: LoomYAMv4Config) -> dict[str, Any]:
       "n_global_kv_groups": int(model_cfg.n_global_kv_groups),
       "trunk_kv_group_of_block": [int(x) for x in model_cfg.trunk_kv_group_of_block],
       "kv_write_after_exec_blocks": [int(x) for x in model_cfg.kv_write_after_exec_blocks],
+      "kv_write_point": str(model_cfg.kv_write_point),
       "coda_kv_group_of_layer": [int(x) for x in model_cfg.coda_kv_group_of_layer],
       "use_value_embeddings": bool(model_cfg.use_value_embeddings),
       "loom_d_k": int(model_cfg.loom_d_k),
@@ -770,6 +849,9 @@ def _apply_trunk_block_v4(
   m_stream = _depth_scaled_m_update(m_stream, wk_mf, mv_mf, ctrl_params["post_mffn_m"], write_idx_start + 1, eps)
 
   # --- Layer 1: Pre-MRead RMSNorm + Sinkless Joint-Softmax GQA + Gated VE + XSA+ + FFN ---
+  # Snapshot mid-block streams right before Layer 1 Attention (used by `kv_write_point="pre_attn"`).
+  x_pre_attn = x_f32
+  m_pre_attn = m_stream
   x_n1 = attn_norm_mod.apply({"params": core_params["attn_norm"]}, x_f32.astype(dtype))
   all_ports = attn_ports_mod.apply({"params": ctrl_params["attn_ports"]}, x_n1)
   n_read = 2 * hq + 2 * hkv
@@ -832,7 +914,7 @@ def _apply_trunk_block_v4(
   x_f32 = _depth_scaled_x_update(x_f32, dx_af, ctrl_params["post_affn_x"], write_idx_start + 3, eps)
   m_stream = _depth_scaled_m_update(m_stream, wk_af, mv_af, ctrl_params["post_affn_m"], write_idx_start + 3, eps)
 
-  return x_f32, m_stream, next_mamba, next_m_last, k_loc_h, v_loc_h, next_conv_k, next_conv_v
+  return x_f32, m_stream, x_pre_attn, m_pre_attn, next_mamba, next_m_last, k_loc_h, v_loc_h, next_conv_k, next_conv_v
 
 
 # =============================================================================
@@ -1325,12 +1407,29 @@ class LoomV4RecurrentTrunkStep(nn.Module):
     exec_idx_xs = jnp.arange(n_eb, dtype=jnp.int32)
     write_idx_xs = 2 + 4 * exec_idx_xs
 
-    # Under Pure Post-Loop `(12,12,12,12,12,12)`, n_early == 0 -> ZERO tap buffer in scan carry!
+    # Under Pure Post-Loop `(12,12,12,12,12,12)` with `kv_write_point="post_block"`,
+    # n_taps == 0 -> ZERO tap buffer in scan carry!
+    # Under `kv_write_point="pre_attn"`, non-Coda (Trunk) groups tap `(x_pre_attn, m_pre_attn)`
+    # mid-block right before Layer 1 Attention (true first-use causal KV write, before `ext_engram`
+    # on Block 0), while YOCO Coda groups tap at Trunk exit `(x_out, m_out)`.
     end_exec = n_eb - 1
-    early_execs = tuple(sorted({eb for eb in cfg.kv_write_after_exec_blocks if eb < end_exec}))
-    n_early = len(early_execs)
-    early_slot_map = {eb: idx for idx, eb in enumerate(early_execs)}
-    tap_slot_xs = jnp.array([early_slot_map.get(i, -1) for i in range(n_eb)], dtype=jnp.int32)
+    coda_grps = set(cfg.coda_kv_group_of_layer)
+    group_is_pre_attn = [
+        (cfg.kv_write_point == "pre_attn") and (g not in coda_grps)
+        for g in range(n_g)
+    ]
+    pre_execs = tuple(sorted({
+        eb for g, eb in enumerate(cfg.kv_write_after_exec_blocks) if group_is_pre_attn[g]
+    }))
+    post_early_execs = tuple(sorted({
+        eb for g, eb in enumerate(cfg.kv_write_after_exec_blocks)
+        if (not group_is_pre_attn[g]) and (eb < end_exec)
+    }))
+    tap_specs = [(eb, "pre") for eb in pre_execs] + [(eb, "post") for eb in post_early_execs]
+    n_taps = len(tap_specs)
+    tap_slot_map = {spec: idx for idx, spec in enumerate(tap_specs)}
+    pre_slot_xs = jnp.array([tap_slot_map.get((i, "pre"), -1) for i in range(n_eb)], dtype=jnp.int32)
+    post_slot_xs = jnp.array([tap_slot_map.get((i, "post"), -1) for i in range(n_eb)], dtype=jnp.int32)
 
     mamba_prev_xs = jax.tree.map(lambda a: jnp.swapaxes(a, 0, 1), boundary.prev_mamba)
     mshift_prev_xs = jnp.swapaxes(boundary.prev_m_shift, 0, 1)
@@ -1339,13 +1438,13 @@ class LoomV4RecurrentTrunkStep(nn.Module):
     ck_prev_xs = jnp.swapaxes(boundary.prev_conv_k, 0, 1)
     cv_prev_xs = jnp.swapaxes(boundary.prev_conv_v, 0, 1)
 
-    if n_early == 0:
+    if n_taps == 0:
       def _exec_body_postloop(carry, bxs):
         x_c, m_c, ec_c = carry
         e_idx, phys_b, kv_g, w_start, c_p, mp_prev, ms_prev, kl_p, vl_p, ck_p, cv_p = bxs
         cp = jax.tree.map(lambda a: a[phys_b], core_params)
         ve_b = ve_c[kv_g] if ve_c is not None else None
-        x_c, m_c, m_next, ms_next, kl_n, vl_n, ck_n, cv_n = _apply_trunk_block_v4(
+        x_c, m_c, _, _, m_next, ms_next, kl_n, vl_n, ck_n, cv_n = _apply_trunk_block_v4(
             cp, c_p, x_c, m_c, ve_b, doc_ids_c, doc_pos_c, prev_doc_id, prev_conv_doc_ids,
             boundary.prev_loc_doc, chunk_idx, w_start, mp_prev, ms_prev,
             kl_p, vl_p, ck_p, cv_p, k_glob_buf[:, kv_g], v_glob_buf[:, kv_g], doc_glob_buf, cfg,
@@ -1363,11 +1462,7 @@ class LoomV4RecurrentTrunkStep(nn.Module):
           )
         return (x_c, m_c, ec_c), (m_next, ms_next, kl_n, vl_n, ck_n, cv_n)
 
-      _scan_body = (
-          jax.checkpoint(_exec_body_postloop, prevent_cse=False)
-          if cfg.should_remat_trunk_blocks
-          else _exec_body_postloop
-      )
+      _scan_body = cfg.wrap_trunk_remat(_exec_body_postloop)
       (x_out, m_out, next_ec), (mamba_xs, ms_xs, kl_xs, vl_xs, ck_xs, cv_xs) = jax.lax.scan(
           _scan_body,
           (x_f32, m_stream, boundary.prev_engram_conv),
@@ -1377,19 +1472,31 @@ class LoomV4RecurrentTrunkStep(nn.Module):
       x_taps = jnp.broadcast_to(x_out.astype(dtype)[None, ...], (n_g, bsz, w, d_model))
       m_taps = jnp.broadcast_to(m_out[None, ...], (n_g, bsz, w, cfg.loom_d_k, cfg.head_dim))
     else:
-      x_taps0 = jnp.zeros((n_early, bsz, w, d_model), dtype=dtype)
-      m_taps0 = jnp.zeros((n_early, bsz, w, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype)
+      x_taps0 = jnp.zeros((n_taps, bsz, w, d_model), dtype=dtype)
+      m_taps0 = jnp.zeros((n_taps, bsz, w, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype)
+      has_pre_taps = len(pre_execs) > 0
+      has_post_taps = len(post_early_execs) > 0
 
       def _exec_body_general(carry, bxs):
         x_c, m_c, ec_c, xt_buf, mt_buf = carry
-        e_idx, phys_b, kv_g, w_start, tap_slot, c_p, mp_prev, ms_prev, kl_p, vl_p, ck_p, cv_p = bxs
+        e_idx, phys_b, kv_g, w_start, pre_slot, post_slot, c_p, mp_prev, ms_prev, kl_p, vl_p, ck_p, cv_p = bxs
         cp = jax.tree.map(lambda a: a[phys_b], core_params)
         ve_b = ve_c[kv_g] if ve_c is not None else None
-        x_c, m_c, m_next, ms_next, kl_n, vl_n, ck_n, cv_n = _apply_trunk_block_v4(
+        x_c, m_c, x_pre, m_pre, m_next, ms_next, kl_n, vl_n, ck_n, cv_n = _apply_trunk_block_v4(
             cp, c_p, x_c, m_c, ve_b, doc_ids_c, doc_pos_c, prev_doc_id, prev_conv_doc_ids,
             boundary.prev_loc_doc, chunk_idx, w_start, mp_prev, ms_prev,
             kl_p, vl_p, ck_p, cv_p, k_glob_buf[:, kv_g], v_glob_buf[:, kv_g], doc_glob_buf, cfg,
         )
+        if has_pre_taps:
+          xt_buf, mt_buf = jax.lax.cond(
+              pre_slot >= 0,
+              lambda op: (
+                  jax.lax.dynamic_update_index_in_dim(op[0], x_pre.astype(dtype), pre_slot, axis=0),
+                  jax.lax.dynamic_update_index_in_dim(op[1], m_pre, pre_slot, axis=0),
+              ),
+              lambda op: op,
+              (xt_buf, mt_buf),
+          )
         if has_ext:
           do_ext = e_idx == cfg.external_engram_after_exec_block
           x_c, m_c, ec_c = jax.lax.cond(
@@ -1401,39 +1508,45 @@ class LoomV4RecurrentTrunkStep(nn.Module):
               lambda op: op,
               (x_c, m_c, ec_c),
           )
-        xt_buf, mt_buf = jax.lax.cond(
-            tap_slot >= 0,
-            lambda op: (
-                jax.lax.dynamic_update_index_in_dim(op[0], x_c.astype(dtype), tap_slot, axis=0),
-                jax.lax.dynamic_update_index_in_dim(op[1], m_c, tap_slot, axis=0),
-            ),
-            lambda op: op,
-            (xt_buf, mt_buf),
-        )
+        if has_post_taps:
+          xt_buf, mt_buf = jax.lax.cond(
+              post_slot >= 0,
+              lambda op: (
+                  jax.lax.dynamic_update_index_in_dim(op[0], x_c.astype(dtype), post_slot, axis=0),
+                  jax.lax.dynamic_update_index_in_dim(op[1], m_c, post_slot, axis=0),
+              ),
+              lambda op: op,
+              (xt_buf, mt_buf),
+          )
         return (x_c, m_c, ec_c, xt_buf, mt_buf), (m_next, ms_next, kl_n, vl_n, ck_n, cv_n)
 
-      _scan_body = (
-          jax.checkpoint(_exec_body_general, prevent_cse=False)
-          if cfg.should_remat_trunk_blocks
-          else _exec_body_general
-      )
-      (x_out, m_out, next_ec, x_early, m_early), (mamba_xs, ms_xs, kl_xs, vl_xs, ck_xs, cv_xs) = jax.lax.scan(
+      _scan_body = cfg.wrap_trunk_remat(_exec_body_general)
+      (x_out, m_out, next_ec, x_buf, m_buf), (mamba_xs, ms_xs, kl_xs, vl_xs, ck_xs, cv_xs) = jax.lax.scan(
           _scan_body,
           (x_f32, m_stream, boundary.prev_engram_conv, x_taps0, m_taps0),
-          (exec_idx_xs, phys_blk_xs, kv_grp_xs, write_idx_xs, tap_slot_xs, ctrl_params,
+          (exec_idx_xs, phys_blk_xs, kv_grp_xs, write_idx_xs, pre_slot_xs, post_slot_xs, ctrl_params,
            mamba_prev_xs, mshift_prev_xs, kl_prev_xs, vl_prev_xs, ck_prev_xs, cv_prev_xs),
       )
       x_out_d = x_out.astype(dtype)
       x_taps = jnp.stack(
-          [x_out_d if eb == end_exec else x_early[early_slot_map[eb]] for eb in cfg.kv_write_after_exec_blocks],
+          [
+              x_buf[tap_slot_map[(eb, "pre")]]
+              if group_is_pre_attn[g]
+              else (x_out_d if eb == end_exec else x_buf[tap_slot_map[(eb, "post")]])
+              for g, eb in enumerate(cfg.kv_write_after_exec_blocks)
+          ],
           axis=0,
       )
       m_taps = jnp.stack(
-          [m_out if eb == end_exec else m_early[early_slot_map[eb]] for eb in cfg.kv_write_after_exec_blocks],
+          [
+              m_buf[tap_slot_map[(eb, "pre")]]
+              if group_is_pre_attn[g]
+              else (m_out if eb == end_exec else m_buf[tap_slot_map[(eb, "post")]])
+              for g, eb in enumerate(cfg.kv_write_after_exec_blocks)
+          ],
           axis=0,
       )
 
-    coda_grps = set(cfg.coda_kv_group_of_layer)
     apply_rope_g = jnp.array(
         [(g not in coda_grps) or cfg.coda_rope for g in range(n_g)], dtype=jnp.bool_
     )
@@ -1605,7 +1718,7 @@ class LoomYAMv4Model(nn.Module):
       donor_embed: jax.Array | None = None,
       doc_ids: jax.Array | None = None,
       doc_positions: jax.Array | None = None,
-      use_custom_vjp: bool = True,
+      use_custom_vjp: bool | None = None,
   ):
     cfg = self.cfg
     bsz, seq_len = input_ids.shape
@@ -1669,7 +1782,8 @@ class LoomYAMv4Model(nn.Module):
       v_buf = jax.lax.dynamic_update_slice(v_buf0, nv0, (0, 0, 0, 0, 0))
     else:
       trunk_params = self.variables["params"]["trunk"]
-      if use_custom_vjp:
+      do_cvjp = cfg.should_use_custom_vjp_scan if use_custom_vjp is None else bool(use_custom_vjp)
+      if do_cvjp:
         x_chunks, m_chunks_out, k_buf, v_buf = _run_loom_v4_trunk_custom_vjp(
             trunk_params, id_chunks, tok_chunks, e23_chunks, e2_chunks, doc_chunks, pos_chunks, doc_ids, cfg
         )
