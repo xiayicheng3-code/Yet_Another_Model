@@ -193,6 +193,7 @@ Monitor `kv_g0/gL` (`||d_KV_chunk_0|| / ||d_KV_chunk_{M-2}||`) in the logs durin
 - **TALA (Token-Anchored Latent Attention):** Dehong Zheng, Tong Zhu, Yunkai Chai, et al., *"Breaking the KV Cache Bottleneck in Looped Transformers with Shared Token Latents"*, 2026 ([arXiv:2611.39694](https://arxiv.org/abs/2611.39694))
 - **MiMiMo (Scaling Looped Language Models):** Xiaomi MiMo Team, *"Scaling Looped Language Models: Regularization and Efficiency in Depth"*, 2026 ([arXiv:2612.13385](https://arxiv.org/abs/2612.13385))
 - **GLM-5.2 (MTP KVShare):** Z.ai, *"GLM-5.2: Built for Long-Horizon Tasks"* ([blog](https://z.ai/blog/glm-5.2))
+- **Block Recurrent Full-Bandwidth Transformer (Block FBT):** Max Yu, Zheyang Xiong, Xi Wang, *"Block Recurrent Full-Bandwidth Transformer"*, 2026 ([alphaXiv:2612.block-recurrent-full-bandwidth-transformer](https://www.alphaxiv.org/abs/2612.block-recurrent-full-bandwidth-transformer), DOI: `10.83249/n61d-w517`)
 
 ### Optimization, Kernels, Quantization, Evaluation & Data
 - **Muon Optimizer (Newton-Schulz Orthogonalization & Consistent RMS Scaling):** Keller Jordan et al., *"Muon: An optimizer for hidden layers in neural networks"*, 2024 ([blog](https://kellerjordan.github.io/posts/muon/)); Jingyuan Liu et al. (Moonshot AI), *"Muon is Scalable for LLM Training"*, 2025 ([arXiv:2502.16982](https://arxiv.org/abs/2502.16982))
