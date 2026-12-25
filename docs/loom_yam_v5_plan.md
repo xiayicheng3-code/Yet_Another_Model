@@ -35,13 +35,17 @@ $$\tilde{M}_{b,t,k,:} = \frac{M_{b,t,k,:}}{\sqrt{\frac{1}{128}\sum_{j=0}^{127} M
 Removes the v4 `naive` fallback on GPU so the exact same v5 model runs at high MFU on Modal H100/B200 and RTX PRO 6000 Blackwell:
 
 1. **YOCO Coda Global Cross-Attention:** Native `jax.nn.dot_product_attention(..., implementation="cudnn")` (JAX) / FlashAttention-2/3 or `FlexAttention` (PyTorch CUDA) — drop-in compatible because `attn_sink` is completely removed.
-2. **Trunk Joint-Softmax Attention (Local SWA + Global MQA):** Custom `FlexAttention` / Triton block-mask kernel supporting:
-   * Arbitrary macro-chunk sizes (`W ∈ {256, 128, 64, 32, ...}`) — the exact operating `W` is chosen empirically after benchmarking **both training and inference (prefill + speculative decode) fused kernels**;
-   * Nested random micro-block masks (`1–5` tokens) inside each macro-chunk in Stage 3.
+2. **Trunk Joint-Softmax Attention (Pure MQA: Local `n_kv_heads=1` + Global `n_global_kv_heads=1`):**
+   * **Replace v4's Local GQA-2 + Global MQA-1 mix with Pure MQA (`1 + 1`)** across both Trunk local SWA and global cross-chunk KV (matching YOCO Coda's MQA-1 and 1-head `ve_tables`):
+     * **Smooth block-shrinking & annealing:** Removes the KV head-count cliff (`2 → 1` heads) at the chunk boundary `W`, so shrinking `W` from `W_base → W_min → 1–5` tokens only shifts the shallow-local vs. post-loop-deep KV handoff without changing KV head geometry or leaving a 2nd local KV head stranded at micro-block sizes.
+     * **2× lower Trunk KV HBM traffic & simpler kernel:** Eliminates v4's `jnp.repeat(k_glob_buf, 2, axis=1)` / `jnp.repeat(v_glob_buf, 2, axis=1)` global KV duplication inside Joint-Softmax, cutting concatenated `k_all / v_all` memory traffic by **2×** on both TPU SplashAttention and CUDA Triton/`FlexAttention`.
+   * Custom `FlexAttention` / Triton block-mask kernel supporting:
+     * Arbitrary macro-chunk sizes (`W ∈ {256, 128, 64, 32, ...}`) — the exact operating `W` is chosen empirically after benchmarking **both training and inference (prefill + speculative decode) fused kernels**;
+     * Nested random micro-block masks (`1–5` tokens) inside each macro-chunk in Stage 3.
 3. **Fused `MRead` / `MWrite` + Per-128 RMSNorm + BF16 `M` Carry:** Keep the chunked `[B, W, 16, 128]` matrix stream resident in L2 cache, avoiding intermediate `m_read_in` HBM round-trips.
 
 ### 1.3 Staged Chunk-Shrinking Curriculum → Final Micro-Block 2-Pass Annealing
-Bridges 1-pass chunkwise pretraining efficiency with *Block Recurrent Full-Bandwidth Transformer* (`doi:10.83249/n61d-w517`) speculative-decoding compatibility. The base macro-chunk size `W_base` is **not hardcoded to `256`** — it may start at `256`, `128`, or even smaller (`64`/`32`) depending on Phase-1 **dual-kernel (training + inference) throughput & L2 profiling**:
+Bridges 1-pass chunkwise pretraining efficiency with *Block Recurrent Full-Bandwidth Transformer* (`doi:10.83249/n61d-w517`) speculative-decoding compatibility. Paired with **Pure MQA (`1 + 1`)** so shrinking `W` avoids a GQA-2 → MQA-1 head-count discontinuity. The base macro-chunk size `W_base` is **not hardcoded to `256`** — it may start at `256`, `128`, or even smaller (`64`/`32`) depending on Phase-1 **dual-kernel (training + inference) throughput & L2 profiling**:
 
 | Stage | Token Share | Macro-Chunk `W` | Intra-Chunk Passes | Feedback Mask | FLOPs Multiplier | Goal |
 | :--- | :---: | :---: | :---: | :--- | :---: | :--- |
@@ -66,7 +70,7 @@ None of the items below are locked into v5 upfront — each has a clear hypothes
 ### 2.2 Mamba-3 Role & Interface (Open — Re-Evaluate Carefully)
 * **Questions to Resolve:**
   1. **Keep vs. Simplify:** Does Mamba-3 MIMO pay for its extra custom-kernel / scan / recurrent-state complexity on CUDA H100/B200, or does a cleaner pure-Attention / simpler local-mixer trunk (e.g., SWA + `SWGDN`-style `W=4` pseudo-query local attention) beat it on iso-wall-clock Pareto?
-  2. **Interface with `M`:** If Mamba-3 stays, keep `dt / decay A / complex phase theta` strictly driven by Control Stream `x` (never let high-variance `M` drive exponential decay or phase dynamics); evaluate separately whether Mamba-3 should remain write-only to `M` (as in v4) or read data payload from `M`.
+  2. **Interface with `M`:** If Mamba-3 stays, keep `dt / decay A / complex phase theta` driven by Control Stream `x` by default (matching v4's stable baseline), while treating whether Mamba-3 reads data payload — or even control signals — from Per-128-normalized `M` as an empirical ablation rather than a hard constraint.
 
 ### 2.3 Zero-Iteration Signed Cross-Layer KV Source Mixer (WhiteMatter-Style)
 * **Question:** Does mixing the **4 loop-pass exit states** (`h_pass0..3`, 4 vectors/token) via a tiny signed dynamic router (separate K-NoPE and V routers) into the 6 global MQA KV channels (`g0..g5`) outperform v4's Pure Post-Loop `(12, 12, 12, 12, 12, 12)` at zero extra passes and zero extra KV cache bytes?
@@ -102,8 +106,9 @@ To keep compiler complexity low and Modal compute focused:
 * **No `attn_sink`:** Permanently removed (empirically proven dead `<1%` mass on v3/v4).
 * **No U-Net cross-trunk skips or extra `33.5M` `M`-table lookups:** Redundant with `M` + `ExternalEngram@L02` and hurts L2 residency.
 * **No whole-sequence 4-pass Cyclic Gauss–Seidel or 3-pass-from-step-0 Jacobi training:** Strictly inferior compute efficiency compared to 1-pass chunkwise + Stage-3 micro-block annealing.
-* **No Mamba-3 `M → decay/phase` coupling:** Strictly forbidden to preserve SSM stability.
 * **No extreme vocab changes (byte-level or 256K+ SuperBPE):** Avoids confounding BPB comparisons and preserves `16K` softmax/VE efficiency.
+
+* **Deferred / Watchlist — Edge MIMO-FFN Inference (`Polyphase` + `OmegaLoop SRP`):** On memory-bandwidth-bound low-batch/edge decode, loading `W_ffn` once and multiplying `[K, d]` instead of `[1, d]` converts free compute under the hardware ridge point into quality. Both Polyphase's elliptical phase shift (`±a, ±b` + `log-mean-prob` MO) and OmegaLoop SRP's shifted-loop batching are ways to synthesize non-collapsing Multi-Input (`MI`) streams for FFN; because Loom-YAM's YOCO Coda is KV-cache-free, a gated `K=2` Polyphase Coda is a clean future post-v5 / edge extension once Phase 1–3 core milestones are proven.
 
 ---
 
@@ -136,5 +141,6 @@ Designed for a clean, single-shot **Modal for Builders** (`$1,000–$5,000` cred
 * **WhiteMatter:** Wenbo Zhang, Xiang Ren, *"All-to-All Cross-Layer Connections via KV Source Mixing"*, [arXiv:2608.18486](https://arxiv.org/abs/2608.18486)
 * **Orthogonal Looped Transformer (OLT):** Zijie Yu, Teng Long, Yue Song, [arXiv:2612.24410](https://arxiv.org/abs/2612.24410)
 * **OmegaLoop:** Jingbo Zhou et al. (Baidu), *"Towards Scalable Deep Looping in Language Models"*, [arXiv:2612.35519](https://arxiv.org/abs/2612.35519)
+* **Polyphase Looped Language Models:** Zekun Wang et al., *"Polyphase Looped Language Models"*, [arXiv:2612.39608](https://arxiv.org/abs/2612.39608)
 * **SWGDN:** Yuchen Song, Bufan Xue, Yangbin Chen, *"Improving Gated Delta Networks with Sliding-Window Attention"*, [arXiv:2611.33257](https://arxiv.org/abs/2611.33257)
 * **Tokenizer Myths:** Rylan Schaeffer, Sanmi Koyejo, *"Tokenizer Myths and Where To Find Them"*, [arXiv:2611.04215](https://arxiv.org/abs/2611.04215)
