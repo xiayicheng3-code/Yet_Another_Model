@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -32,19 +34,70 @@ class RMSNorm(nn.Module):
     return rms_norm_with_scale(x, scale, eps=self.eps)
 
 
+def yarn_mscale(scale: float, mscale: float = 1.0) -> float:
+  """YaRN attention temperature scaling factor `sqrt(1/t) = 0.1 * mscale * ln(scale) + 1.0`.
+
+  Returns `1.0` when `scale <= 1.0` (standard in-context RoPE).
+  """
+  if scale <= 1.0:
+    return 1.0
+  return 0.1 * float(mscale) * math.log(float(scale)) + 1.0
+
+
+def compute_rope_inv_freq(
+    rot_dim: int,
+    theta: float = 10_000.0,
+    yarn_factor: float = 1.0,
+    yarn_original_max_pos: int = 2048,
+    yarn_beta_fast: float = 32.0,
+    yarn_beta_slow: float = 1.0,
+) -> jax.Array:
+  """Compute RoPE inverse frequencies with optional YaRN NTK-by-parts frequency ramp.
+
+  When `yarn_factor <= 1.0`, returns the exact standard RoPE `inv_freq`.
+  """
+  half_rot = rot_dim // 2
+  base_inv_freq = 1.0 / (theta ** (jnp.arange(0, half_rot, dtype=jnp.float32) / half_rot))
+  if yarn_factor <= 1.0:
+    return base_inv_freq
+
+  def _find_correction_dim(num_rotations: float) -> float:
+    return (rot_dim * math.log(yarn_original_max_pos / (num_rotations * 2.0 * math.pi))) / (
+        2.0 * math.log(theta)
+    )
+
+  low = max(math.floor(_find_correction_dim(yarn_beta_fast)), 0)
+  high = min(math.ceil(_find_correction_dim(yarn_beta_slow)), half_rot - 1)
+  if low == high:
+    high = high + 1e-3
+  idx = jnp.arange(0, half_rot, dtype=jnp.float32)
+  ramp = jnp.clip((idx - low) / (high - low), 0.0, 1.0)
+  # extrapolation_factor = 1 for fast dims (keep base_inv_freq), 0 for slow dims (divide by yarn_factor)
+  extrap_factor = 1.0 - ramp
+  return (base_inv_freq / float(yarn_factor)) * (1.0 - extrap_factor) + base_inv_freq * extrap_factor
+
+
 def apply_partial_rope(
     x: jax.Array,
     positions: jax.Array,
     rope_fraction: float = 0.25,
     theta: float = 10_000.0,
+    yarn_factor: float = 1.0,
+    yarn_original_max_pos: int = 2048,
+    yarn_beta_fast: float = 32.0,
+    yarn_beta_slow: float = 1.0,
 ) -> jax.Array:
-  """Apply Rotary Position Embedding to the first `rope_fraction` of the last dim.
+  """Apply Rotary Position Embedding (with optional YaRN scaling) to the first `rope_fraction` dims.
 
   Args:
     x: Tensor of shape `[B, T, ..., head_dim]` (time axis MUST be axis 1).
     positions: Global integer positions of shape `[T]` or `[B, T]`.
     rope_fraction: Fraction of `head_dim` to rotate (e.g. 0.25 -> 32 of 128 dims).
     theta: RoPE base frequency.
+    yarn_factor: YaRN context extension factor `L_target / L_orig` (`<= 1.0` disables YaRN).
+    yarn_original_max_pos: Base pretraining context length `L_orig` (default 2048).
+    yarn_beta_fast: High-frequency cutoff rotations (default 32.0).
+    yarn_beta_slow: Low-frequency cutoff rotations (default 1.0).
 
   Returns:
     Tensor of the same shape and dtype as `x`.
@@ -57,7 +110,14 @@ def apply_partial_rope(
     raise ValueError(f"rot_dim ({rot_dim}) must be even")
 
   half_rot = rot_dim // 2
-  inv_freq = 1.0 / (theta ** (jnp.arange(0, half_rot, dtype=jnp.float32) / half_rot))
+  inv_freq = compute_rope_inv_freq(
+      rot_dim,
+      theta=theta,
+      yarn_factor=yarn_factor,
+      yarn_original_max_pos=yarn_original_max_pos,
+      yarn_beta_fast=yarn_beta_fast,
+      yarn_beta_slow=yarn_beta_slow,
+  )
 
   pos_f32 = positions.astype(jnp.float32)
   if pos_f32.ndim == 1:

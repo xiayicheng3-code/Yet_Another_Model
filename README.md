@@ -148,18 +148,66 @@ Monitor `kv_g0/gL` (`||d_KV_chunk_0|| / ||d_KV_chunk_{M-2}||`) in the logs durin
 
 ---
 
+## Related Repositories
+
+- **GitHub (JAX/TPU v1–v4 & Standalone Runtime):** [`xiayicheng3-code/Yet_Another_Model`](https://github.com/xiayicheng3-code/Yet_Another_Model)
+- **GitHub (PyTorch/CUDA + Triton v3 K=2 A/B):** [`xiayicheng3-code/Chunkwise_Recurrent_Transformer`](https://github.com/xiayicheng3-code/Chunkwise_Recurrent_Transformer)
+- **GitHub (Splice Series · 2.8B TPA-KV Surgery):** [`xiayicheng3-code/LoomPythia-2.8B-Splice`](https://github.com/xiayicheng3-code/LoomPythia-2.8B-Splice)
+- **Hugging Face Models:** [`Loom-YAM-v4-60M-E51M-A86M-N20B`](https://huggingface.co/YichengXia/Loom-YAM-v4-60M-E51M-A86M-N20B) | [`loom-yam-v4-tpu-v6e`](https://huggingface.co/YichengXia/loom-yam-v4-tpu-v6e) | [`Chunkwise-Recurrent-Transformer-76M-E68M-A103M-N20B`](https://huggingface.co/YichengXia/Chunkwise-Recurrent-Transformer-76M-E68M-A103M-N20B) | [`LoomPythia-2.8B-Splice`](https://huggingface.co/YichengXia/LoomPythia-2.8B-Splice)
+- **Hugging Face Datasets:** [`qwen4-donor-8k`](https://huggingface.co/datasets/YichengXia/qwen4-donor-8k) | [`loom-yam-v4-data`](https://huggingface.co/datasets/YichengXia/loom-yam-v4-data)
+
 ## References
 
-- **Tensor Product Attention (TPA):** Yifan Zhang, Yifeng Liu, et al., *"Tensor Product Attention Is All You Need"*, [arXiv:2501.06425](https://arxiv.org/abs/2501.06425)
-- **Block Attention Residuals (Kimi AttnRes):** Kimi Team (Moonshot AI), *"Attention Residuals"*, [arXiv:2603.15031](https://arxiv.org/abs/2603.15031)
-- **Mamba-3 (Trapezoidal Discretization, Complex RoPE State & MIMO):** Aakash Lahoti, Kevin Y. Li, Berlin Chen, Caitlin Wang, Aviv Bick, J. Zico Kolter, Tri Dao, Albert Gu, *"Mamba-3: Improved Sequence Modeling using State Space Principles"*, [arXiv:2603.15569](https://arxiv.org/abs/2603.15569)
-- **Recurrent Transformer:** Costin-Andrei Oncescu et al., *"The Recurrent Transformer: Greater Effective Depth and Efficient Decoding"*, [arXiv:2604.21215](https://arxiv.org/abs/2604.21215)
-- **Tensorized Engram (TN-gram):** Zhou et al., *"Tensorizing Engram: Sharing Latents Across N-Gram Embeddings is Beneficial in LLMs"*, [arXiv:2606.08347](https://arxiv.org/abs/2606.08347)
-- **WhiteMatter (Cross-Layer KV Source Mixing):** Wenbo Zhang, Xiang Ren, *"WhiteMatter: All-to-All Cross-Layer Connections via KV Source Mixing"*, [arXiv:2608.18486](https://arxiv.org/abs/2608.18486)
-- **HySparse2:** Xiaomi MiMo Team, *"HySparse2: Hybrid Sparse Attention with Two-Level KV Sharing"*, [arXiv:2609.26368](https://arxiv.org/abs/2609.26368)
-- **Inkling (Causal Short KV Convolution):** Thinking Machines Lab, *"Inkling: Our Open-Weights Model"* ([blog](https://thinkingmachines.ai/news/introducing-inkling/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling))
-- **Inkling 2 Small (Fine-Grained Block AttnRes, Gated Attention & KV Convs):** Thinking Machines Lab, *"Introducing Inkling 2 Small"* ([blog](https://thinkingmachines.ai/news/inkling-2-small/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Small))
-- **Soft-MTP (KL Gradient-Recovery Routing for MTP):** Jayden Teoh, *"Multi-Token Prediction Done Right"*, [arXiv:2610.38331](https://arxiv.org/abs/2610.38331)
-- **TALA (Token-Anchored Latent Attention):** Dehong Zheng, Tong Zhu, Yunkai Chai, et al., *"Breaking the KV Cache Bottleneck in Looped Transformers with Shared Token Latents"*, [arXiv:2611.39694](https://arxiv.org/abs/2611.39694)
+### Architecture & Implemented Components
+- **LoomFormer (Dual-Stream Vector/Matrix Memory & Loom Attention):** Da Xiao, Qingye Meng, Shengping Li, Xingyuan Yuan, *"Rewirable Circuits in Transformers with Loom Attention"*, 2026 ([arXiv:2611.30634](https://arxiv.org/abs/2611.30634))
+- **Mamba-3 (Exponential-Trapezoidal SSD, Complex RoPE State & MIMO):** Aakash Lahoti, Kevin Y. Li, Berlin Chen, Caitlin Wang, Aviv Bick, J. Zico Kolter, Tri Dao, Albert Gu, *"Mamba-3: Improved Sequence Modeling using State Space Principles"*, 2026 ([arXiv:2603.15569](https://arxiv.org/abs/2603.15569))
+- **You Only Cache Once (YOCO Coda):** Yutao Sun, Li Dong, Yi Zhu, Shaohan Huang, Wenhui Wang, Shuming Ma, Quanlu Zhang, Jianyong Wang, Furu Wei, *"You Only Cache Once: Decoder-Decoder Architectures for Language Models"*, NeurIPS 2024 ([arXiv:2405.05254](https://arxiv.org/abs/2405.05254))
+- **Cross-Layer Attention (CLA — Tied Coda KV Groups):** William Brandon et al., *"Reducing Transformer Key-Value Cache Size with Cross-Layer Attention"*, 2024 ([arXiv:2405.12981](https://arxiv.org/abs/2405.12981))
+- **Value Embeddings (ResFormer & Modded-NanoGPT):** Zhanchao Zhou et al., *"Value Residual Learning For Alleviating Attention Concentration In Transformers"*, 2024 ([arXiv:2410.17897](https://arxiv.org/abs/2410.17897)); Keller Jordan et al., [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt)
+- **YaRN (Context Window Extension & `mscale`):** Bowen Peng, Jeffrey Quesnelle, Honglu Fan, Enrico Shippole, *"YaRN: Efficient Context Window Extension of Large Language Models"*, ICLR 2024 ([arXiv:2309.00071](https://arxiv.org/abs/2309.00071))
+- **Exclusive Self Attention (XSA — Basis of One-Sided ReLU XSA+):** Shuangfei Zhai, *"Exclusive Self Attention"*, 2026 ([arXiv:2603.09078](https://arxiv.org/abs/2603.09078))
+- **Engram (Conditional Memory via Scalable N-Gram Lookup):** Xin Cheng, Rui Tian, Wangding Zeng, Damai Dai, et al. (DeepSeek-AI & Peking University), *"Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models"*, 2026 ([arXiv:2601.07372](https://arxiv.org/abs/2601.07372))
+- **Qwen4-35B-A3B (Donor Embeddings & Layer-2 PLE Engram Table):** Qwen Team, [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) / [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+- **Over-Tokenized Transformer (Decoupled Input/Output Vocabularies):** Hongzhi Huang, Defa Zhu, Banggu Wu, Yutao Zeng, Qiyang Min, Xun Zhou, *"Over-Tokenized Transformer: Vocabulary is Generally Worth Scaling"*, ICML 2025 ([arXiv:2501.16975](https://arxiv.org/abs/2501.16975))
+- **Quark-150M (FP32 Depth-Scaled Sandwich Residual & LSE Attention Sink):** [`empero-ai/Quark-150M-128K-Base`](https://huggingface.co/empero-ai/Quark-150M-128K-Base)
+- **Attention Sinks (StreamingLLM):** Guangxuan Xiao et al., *"Efficient Streaming Language Models with Attention Sinks"*, ICLR 2024 ([arXiv:2309.17453](https://arxiv.org/abs/2309.17453))
+- **Inkling & Inkling 2 Small (Causal Short KV Convolution & Fine-Grained Block AttnRes):** Thinking Machines Lab, *"Inkling: Our Open-Weights Model"* ([blog](https://thinkingmachines.ai/news/introducing-inkling/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling)) & *"Introducing Inkling 2 Small"* ([blog](https://thinkingmachines.ai/news/inkling-2-small/), [Hugging Face](https://huggingface.co/thinkingmachines/Inkling-2-Small))
+
+### Related Work: Chunkwise-Recurrent, Deep-to-Shallow, TPA & Looped KV Architectures
+- **Feedback Transformer:** Angela Fan et al., *"Addressing Some Limitations of Transformers with Feedback Memory"*, 2020 ([arXiv:2002.09402](https://arxiv.org/abs/2002.09402))
+- **Block-Recurrent Transformers (§4.4 Block Feedback):** DeLesley Hutchins et al., *"Block-Recurrent Transformers"*, NeurIPS 2022 ([arXiv:2203.07852](https://arxiv.org/abs/2203.07852))
+- **Layer-Condensed KV Cache (LCKV):** Haoyi Wu, Kewei Tu, *"Layer-Condensed KV Cache for Efficient Inference of Large Language Models"*, 2024 ([arXiv:2405.10637](https://arxiv.org/abs/2405.10637))
+- **Tensor Product Attention (TPA):** Yifan Zhang, Yifeng Liu, et al., *"Tensor Product Attention Is All You Need"*, NeurIPS 2025 ([arXiv:2501.06425](https://arxiv.org/abs/2501.06425))
+- **Block Attention Residuals (Kimi AttnRes):** Kimi Team (Moonshot AI), *"Attention Residuals"*, 2026 ([arXiv:2603.15031](https://arxiv.org/abs/2603.15031))
+- **Universal YOCO (YOCO-U):** Yutao Sun, Li Dong, Tianzhu Ye, Shaohan Huang, Jianyong Wang, Furu Wei, *"Universal YOCO for Efficient Depth Scaling"*, 2026 ([arXiv:2604.01220](https://arxiv.org/abs/2604.01220))
+- **The Recurrent Transformer:** Costin-Andrei Oncescu et al., *"The Recurrent Transformer: Greater Effective Depth and Efficient Decoding"*, 2026 ([arXiv:2604.21215](https://arxiv.org/abs/2604.21215))
+- **Tensorized Engram (TN-gram):** Zhou et al., *"Tensorizing Engram: Sharing Latents Across N-Gram Embeddings is Beneficial in LLMs"*, 2026 ([arXiv:2606.08347](https://arxiv.org/abs/2606.08347))
+- **Full-Bandwidth Transformer:** Xi Wang, Ziyang Cai, Zheng Zhan, et al., *"Full-Bandwidth Transformer"*, 2026 ([arXiv:2608.08888](https://arxiv.org/abs/2608.08888))
+- **WhiteMatter (Cross-Layer KV Source Mixing):** Wenbo Zhang, Xiang Ren, *"WhiteMatter: All-to-All Cross-Layer Connections via KV Source Mixing"*, 2026 ([arXiv:2608.18486](https://arxiv.org/abs/2608.18486))
+- **HySparse & HySparse2:** Xiaomi MiMo Team (Gao, Wei et al.), *"HySparse2: Hybrid Sparse Attention with Two-Level KV Sharing"*, 2026 ([arXiv:2602.03560](https://arxiv.org/abs/2602.03560), [arXiv:2609.26368](https://arxiv.org/abs/2609.26368))
+- **Recurrent Looped Transformer (RLT):** Yifan Zhang, Jichen Feng, Shihan Qin, et al., *"Recurrent Looped Transformer"*, 2026 ([arXiv:2610.07591](https://arxiv.org/abs/2610.07591))
+- **LSTM-Style Looped Transformers with Shared KV Caches:** Andreas Kirsch, *"LSTM-Style Looped Transformers with Shared KV Caches"*, 2026 ([arXiv:2610.33360](https://arxiv.org/abs/2610.33360))
+- **Soft-MTP (KL Gradient-Recovery Routing for MTP):** Jayden Teoh, *"Multi-Token Prediction Done Right"*, 2026 ([arXiv:2610.38331](https://arxiv.org/abs/2610.38331))
+- **Looped Causal Encoder-Decoder (Looped CED):** Jiaqi Leng, Minshen Zhang, Zhaofeng Sun, Yu-Yang Qian, Peng Zhao, Hao Zhang, *"Looping Deeper Without Growing the KV Cache: Recurrent Depth for Causal Encoder-Decoders"*, 2026 ([arXiv:2611.13378](https://arxiv.org/abs/2611.13378))
+- **Mixture-of-Loops Transformer (MoLT):** Lianghui Zhu, Shijie Wang, Xinggang Wang, et al., *"Mixture-of-Loops Transformer"*, 2026 ([arXiv:2611.34923](https://arxiv.org/abs/2611.34923))
+- **TALA (Token-Anchored Latent Attention):** Dehong Zheng, Tong Zhu, Yunkai Chai, et al., *"Breaking the KV Cache Bottleneck in Looped Transformers with Shared Token Latents"*, 2026 ([arXiv:2611.39694](https://arxiv.org/abs/2611.39694))
+- **MiMiMo (Scaling Looped Language Models):** Xiaomi MiMo Team, *"Scaling Looped Language Models: Regularization and Efficiency in Depth"*, 2026 ([arXiv:2612.13385](https://arxiv.org/abs/2612.13385))
 - **GLM-5.2 (MTP KVShare):** Z.ai, *"GLM-5.2: Built for Long-Horizon Tasks"* ([blog](https://z.ai/blog/glm-5.2))
-- **Block Recurrent Full-Bandwidth Transformer (Block FBT):** Max Yu, Zheyang Xiong, Xi Wang, *"Block Recurrent Full-Bandwidth Transformer"*, [alphaXiv:2612.block-recurrent-full-bandwidth-transformer](https://www.alphaxiv.org/abs/2612.block-recurrent-full-bandwidth-transformer) (DOI: `10.83249/n61d-w517`)
+- **Block Recurrent Full-Bandwidth Transformer (Block FBT):** Max Yu, Zheyang Xiong, Xi Wang, *"Block Recurrent Full-Bandwidth Transformer"*, 2026 ([alphaXiv:2612.block-recurrent-full-bandwidth-transformer](https://www.alphaxiv.org/abs/2612.block-recurrent-full-bandwidth-transformer), DOI: `10.83249/n61d-w517`)
+
+### Optimization, Kernels, Quantization, Evaluation & Data
+- **Muon Optimizer (Newton-Schulz Orthogonalization & Consistent RMS Scaling):** Keller Jordan et al., *"Muon: An optimizer for hidden layers in neural networks"*, 2024 ([blog](https://kellerjordan.github.io/posts/muon/)); Jingyuan Liu et al. (Moonshot AI), *"Muon is Scalable for LLM Training"*, 2025 ([arXiv:2502.16982](https://arxiv.org/abs/2502.16982))
+- **Warmup-Stable-Decay (WSD) Schedule:** Shengding Hu et al., *"MiniCPM: Unveiling the Potential of Small Language Models with Scalable Training Strategies"*, 2024 ([arXiv:2404.06395](https://arxiv.org/abs/2404.06395))
+- **FlashAttention-2 (Tiled Online-Softmax Attention):** Tri Dao, *"FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning"*, ICLR 2024 ([arXiv:2307.08691](https://arxiv.org/abs/2307.08691))
+- **NF4 Quantization (QLoRA):** Tim Dettmers et al., *"QLoRA: Efficient Finetuning of Quantized LLMs"*, NeurIPS 2023 ([arXiv:2305.14314](https://arxiv.org/abs/2305.14314))
+- **Passkey Retrieval Probe (Landmark Attention):** Amirkeivan Mohtashami, Martin Jaggi, *"Landmark Attention: Random-Access Infinite Context Length for Transformers"*, NeurIPS 2023 ([arXiv:2305.16300](https://arxiv.org/abs/2305.16300))
+- **Exact Verbatim Copy Benchmark:** Samy Jelassi, David Brandfonbrener, Sham M. Kakade, Eran Malach, *"Repeat After Me: Transformers are Better than State Space Models at Copying"*, ICML 2024 ([arXiv:2402.01032](https://arxiv.org/abs/2402.01032))
+- **Multi-Query Associative Recall (MQAR / Zoology):** Simran Arora, Sabri Eyuboglu, Aman Timalsina, Isys Johnson, Michael Poli, James Zou, Atri Rudra, Christopher Ré, *"Zoology: Measuring and Improving Recall in Efficient Language Models"*, ICLR 2024 ([arXiv:2312.04927](https://arxiv.org/abs/2312.04927))
+- **LM Evaluation Harness:** Leo Gao et al., EleutherAI [`lm-evaluation-harness`](https://github.com/EleutherAI/lm-evaluation-harness)
+- **Section-6 Pretraining Datasets:** **FinePDFs** ([HuggingFaceFW blog](https://huggingface.co/spaces/HuggingFaceFW/FinePDFsBlog)); **ClimbMix** — Shizhe Diao et al., *"Nemotron-CLIMB: CLustering-based Iterative Data Mixture Bootstrapping for Language Model Pre-training"*, 2025 ([arXiv:2504.13161](https://arxiv.org/abs/2504.13161)); **The Common Pile v0.1** (`stackv2_edu_filtered`, `project_gutenberg_filtered`) — Nikhil Kandpal et al., 2025 ([arXiv:2506.05209](https://arxiv.org/abs/2506.05209)); **FineMath** — Loubna Ben Allal et al., *"SmolLM2: When Smol Goes Big — Data-Centric Training of a Small Language Model"*, 2025 ([arXiv:2502.02737](https://arxiv.org/abs/2502.02737))
+
+## Acknowledgements
+
+- **Open-Weights Donors & Reference Architectures:** We thank the **Qwen Team** for releasing [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) (donor tokenizer, embeddings, and Layer-2 PLE/Engram table); **Caiyun-AI** for releasing [`Caiyun-AI/LoomPythia-2.8B`](https://huggingface.co/Caiyun-AI/LoomPythia-2.8B) and *LoomFormer*; and the authors of **Mamba-3**, **YOCO**, **DeepSeek Engram**, **ResFormer / Modded-NanoGPT**, **YaRN**, **Quark-150M**, **Thinking Machines Lab (Inkling)**, **SmolLM2**, **RWKV-7**, **Mamba-2**, **JugnuLM**, and **Supra** for open weights and research.
+- **Open Datasets & Evaluation Tooling:** We thank **HuggingFaceFW** (FinePDFs), **NVIDIA Nemotron & Andrej Karpathy** (ClimbMix), **The Common Pile v0.1** (`stackv2_edu_filtered`, `project_gutenberg_filtered`), **HuggingFaceTB** (FineMath), and **EleutherAI** (`lm-evaluation-harness`).
+- **Frameworks & Compute:** Built with **JAX / Flax / Optax / Orbax / Pallas** and **PyTorch / Triton / Safetensors**, with training, ablations, and open-benchmark evaluations run on **Google Colab** (TPU v6e-1 & GPU) and **Kaggle** (TPU v5e-8 & T4×2).

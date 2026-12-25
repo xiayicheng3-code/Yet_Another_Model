@@ -100,7 +100,7 @@ MAMBA3_HEADDIM = 128
 MAMBA3_NGROUPS = 1
 MAMBA3_MIMO_RANK = 4
 MAMBA3_ROPE_FRACTION = 0.5
-MAMBA3_CHUNK_SIZE = 32
+MAMBA3_CHUNK_SIZE = 64          # Halves Mamba-3 inner scan steps (8->4) & aligns CR=256 to TPU 128x128 MXU!
 MAMBA3_OUTPROJ_NORM = True
 
 N_HEADS = 8
@@ -111,11 +111,15 @@ ROPE_FRACTION = 0.25
 ROPE_THETA = 10_000.0
 CODA_ROPE = True                # Trunk SWA & g0..g3 ALWAYS match 25% partial RoPE; toggle False for NoPE on YOCO Coda (g4,g5) only
 ATTN_XSA_MODE = "xsa_relu"      # "none" | "xsa" (vanilla XSA) | "xsa_relu" (one-sided ReLU XSA+ preserving -v wipe-out)
+ATTN_BACKEND = "auto"           # "auto" -> Pallas Splash Attention on TPU (native SegmentIds + sinks!), else "naive"
+SPLASH_BLOCK_SIZE = 128         # TPU v5e 128x128 MXU tile size for Splash Attention
+REMAT_TRUNK_BLOCKS = "auto"     # "auto" -> False under Splash (kills 5x->4x double-remat!), True under naive
+M_STREAM_DTYPE = "auto"         # "auto" -> BF16 carry on TPU (halves Loom M HBM traffic while norms/adds stay FP32)
 KV_CONV_KERNEL = 4
 KV_HOP_GAMMA = 1.0
 
 FFN_M_WRITES = 4
-FFN_ACT_CAP = 0.0
+FFN_ACT_CAP = 8.0               # Per-branch smooth SwiGLU softcap `cap*tanh(z/cap)` on gate & up (|h|<64, FP8/BF16-safe!)
 
 # External Qwen4 Donor Interfaces (fires ONCE right after Prologue B0 -> Layer 2!)
 USE_EXTERNAL_ENGRAM = True
@@ -158,7 +162,7 @@ DONOR_SEARCH_DIRS = (
     "/kaggle/working/qwen4_donor_16k",
 )
 AUTO_SYNC_VOCAB_FROM_DONOR = True
-PRELOAD_DONOR_TO_RAM = False    # Mmap the tables; opt into eager copies only with enough host RAM.
+PRELOAD_DONOR_TO_RAM = "auto"   # "auto" sequentially preloads ~11 GiB Engram+Embed from /kaggle/input FUSE into RAM when avail >= 32 GiB
 
 DATA_MODE = "auto"              # "auto" -> pretokenized if mounted else live "mix" (or "synthetic" in tiny)
 PREFETCH_BATCHES = 2            # Queue compact token IDs; expand donor features only for the current step.
@@ -328,6 +332,10 @@ model_cfg = LoomYAMv3Config(
     rope_theta=ROPE_THETA,
     coda_rope=CODA_ROPE,
     attn_xsa_mode=ATTN_XSA_MODE,
+    attn_backend=ATTN_BACKEND,
+    splash_block_size=SPLASH_BLOCK_SIZE,
+    remat_trunk_blocks=REMAT_TRUNK_BLOCKS,
+    m_stream_dtype=M_STREAM_DTYPE,
     kv_conv_kernel=KV_CONV_KERNEL,
     kv_hop_gamma=KV_HOP_GAMMA,
     ffn_m_writes=FFN_M_WRITES,
@@ -385,7 +393,13 @@ print(
 )
 print(
     f"  Chunk/Attn cfg  : chunk={model_cfg.chunk_size} ({model_cfg.n_chunks} chunks) | "
-    f"coda_groups={model_cfg.coda_kv_group_of_layer} | xsa={model_cfg.attn_xsa_mode} | coda_rope={model_cfg.coda_rope}"
+    f"coda_groups={model_cfg.coda_kv_group_of_layer} | xsa={model_cfg.attn_xsa_mode} | "
+    f"coda_rope={model_cfg.coda_rope} | ffn_act_cap={model_cfg.ffn_act_cap}"
+)
+print(
+    f"  TPU Exec cfg    : trunk_splash={model_cfg.trunk_uses_splash} | coda_splash={model_cfg.coda_uses_splash} | "
+    f"remat_trunk_blocks={model_cfg.should_remat_trunk_blocks} | m_dtype={model_cfg.m_dtype} | "
+    f"mamba3_chunk={model_cfg.mamba3_chunk_size}"
 )
 print(
     f"  Vocab: {model_cfg.vocab_size:,d} (tie={model_cfg.tie_embeddings}) | "
@@ -772,9 +786,23 @@ class LoomDonorPrefetchLoader:
     if not self.use_donor_inputs:
       return ids
     x, y, u2, u1, u0 = ids
+    import time as _t
+    _log_first = not getattr(self, "_logged_first_materialize", False)
+    if _log_first:
+      self._logged_first_materialize = True
+      _t_m0 = _t.perf_counter()
+      print(
+          f"[data] Batch 1 token IDs ready ({u0.size:,d} tokens) -> gathering donor features...",
+          flush=True,
+      )
     de, e23 = self.donor.gather_donor_tensors(
         u2, u1, u0, want_donor_embed=self.want_donor_embed, want_engram=self.want_engram
     )
+    if _log_first:
+      print(
+          f"[data] Batch 1 donor features gathered in {_t.perf_counter() - _t_m0:.2f}s",
+          flush=True,
+      )
     return (x, y, de, e23)
 
   def _worker(self) -> None:

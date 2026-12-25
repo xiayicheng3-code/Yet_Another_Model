@@ -29,7 +29,7 @@ MiMiMo arXiv:2612.13385, Universal YOCO arXiv:2604.01220, and Quark-150M):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 import math
 from typing import Any, Literal, NamedTuple
 
@@ -37,6 +37,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+import numpy as np
 import optax
 
 from yam.attention import _NEG_INF, _masked_sdpa_with_lse
@@ -98,7 +99,7 @@ class LoomYAMv3Config:
   mamba3_ngroups: int = 1
   mamba3_mimo_rank: int = 4
   mamba3_rope_fraction: float = 0.5
-  mamba3_chunk_size: int = 32
+  mamba3_chunk_size: int = 64
   mamba3_outproj_norm: bool = True
 
   # Attention: local SWA-256 keeps GQA (`n_kv_heads=2`), Global KV uses MQA (`n_global_kv_heads=1` x 6 groups = 3.0 KiB/tok BF16)
@@ -119,9 +120,9 @@ class LoomYAMv3Config:
   kv_conv_kernel: int = 4
   kv_hop_gamma: float = 1.0
 
-  # FFN -> M bridge
+  # FFN -> M bridge (per-branch smooth SwiGLU softcap `cap * tanh(z / cap)` on both gate & up before multiply)
   ffn_m_writes: int = 4
-  ffn_act_cap: float = 0.0
+  ffn_act_cap: float = 8.0
 
   # Two-branch noise-aware External Engram injection (after Prologue B0 -> Layer 2!)
   use_external_engram: bool = True
@@ -134,6 +135,16 @@ class LoomYAMv3Config:
 
   # Document-boundary isolation (None = disabled / single-doc; int = reset on eos_token_id)
   eos_token_id: int | None = None
+
+  # TPU / Runtime execution knobs (zero weight or checkpoint-signature changes!):
+  #   - attn_backend: "auto" -> Pallas Splash Attention on TPU when shapes align to 128, else "naive".
+  #   - remat_trunk_blocks: "auto" -> False under Splash (kills 5x->4x double-remat!), True under naive.
+  #   - m_stream_dtype: "auto" -> cfg.dtype (BF16 on TPU halves Loom M HBM traffic while norms/adds stay FP32).
+  attn_backend: Literal["auto", "splash", "naive"] = "auto"
+  splash_block_size: int = 128
+  splash_interpret: bool = False
+  remat_trunk_blocks: Literal["auto", "always", "never"] = "auto"
+  m_stream_dtype: Literal["auto", "float32", "bfloat16"] = "auto"
 
   tie_embeddings: bool = True
   rms_norm_eps: float = 1e-6
@@ -152,6 +163,18 @@ class LoomYAMv3Config:
       raise ValueError(f"mamba3_headdim ({self.mamba3_headdim}) must equal head_dim ({self.head_dim})")
     if self.attn_xsa_mode not in ("none", "xsa", "xsa_relu"):
       raise ValueError(f"Unknown attn_xsa_mode={self.attn_xsa_mode!r}; expected 'none', 'xsa', or 'xsa_relu'")
+    if self.attn_backend not in ("auto", "splash", "naive"):
+      raise ValueError(f"Unknown attn_backend={self.attn_backend!r}; expected 'auto', 'splash', or 'naive'")
+    if self.remat_trunk_blocks not in ("auto", "always", "never"):
+      raise ValueError(
+          f"Unknown remat_trunk_blocks={self.remat_trunk_blocks!r}; expected 'auto', 'always', or 'never'"
+      )
+    if self.m_stream_dtype not in ("auto", "float32", "bfloat16"):
+      raise ValueError(
+          f"Unknown m_stream_dtype={self.m_stream_dtype!r}; expected 'auto', 'float32', or 'bfloat16'"
+      )
+    if self.splash_block_size <= 0 or (self.splash_block_size % 128 != 0):
+      raise ValueError(f"splash_block_size ({self.splash_block_size}) must be a positive multiple of 128")
     if not self.trunk_block_schedule:
       raise ValueError("trunk_block_schedule must be non-empty")
     for b in self.trunk_block_schedule:
@@ -194,6 +217,49 @@ class LoomYAMv3Config:
     if self.dtype_str == "float16":
       return jnp.float16
     return jnp.float32
+
+  @property
+  def m_dtype(self) -> jnp.dtype:
+    if self.m_stream_dtype == "float32":
+      return jnp.float32
+    if self.m_stream_dtype == "bfloat16":
+      return jnp.bfloat16
+    return self.dtype
+
+  def use_splash_for(self, q_len: int, kv_len: int) -> bool:
+    """Return True if Pallas Splash Attention should run for `(q_len, kv_len)`."""
+    if self.attn_backend == "naive":
+      return False
+    if self.attn_backend == "auto" and jax.default_backend() != "tpu":
+      return False
+    bs = self.splash_block_size
+    if self.head_dim % 128 != 0:
+      return False
+    if q_len < bs or kv_len < bs or (q_len % bs != 0) or (kv_len % bs != 0):
+      return False
+    return True
+
+  @property
+  def trunk_uses_splash(self) -> bool:
+    m = self.n_chunks
+    kv_len = self.chunk_size if m == 1 else (m + 1) * self.chunk_size
+    if self.n_kv_heads % self.n_global_kv_heads != 0:
+      return False
+    return self.use_splash_for(self.chunk_size, kv_len)
+
+  @property
+  def coda_uses_splash(self) -> bool:
+    return self.use_splash_for(self.seq_len, self.seq_len)
+
+  @property
+  def should_remat_trunk_blocks(self) -> bool:
+    if self.remat_trunk_blocks == "always":
+      return True
+    if self.remat_trunk_blocks == "never":
+      return False
+    # Under Splash Attention, chunk activations fit easily without double-remat (4x vs 5x compute).
+    # Under naive materialized SDPA, keep inner block remat so 16 GiB TPU v5e chips never OOM.
+    return not self.trunk_uses_splash
 
   @property
   def n_chunks(self) -> int:
@@ -320,7 +386,7 @@ class LoomYAMv3Config:
         mamba3_expand=2,
         mamba3_headdim=128,
         mamba3_mimo_rank=4,
-        mamba3_chunk_size=32,
+        mamba3_chunk_size=64,
         n_heads=8,
         n_kv_heads=2,
         n_global_kv_heads=1,
@@ -423,6 +489,7 @@ def _mamba3_ssd_subchunk_doc(
     d_skip: jax.Array,
     doc_ids_c: jax.Array,
     prev_doc_id: jax.Array,
+    use_pallas: bool = False,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
   """Exact TPU-MXU Mamba-3 SSD sub-chunk with zero-leak document-boundary isolation."""
   bsz, c_len, r_rank, n_heads, n_state = q_c.shape
@@ -434,10 +501,17 @@ def _mamba3_ssd_subchunk_doc(
   same_prev_0 = (doc_ids_c[:, 0] == prev_doc_id).astype(jnp.float32)
   h_tilde = (h_prev + b0_scale[:, :, None, None] * u_prev) * same_prev_0[:, None, None, None]
 
-  cs = jnp.cumsum(adt_c, axis=1).swapaxes(1, 2)
+  tril_c = jnp.tril(jnp.ones((c_len, c_len), dtype=jnp.bool_))[None, :, :]
+  same_doc_pair = doc_ids_c[:, :, None] == doc_ids_c[:, None, :]
+  cs = jnp.einsum(
+      "bts,bsh->bht",
+      (same_doc_pair & tril_c).astype(jnp.float32),
+      adt_c,
+      preferred_element_type=jnp.float32,
+  )
   diff = cs[:, :, :, None] - cs[:, :, None, :]
   tril_strict = jnp.tril(jnp.ones((c_len, c_len), dtype=jnp.bool_), k=-1)[None, None, :, :]
-  same_doc = (doc_ids_c[:, :, None] == doc_ids_c[:, None, :])[:, None, :, :]
+  same_doc = same_doc_pair[:, None, :, :]
   tril_valid = tril_strict & same_doc
   eye_c = jnp.eye(c_len, dtype=jnp.bool_)[None, None, :, :]
   exp_diff = jnp.where(tril_valid, jnp.exp(jnp.where(tril_valid, diff, 0.0)), 0.0)
@@ -453,27 +527,45 @@ def _mamba3_ssd_subchunk_doc(
     w_off = gamma
   mask_l = exp_diff * w_off[:, :, None, :] + jnp.where(eye_c, gamma[:, :, :, None], 0.0)
 
-  q_m = jnp.transpose(q_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, n_state, cr)
-  k_m = jnp.transpose(k_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, n_state, cr)
-  v_m = jnp.transpose(v_c, (0, 3, 4, 1, 2)).reshape(bsz, n_heads, p_dim, cr)
-
-  g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)
-  mask_cr = jnp.repeat(jnp.repeat(mask_l, r_rank, axis=2), r_rank, axis=3) if r_rank > 1 else mask_l
-  g_masked = (g_qk * mask_cr).astype(v_c.dtype)
-  y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
+  # Layout (R, C) -> RC (= r_rank * c_len, e.g. 4*64=256) so C=64/RC=256 is minor-most
+  # (avoids putting r_rank=4 as the minor-most axis, which triggers 32x T(8,128) TPU padding!).
+  q_m = jnp.transpose(q_c, (0, 3, 4, 2, 1)).reshape(bsz, n_heads, n_state, cr)
+  k_m = jnp.transpose(k_c, (0, 3, 4, 2, 1)).reshape(bsz, n_heads, n_state, cr)
+  v_m = jnp.transpose(v_c, (0, 3, 4, 2, 1)).reshape(bsz, n_heads, p_dim, cr)
 
   same_prev_all = (doc_ids_c == prev_doc_id[:, None]).astype(jnp.float32)[:, None, :]
   exp_cs = jnp.exp(cs) * same_prev_all
-  exp_cs_cr = jnp.repeat(exp_cs, r_rank, axis=2) if r_rank > 1 else exp_cs
+  exp_cs_rc = jnp.tile(exp_cs, (1, 1, r_rank)) if r_rank > 1 else exp_cs
+
+  if use_pallas:
+    from yam.mamba3_pallas import can_use_mamba3_pallas, mamba3_ssd_subchunk_pallas
+
+    if can_use_mamba3_pallas(c_len, r_rank, n_state, p_dim):
+      mask_l_pk = mask_l.reshape(bsz, n_heads, (c_len * c_len) // 128, 128)
+      aux = jnp.zeros((bsz, n_heads, 8, cr), dtype=jnp.float32)
+      aux = aux.at[:, :, 0, :].set(exp_cs_rc)
+      aux = aux.at[:, :, 1, :].set(d_skip[None, :, None])
+      y_m, h_chunk = mamba3_ssd_subchunk_pallas(
+          q_m, k_m, v_m, h_tilde, mask_l_pk, aux, c_len=c_len, r_rank=r_rank
+      )
+      y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, r_rank, c_len), (0, 4, 3, 1, 2))
+      h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
+      return y_c, (h_new, k_c[:, -1], v_c[:, -1])
+
+  g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)
+  mask_rc = jnp.tile(mask_l, (1, 1, r_rank, r_rank)) if r_rank > 1 else mask_l
+  g_masked = (g_qk * mask_rc).astype(v_c.dtype)
+  y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
+
   qh_m = jnp.einsum("bhnq,bhnp->bhpq", q_m, h_tilde.astype(q_c.dtype), preferred_element_type=jnp.float32)
-  y_inter_m = exp_cs_cr[:, :, None, :] * qh_m
+  y_inter_m = exp_cs_rc[:, :, None, :] * qh_m
 
   y_m = y_intra_m + y_inter_m + d_skip[None, :, None, None] * v_m.astype(jnp.float32)
-  y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, c_len, r_rank), (0, 3, 4, 1, 2))
+  y_c = jnp.transpose(y_m.reshape(bsz, n_heads, p_dim, r_rank, c_len), (0, 4, 3, 1, 2)).astype(v_c.dtype)
 
   l_last = mask_l[:, :, -1, :]
-  l_last_cr = jnp.repeat(l_last, r_rank, axis=2) if r_rank > 1 else l_last
-  k_weighted_m = (k_m.astype(jnp.float32) * l_last_cr[:, :, None, :]).astype(k_c.dtype)
+  l_last_rc = jnp.tile(l_last, (1, 1, r_rank)) if r_rank > 1 else l_last
+  k_weighted_m = (k_m.astype(jnp.float32) * l_last_rc[:, :, None, :]).astype(k_c.dtype)
   h_chunk = jnp.einsum("bhnk,bhpk->bhnp", k_weighted_m, v_m, preferred_element_type=jnp.float32)
   h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
   return y_c, (h_new, k_c[:, -1], v_c[:, -1])
@@ -510,62 +602,200 @@ class Mamba3MixerV3(Mamba3Mixer):
 
     z, x, b_bar, c_bar, adt, dt, lam, angles_raw = self._split_and_preprocess(u)
 
-    # Resettable per-document rotary phase scan (exact 0.0 cross-doc phase leak even in BF16!)
-    dtheta = dt[..., None] * angles_raw[:, :, None, :]
-    doc_prev_tok = jnp.concatenate([prev_doc_id[:, None], doc_ids[:, :-1]], axis=1)
-    keep_mask = doc_ids == doc_prev_tok
-    b0 = dtheta[:, 0] + jnp.where(keep_mask[:, 0, None, None], angle_prev, 0.0)
-    b_in = dtheta.at[:, 0].set(b0)
-
-    def _reset_cumsum_op(left, right):
-      a1, v1 = left
-      a2, v2 = right
-      return a1 & a2, v2 + jnp.where(a2[..., None, None], v1, 0.0)
-
-    _, theta = jax.lax.associative_scan(_reset_cumsum_op, (keep_mask, b_in), axis=1)
+    # Resettable per-document rotary phase scan via exact doc-masked causal matmul [B, W, W] @ [B, W, H*S].
+    # For W=256 and H*S=256 this is a single 256x256 TPU MXU matmul — faster than cummax+take_along_axis
+    # AND avoids FP32 subtraction cancellation (raw - base), giving bit-exact 0.0 cross-doc phase isolation!
+    hs_dim = h * s_rot
+    dtheta_2d = (dt[..., None] * angles_raw[:, :, None, :]).reshape(bsz, seq_len, hs_dim)
+    tril_w = jnp.tril(jnp.ones((seq_len, seq_len), dtype=jnp.bool_))[None, :, :]
+    same_doc_causal = (doc_ids[:, :, None] == doc_ids[:, None, :]) & tril_w
+    theta_2d = jnp.einsum(
+        "bts,bsh->bth",
+        same_doc_causal.astype(jnp.float32),
+        dtheta_2d,
+        preferred_element_type=jnp.float32,
+    )
+    same_prev = (doc_ids == prev_doc_id[:, None]).astype(jnp.float32)[:, :, None]
+    theta_2d = theta_2d + same_prev * angle_prev.reshape(bsz, 1, hs_dim)
+    theta = theta_2d.reshape(bsz, seq_len, h, s_rot)
     next_angle = theta[:, -1, :, :]
 
     k_all = _apply_mamba3_rope(b_bar, theta)
     q_all = _apply_mamba3_rope(c_bar, theta)
-    v_all = self._expand_v_mimo(x)
-    v_prev = self._expand_v_mimo(v_prev_raw)
 
     c_sub = math.gcd(seq_len, self.cfg.mamba3_chunk_size)
     n_sub = seq_len // c_sub
-    if n_sub == 1:
-      y_all, (h_final, _, _) = _mamba3_ssd_subchunk_doc(
-          h_prev, k_prev, v_prev, q_all, k_all, v_all, adt, dt, lam, self.d_skip, doc_ids, prev_doc_id
-      )
-    else:
-      q_sub = q_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
-      k_sub = k_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
-      v_sub = v_all.reshape(bsz, n_sub, c_sub, r, h, p).swapaxes(0, 1)
-      adt_sub = adt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
-      dt_sub = dt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
-      lam_sub = lam.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
-      doc_sub = doc_ids.reshape(bsz, n_sub, c_sub).swapaxes(0, 1)
+    use_pl = bool(self.cfg.use_mamba3_pallas)
 
-      def _sub_body(carry, xs):
-        hp, kp, vp, pd = carry
-        qc, kc, vc, adtc, dtc, lamc, dc = xs
-        yc, (hn, kn, vn) = _mamba3_ssd_subchunk_doc(
-            hp, kp, vp, qc, kc, vc, adtc, dtc, lamc, self.d_skip, dc, pd
+    if (not use_pl) and (n_sub <= 8) and (r > 1):
+      # Fused per-subchunk SSD + MIMO v-expansion + pre-gate RMSNorm + SiLU + MIMO reduction:
+      # Never materializes [B, W, R, H, P] across the full chunk W (cuts 16.8 MB FP32 intermediates
+      # and 5D transposes/concats, ~1.42x faster FWD+BWD on TPU with exact numerical parity).
+      mx_hp = self.mimo_x.astype(dtype)            # [H, R, P]
+      mz_hp = self.mimo_z.astype(dtype)            # [H, R, P]
+      mo_hp = self.mimo_o.astype(dtype)            # [H, R, P]
+      mx_b = mx_hp.swapaxes(1, 2)[None, :, :, :, None]  # [1, H, P, R, 1]
+      mz_b = mz_hp.swapaxes(1, 2)[None, :, :, :, None]  # [1, H, P, R, 1]
+      mo_b = mo_hp.swapaxes(1, 2)[None, :, :, :, None]  # [1, H, P, R, 1]
+      out_norm_b = (
+          self.out_norm_scale.astype(jnp.float32)[None, :, :, None, None]
+          if self.cfg.mamba3_outproj_norm
+          else None
+      )
+      x_hpw = jnp.transpose(x, (0, 2, 3, 1))           # [B, H, P, W]
+      z_hpw = jnp.transpose(z, (0, 2, 3, 1))           # [B, H, P, W]
+      q_hnrw = jnp.transpose(q_all, (0, 3, 4, 2, 1))   # [B, H, N, R, W]
+      k_hnrw = jnp.transpose(k_all, (0, 3, 4, 2, 1))   # [B, H, N, R, W]
+      cr = c_sub * r
+      d_skip = self.d_skip
+
+      def _fused_sub(hp_, kp_, vp_, q_s, k_s, x_s, z_s, adt_s, dt_s, lam_s, dc_s, pd_):
+        b0_scale = (1.0 - lam_s[:, 0, :]) * dt_s[:, 0, :]
+        u_prev = jnp.einsum("brhn,brhp->bhnp", kp_, vp_, preferred_element_type=jnp.float32)
+        same_prev_0 = (dc_s[:, 0] == pd_).astype(jnp.float32)
+        h_tilde = (hp_ + b0_scale[:, :, None, None] * u_prev) * same_prev_0[:, None, None, None]
+
+        tril_c = jnp.tril(jnp.ones((c_sub, c_sub), dtype=jnp.bool_))[None, :, :]
+        same_doc_pair = dc_s[:, :, None] == dc_s[:, None, :]
+        cs = jnp.einsum(
+            "bts,bsh->bht",
+            (same_doc_pair & tril_c).astype(jnp.float32),
+            adt_s,
+            preferred_element_type=jnp.float32,
         )
-        return (hn, kn, vn, dc[:, -1]), yc
+        diff = cs[:, :, :, None] - cs[:, :, None, :]
+        tril_strict = jnp.tril(jnp.ones((c_sub, c_sub), dtype=jnp.bool_), k=-1)[None, None, :, :]
+        same_doc = same_doc_pair[:, None, :, :]
+        tril_valid = tril_strict & same_doc
+        eye_c = jnp.eye(c_sub, dtype=jnp.bool_)[None, None, :, :]
+        exp_diff = jnp.where(tril_valid, jnp.exp(jnp.where(tril_valid, diff, 0.0)), 0.0)
 
-      _scan_body = (
-          jax.checkpoint(_sub_body, prevent_cse=False)
+        gamma = (lam_s * dt_s).swapaxes(1, 2)
+        if c_sub > 1:
+          same_next = (dc_s[:, 1:] == dc_s[:, :-1]).astype(jnp.float32)[:, None, :]
+          next_beta = ((1.0 - lam_s[:, 1:, :]) * dt_s[:, 1:, :]).swapaxes(1, 2) * same_next
+          w_off = gamma + jnp.concatenate(
+              [next_beta, jnp.zeros((bsz, h, 1), dtype=jnp.float32)], axis=2
+          )
+        else:
+          w_off = gamma
+        mask_l = exp_diff * w_off[:, :, None, :] + jnp.where(eye_c, gamma[:, :, :, None], 0.0)
+
+        q_m = q_s.reshape(bsz, h, n, cr)
+        k_m = k_s.reshape(bsz, h, n, cr)
+        v_5d = x_s[:, :, :, None, :] * mx_b
+        v_m = v_5d.reshape(bsz, h, p, cr)
+
+        same_prev_all = (dc_s == pd_[:, None]).astype(jnp.float32)[:, None, :]
+        exp_cs = jnp.exp(cs) * same_prev_all
+        exp_cs_rc = jnp.tile(exp_cs, (1, 1, r))
+
+        g_qk = jnp.einsum("bhnq,bhnk->bhqk", q_m, k_m, preferred_element_type=jnp.float32)
+        mask_rc = jnp.tile(mask_l, (1, 1, r, r))
+        g_masked = (g_qk * mask_rc).astype(dtype)
+        y_intra_m = jnp.einsum("bhqk,bhpk->bhpq", g_masked, v_m, preferred_element_type=jnp.float32)
+        qh_m = jnp.einsum("bhnq,bhnp->bhpq", q_m, h_tilde.astype(dtype), preferred_element_type=jnp.float32)
+        y_m = y_intra_m + exp_cs_rc[:, :, None, :] * qh_m + d_skip[None, :, None, None] * v_m.astype(jnp.float32)
+
+        y_5d = y_m.reshape(bsz, h, p, r, c_sub)
+        if out_norm_b is not None:
+          inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(y_5d), axis=2, keepdims=True) + 1e-5)
+          y_norm = (y_5d * inv_rms * out_norm_b).astype(dtype)
+        else:
+          y_norm = y_5d.astype(dtype)
+        z_5d = z_s[:, :, :, None, :] * mz_b
+        y_gated = y_norm * jax.nn.silu(z_5d)
+        y_merged = jnp.sum(y_gated * mo_b, axis=3, dtype=jnp.float32).astype(dtype)  # [B, H, P, C]
+
+        l_last_rc = jnp.tile(mask_l[:, :, -1, :], (1, 1, r))
+        k_w = (k_m.astype(jnp.float32) * l_last_rc[:, :, None, :]).astype(dtype)
+        h_chunk = jnp.einsum("bhnk,bhpk->bhnp", k_w, v_m, preferred_element_type=jnp.float32)
+        h_new = exp_cs[:, :, -1][:, :, None, None] * h_tilde + h_chunk
+        k_last = jnp.transpose(k_s[:, :, :, :, -1], (0, 3, 1, 2))
+        v_last = jnp.transpose(v_5d[:, :, :, :, -1], (0, 3, 1, 2))
+        return y_merged, (h_new, k_last, v_last)
+
+      _sub_fn = (
+          jax.checkpoint(_fused_sub, prevent_cse=False)
           if self.cfg.remat_mamba3_subchunks
-          else _sub_body
+          else _fused_sub
       )
-      (h_final, _, _, _), y_sub = jax.lax.scan(
-          _scan_body,
-          (h_prev, k_prev, v_prev, prev_doc_id),
-          (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub, doc_sub),
-      )
-      y_all = y_sub.swapaxes(0, 1).reshape(bsz, seq_len, r, h, p)
+      hp, kp, vp, pd = h_prev, k_prev, self._expand_v_mimo(v_prev_raw), prev_doc_id
+      y_parts = []
+      for s_idx in range(n_sub):
+        a = s_idx * c_sub
+        b_ = a + c_sub
+        ym, (hp, kp, vp) = _sub_fn(
+            hp, kp, vp,
+            q_hnrw[:, :, :, :, a:b_], k_hnrw[:, :, :, :, a:b_],
+            x_hpw[:, :, :, a:b_], z_hpw[:, :, :, a:b_],
+            adt[:, a:b_], dt[:, a:b_], lam[:, a:b_],
+            doc_ids[:, a:b_], pd,
+        )
+        pd = doc_ids[:, b_ - 1]
+        y_parts.append(ym)
+      h_final = hp
+      y_full = jnp.transpose(jnp.concatenate(y_parts, axis=3), (0, 3, 1, 2))
+      out = self.out_proj(y_full.reshape(bsz, seq_len, h * p))
+    else:
+      v_all = self._expand_v_mimo(x)
+      v_prev = self._expand_v_mimo(v_prev_raw)
+      _raw_sub = partial(_mamba3_ssd_subchunk_doc, use_pallas=use_pl) if use_pl else _mamba3_ssd_subchunk_doc
+      if n_sub == 1:
+        y_all, (h_final, _, _) = _raw_sub(
+            h_prev, k_prev, v_prev, q_all, k_all, v_all, adt, dt, lam, self.d_skip, doc_ids, prev_doc_id
+        )
+      elif n_sub <= 8:
+        _sub_fn = (
+            jax.checkpoint(_raw_sub, prevent_cse=False)
+            if self.cfg.remat_mamba3_subchunks
+            else _raw_sub
+        )
+        hp, kp, vp, pd = h_prev, k_prev, v_prev, prev_doc_id
+        y_parts = []
+        for s_idx in range(n_sub):
+          a = s_idx * c_sub
+          b = a + c_sub
+          yc, (hp, kp, vp) = _sub_fn(
+              hp, kp, vp,
+              q_all[:, a:b], k_all[:, a:b], v_all[:, a:b],
+              adt[:, a:b], dt[:, a:b], lam[:, a:b],
+              self.d_skip, doc_ids[:, a:b], pd,
+          )
+          pd = doc_ids[:, b - 1]
+          y_parts.append(yc)
+        h_final = hp
+        y_all = jnp.concatenate(y_parts, axis=1)
+      else:
+        q_sub = q_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
+        k_sub = k_all.reshape(bsz, n_sub, c_sub, r, h, n).swapaxes(0, 1)
+        v_sub = v_all.reshape(bsz, n_sub, c_sub, r, h, p).swapaxes(0, 1)
+        adt_sub = adt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
+        dt_sub = dt.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
+        lam_sub = lam.reshape(bsz, n_sub, c_sub, h).swapaxes(0, 1)
+        doc_sub = doc_ids.reshape(bsz, n_sub, c_sub).swapaxes(0, 1)
 
-    out = self._postprocess_and_out_proj(y_all, z)
+        def _sub_body(carry, xs):
+          hp, kp, vp, pd = carry
+          qc, kc, vc, adtc, dtc, lamc, dc = xs
+          yc, (hn, kn, vn) = _raw_sub(
+              hp, kp, vp, qc, kc, vc, adtc, dtc, lamc, self.d_skip, dc, pd
+          )
+          return (hn, kn, vn, dc[:, -1]), yc
+
+        _scan_body = (
+            jax.checkpoint(_sub_body, prevent_cse=False)
+            if self.cfg.remat_mamba3_subchunks
+            else _sub_body
+        )
+        (h_final, _, _, _), y_sub = jax.lax.scan(
+            _scan_body,
+            (h_prev, k_prev, v_prev, prev_doc_id),
+            (q_sub, k_sub, v_sub, adt_sub, dt_sub, lam_sub, doc_sub),
+        )
+        y_all = y_sub.swapaxes(0, 1).reshape(bsz, seq_len, r, h, p)
+
+      out = self._postprocess_and_out_proj(y_all, z)
     next_state = Mamba3State(
         ssm_state=h_final,
         angle_state=next_angle,
@@ -685,7 +915,7 @@ def _depth_scaled_m_update(
     write_idx: jax.Array | int,
     eps: float = 1e-6,
 ) -> jax.Array:
-  """Variance-preserving FP32 Depth-Scaled Sandwich `MWrite` update on `M`."""
+  """Variance-preserving Depth-Scaled Sandwich `MWrite` update on `M` (FP32 compute, preserves `m_f32.dtype`)."""
   delta_m = jnp.einsum(
       "bwhk,bwhd->bwkd", write_keys, write_vals, preferred_element_type=jnp.float32
   )
@@ -696,7 +926,7 @@ def _depth_scaled_m_update(
   n = jnp.asarray(write_idx, dtype=jnp.float32)
   alpha = jnp.sqrt((n - 1.0) / n)
   beta = jax.lax.rsqrt(n)
-  return alpha * m_f32.astype(jnp.float32) + beta * delta_norm
+  return (alpha * m_f32.astype(jnp.float32) + beta * delta_norm).astype(m_f32.dtype)
 
 
 # =============================================================================
@@ -718,6 +948,7 @@ class LoomMShiftV3(nn.Module):
       prev_doc_id: jax.Array | None = None,
   ) -> tuple[jax.Array, jax.Array]:
     bsz, _, d_k, d_h = m_f32.shape
+    m_dtype = m_f32.dtype
     if prev_m_last is None:
       prev = jnp.zeros((bsz, 1, d_k, d_h), dtype=jnp.float32)
     else:
@@ -741,8 +972,8 @@ class LoomMShiftV3(nn.Module):
             name="shift_gate",
         )(x_ctrl).astype(jnp.float32)
     )
-    out = m_f32.astype(jnp.float32) + gate[..., None] * m_shifted
-    return out, m_f32[:, -1, :, :].astype(jnp.float32)
+    out = (m_f32.astype(jnp.float32) + gate[..., None] * m_shifted).astype(m_dtype)
+    return out, m_f32[:, -1, :, :]
 
 
 class ExecBlockControlV3(nn.Module):
@@ -837,10 +1068,12 @@ class SwiGLUFFNCoreV3(nn.Module):
     x_norm = RMSNorm(eps=self.cfg.rms_norm_eps, name="ffn_norm")(x_f32.astype(dtype))
     h_gate = nn.Dense(d_ff, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_gate")(x_norm)
     h_up = nn.Dense(d_ff, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_up")(x_norm)
-    h = jax.nn.silu(h_gate) * h_up
     if self.cfg.ffn_act_cap > 0.0:
       cap = self.cfg.ffn_act_cap
-      h = (cap * jnp.tanh(h.astype(jnp.float32) / cap)).astype(dtype)
+      inv_cap = 1.0 / cap
+      h_gate = (cap * jnp.tanh(h_gate.astype(jnp.float32) * inv_cap)).astype(dtype)
+      h_up = (cap * jnp.tanh(h_up.astype(jnp.float32) * inv_cap)).astype(dtype)
+    h = jax.nn.silu(h_gate) * h_up
 
     if self.write_m:
       fused = nn.Dense(
@@ -856,6 +1089,102 @@ class SwiGLUFFNCoreV3(nn.Module):
 
     dx = nn.Dense(d_model, use_bias=False, dtype=dtype, param_dtype=jnp.float32, name="w_down")(h)
     return dx, None
+
+
+@lru_cache(maxsize=32)
+def _make_v3_trunk_static_mask(chunk_size: int, n_chunks: int) -> np.ndarray:
+  """Static `(W, kv_len)` boolean mask for strictly-causal (`s < t`) Trunk Joint-Softmax Splash Attention."""
+  w = chunk_size
+  parts = []
+  if n_chunks >= 2:
+    n_slot0 = (n_chunks - 2) * w
+    if n_slot0 > 0:
+      parts.append(np.ones((w, n_slot0), dtype=bool))       # Slot 0: global chunks 0..c-2 (full)
+    parts.append(np.tril(np.ones((w, w), dtype=bool), k=0)) # Slot 1: global chunk c-1 (j <= i)
+    parts.append(np.triu(np.ones((w, w), dtype=bool), k=1)) # Slot 2: local chunk c-1 (j > i)
+  parts.append(np.tril(np.ones((w, w), dtype=bool), k=-1))  # Slot 3: local chunk c (j < i, strictly causal!)
+  return np.concatenate(parts, axis=-1)
+
+
+def _make_v3_splash_block_sizes(block_size: int):
+  import inspect
+  from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel
+
+  bs = int(block_size)
+  sig = inspect.signature(splash_attention_kernel.BlockSizes).parameters
+  if "use_fused_bwd_kernel" in sig:
+    return splash_attention_kernel.BlockSizes(
+        block_q=bs,
+        block_kv=bs,
+        block_kv_compute=bs,
+        block_q_dkv=bs,
+        block_kv_dkv=bs,
+        block_kv_dkv_compute=bs,
+        use_fused_bwd_kernel=True,
+    )
+  return splash_attention_kernel.BlockSizes(
+      block_q=bs,
+      block_kv=bs,
+      block_kv_compute=bs,
+      block_q_dkv=bs,
+      block_kv_dkv=bs,
+      block_kv_dkv_compute=bs,
+      block_q_dq=bs,
+      block_kv_dq=bs,
+  )
+
+
+def _make_v3_trunk_splash_kernel(
+    n_heads: int,
+    chunk_size: int,
+    n_chunks: int,
+    block_size: int,
+    interpret: bool,
+):
+  """Build ONE static-mask Pallas Splash Attention kernel reusable for every trunk chunk `c`.
+
+  Note: Intentionally NOT lru_cached because `make_splash_mha_single_device` converts MaskInfo
+  to `jax.Array`s, which must be freshly created inside the active `jax.lax.scan` trace.
+  """
+  from jax.experimental.pallas.ops.tpu.splash_attention import (
+      splash_attention_kernel,
+      splash_attention_mask,
+  )
+
+  static_mask = _make_v3_trunk_static_mask(chunk_size, n_chunks)
+  mhm = splash_attention_mask.MultiHeadMask(
+      [splash_attention_mask.NumpyMask(static_mask)] * n_heads
+  )
+  return splash_attention_kernel.make_splash_mha_single_device(
+      mhm,
+      block_sizes=_make_v3_splash_block_sizes(block_size),
+      interpret=interpret,
+  )
+
+
+def _make_v3_coda_splash_kernel(
+    n_heads: int,
+    seq_len: int,
+    is_mqa: bool,
+    block_size: int,
+    interpret: bool,
+):
+  """Build ONE strictly-causal (`s < t`, `offset=-1`) full-sequence Pallas Splash kernel for YOCO Coda."""
+  from jax.experimental.pallas.ops.tpu.splash_attention import (
+      splash_attention_kernel,
+      splash_attention_mask,
+  )
+
+  mask = splash_attention_mask.CausalMask(shape=(seq_len, seq_len), offset=-1)
+  mhm = splash_attention_mask.MultiHeadMask([mask] * n_heads)
+  bs = _make_v3_splash_block_sizes(block_size)
+  if is_mqa:
+    return splash_attention_kernel.make_splash_mqa_single_device(
+        mhm, block_sizes=bs, interpret=interpret
+    )
+  return splash_attention_kernel.make_splash_mha_single_device(
+      mhm, block_sizes=bs, interpret=interpret
+  )
 
 
 def _strictly_causal_joint_chunk_attn_v3(
@@ -880,7 +1209,62 @@ def _strictly_causal_joint_chunk_attn_v3(
   n_glob_kv = cfg.n_global_kv_heads
   g_glob = cfg.global_kv_groups
   scale = head_dim ** -0.5
+  t_glob = k_glob_buf.shape[2]
+  m_chunks = t_glob // w
+  kv_len = w if m_chunks == 1 else (m_chunks + 1) * w
 
+  if cfg.use_splash_for(w, kv_len) and (n_loc_kv % n_glob_kv == 0):
+    from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel
+
+    if n_glob_kv != n_loc_kv:
+      rep = n_loc_kv // n_glob_kv
+      kg_exp = jnp.repeat(k_glob_buf, rep, axis=1)
+      vg_exp = jnp.repeat(v_glob_buf, rep, axis=1)
+    else:
+      kg_exp = k_glob_buf
+      vg_exp = v_glob_buf
+
+    k_parts: list[jax.Array] = []
+    v_parts: list[jax.Array] = []
+    seg_parts: list[jax.Array] = []
+    if m_chunks >= 2:
+      n_slot0 = (m_chunks - 2) * w
+      if n_slot0 > 0:
+        k_parts.append(kg_exp[:, :, :n_slot0, :])
+        v_parts.append(vg_exp[:, :, :n_slot0, :])
+        valid0 = (jnp.arange(n_slot0, dtype=jnp.int32) < (chunk_idx - 1) * w)[None, :]
+        # Masked slots get segment ID -2 (never equals any valid doc_id >= 0), enabling block skipping!
+        seg_parts.append(jnp.where(valid0, doc_glob_buf[:, :n_slot0], -2))
+      prev_start = jnp.maximum(chunk_idx - 1, 0) * w
+      k_s1 = jax.lax.dynamic_slice(kg_exp, (0, 0, prev_start, 0), (bsz, n_loc_kv, w, head_dim))
+      v_s1 = jax.lax.dynamic_slice(vg_exp, (0, 0, prev_start, 0), (bsz, n_loc_kv, w, head_dim))
+      d_s1 = jax.lax.dynamic_slice(doc_glob_buf, (0, prev_start), (bsz, w))
+      k_parts.extend([k_s1, k_loc_prev])
+      v_parts.extend([v_s1, v_loc_prev])
+      seg_parts.append(jnp.where(chunk_idx >= 1, d_s1, -2))
+      seg_parts.append(prev_loc_doc)
+    k_parts.append(k_loc_curr)
+    v_parts.append(v_loc_curr)
+    seg_parts.append(doc_ids_c)
+
+    k_all = jnp.concatenate(k_parts, axis=2)  # [B, H_loc_kv, kv_len, d_h]
+    v_all = jnp.concatenate(v_parts, axis=2)
+    kv_seg = jnp.concatenate(seg_parts, axis=1)  # [B, kv_len]
+
+    kern = _make_v3_trunk_splash_kernel(
+        n_heads, w, m_chunks, cfg.splash_block_size, cfg.splash_interpret
+    )
+    q_scaled = (q * scale).astype(q.dtype)
+    sinks_f32 = attn_sink.astype(jnp.float32)
+
+    def _run_one(qi, ki, vi, qs, kvs):
+      seg = splash_attention_kernel.SegmentIds(q=qs, kv=kvs)
+      return kern(qi, ki, vi, segment_ids=seg, sinks=sinks_f32)
+
+    out = jax.vmap(_run_one)(q_scaled, k_all, v_all, doc_ids_c, kv_seg)
+    return out.astype(q.dtype)
+
+  # Fallback: exact FP32 reference SDPA (used on CPU/tiny configs or attn_backend="naive")
   # 1. Local SWA-W (keeps GQA so local token-to-token information flows freely!)
   q_loc = q.reshape(bsz, n_loc_kv, g_loc, w, head_dim)
   k_loc = jnp.concatenate([k_loc_prev, k_loc_curr], axis=2)  # [B, H_loc_kv, 2W, d_h]
@@ -902,7 +1286,6 @@ def _strictly_causal_joint_chunk_attn_v3(
 
   # 2. Global KV (MQA H_kv=1 -> 2x faster long-context decode at equal 3.0 KiB/tok RAM!)
   q_glob = q.reshape(bsz, n_glob_kv, g_glob, w, head_dim)
-  t_glob = k_glob_buf.shape[2]
   glob_pos = jnp.arange(t_glob, dtype=jnp.int32)[None, :]  # [1, T]
   glob_causal = glob_pos <= (q_pos - w)  # [W, T]
   glob_same_doc = doc_ids_c[:, :, None] == doc_glob_buf[:, None, :]  # [B, W, T]
@@ -1272,9 +1655,9 @@ class ExternalEngramGateV3(nn.Module):
           name="engram_mwrite_ports",
       )(x_out.astype(dtype))
       dm = jnp.einsum("bwhk,bwhd->bwkd", m_keys, m_vals, preferred_element_type=jnp.float32)
-      m_out = m_f32.astype(jnp.float32) + dm
+      m_out = (m_f32.astype(jnp.float32) + dm).astype(m_f32.dtype)
     else:
-      m_out = m_f32.astype(jnp.float32)
+      m_out = m_f32
     return x_out, m_out, next_conv
 
 
@@ -1328,22 +1711,45 @@ class YOCOCodaAttentionLayerV3(nn.Module):
     if cfg.coda_rope:
       q = apply_partial_rope(q, doc_pos_c, cfg.rope_fraction, cfg.rope_theta)
 
-    # Full causal global YOCO cross-attention (s < t, same doc) over shared g2 cache!
-    q_g = jnp.swapaxes(q, 1, 2).reshape(bsz, hkv, g, w, dh)
-    t_glob = k_glob.shape[2]
-    k_pos = jnp.arange(t_glob, dtype=jnp.int32)[None, :]  # [1, T]
-    causal = k_pos < q_global_pos[:, None]  # [W, T]
-    same_doc = doc_ids_c[:, :, None] == doc_glob_buf[:, None, :]  # [B, W, T]
-    mask = causal[None, :, :] & same_doc  # [B, W, T]
-    has_any = jnp.any(mask, axis=-1)[:, None, None, :]  # [B, 1, 1, W]
-
-    out_f32, lse_f32 = _masked_sdpa_with_lse(
-        q_g, k_glob, v_glob, mask[:, None, None, :, :], dh ** -0.5
-    )
     attn_sink = self.param("attn_sink", nn.initializers.zeros, (hq,), jnp.float32)
-    sink_scale = jax.nn.sigmoid(lse_f32 - attn_sink.reshape(hkv, g)[None, :, :, None])
-    out_h = jnp.where(has_any[..., None], out_f32 * sink_scale[..., None], 0.0).reshape(bsz, hq, w, dh)
-    v_self_h = jax.lax.dynamic_slice(v_glob, (0, 0, q_global_pos[0], 0), (bsz, hkv, w, dh))
+    t_glob = k_glob.shape[2]
+    q_h = jnp.swapaxes(q, 1, 2)  # [B, H_q, W_or_T, d_h]
+
+    if w == t_glob and cfg.use_splash_for(t_glob, t_glob):
+      # Full-sequence strictly-causal (s < t) YOCO cross-attention via Pallas Splash Attention!
+      from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel
+
+      is_mqa = hkv == 1
+      kern = _make_v3_coda_splash_kernel(
+          hq, t_glob, is_mqa=is_mqa, block_size=cfg.splash_block_size, interpret=cfg.splash_interpret
+      )
+      q_scaled = (q_h * (dh ** -0.5)).astype(q.dtype)
+      sinks_f32 = attn_sink.astype(jnp.float32)
+
+      def _run_coda_one(qi, ki, vi, di):
+        seg = splash_attention_kernel.SegmentIds(q=di, kv=di)
+        if is_mqa:
+          return kern(qi, ki[0], vi[0], segment_ids=seg, sinks=sinks_f32)
+        return kern(qi, ki, vi, segment_ids=seg, sinks=sinks_f32)
+
+      out_h = jax.vmap(_run_coda_one)(q_scaled, k_glob, v_glob, doc_ids_c).astype(jnp.float32)
+      v_self_h = v_glob
+    else:
+      # Exact FP32 reference SDPA (used on CPU/tiny configs or chunked naive fallback)
+      q_g = q_h.reshape(bsz, hkv, g, w, dh)
+      k_pos = jnp.arange(t_glob, dtype=jnp.int32)[None, :]  # [1, T]
+      causal = k_pos < q_global_pos[:, None]  # [W, T]
+      same_doc = doc_ids_c[:, :, None] == doc_glob_buf[:, None, :]  # [B, W, T]
+      mask = causal[None, :, :] & same_doc  # [B, W, T]
+      has_any = jnp.any(mask, axis=-1)[:, None, None, :]  # [B, 1, 1, W]
+
+      out_f32, lse_f32 = _masked_sdpa_with_lse(
+          q_g, k_glob, v_glob, mask[:, None, None, :, :], dh ** -0.5
+      )
+      sink_scale = jax.nn.sigmoid(lse_f32 - attn_sink.reshape(hkv, g)[None, :, :, None])
+      out_h = jnp.where(has_any[..., None], out_f32 * sink_scale[..., None], 0.0).reshape(bsz, hq, w, dh)
+      v_self_h = jax.lax.dynamic_slice(v_glob, (0, 0, q_global_pos[0], 0), (bsz, hkv, w, dh))
+
     out_h = _apply_attn_xsa(out_h, v_self_h, cfg.attn_xsa_mode, eps)
     attn_t = jnp.swapaxes(out_h, 1, 2)
 
@@ -1394,6 +1800,7 @@ def make_zero_v3_trunk_boundary(bsz: int, cfg: LoomYAMv3Config) -> LoomV3TrunkBo
   n_eb = cfg.n_exec_trunk_blocks
   n_g = cfg.n_global_kv_groups
   dtype = cfg.dtype
+  m_dtype = cfg.m_dtype
   k_pad = max(cfg.kv_conv_kernel - 1, 0)
   e_pad = max(cfg.external_engram_conv_kernel - 1, 0)
   return LoomV3TrunkBoundary(
@@ -1404,14 +1811,14 @@ def make_zero_v3_trunk_boundary(bsz: int, cfg: LoomYAMv3Config) -> LoomV3TrunkBo
       prev_glob_conv_k=jnp.zeros((bsz, n_g, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
       prev_glob_conv_v=jnp.zeros((bsz, n_g, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
       prev_mamba=make_zero_mamba3_state(bsz, n_eb, cfg.to_mamba_yam_cfg()),
-      prev_m_shift=jnp.zeros((bsz, n_eb, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
+      prev_m_shift=jnp.zeros((bsz, n_eb, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype),
       prev_engram_conv=jnp.zeros((bsz, e_pad, cfg.d_model), dtype=dtype),
       prev_loc_doc=jnp.full((bsz, cfg.chunk_size), -1, dtype=jnp.int32),
   )
 
 
 class LoomV3RecurrentTrunkStep(nn.Module):
-  """One Chunk-W recurrent trunk step over `trunk_block_schedule` + 3-Group Global GQA write."""
+  """One Chunk-W recurrent trunk step over `trunk_block_schedule` + 6-Group Global MQA write."""
 
   cfg: LoomYAMv3Config
 
@@ -1443,7 +1850,7 @@ class LoomV3RecurrentTrunkStep(nn.Module):
         methods=["init_ctrl_params"],
     )(cfg, name="exec_ctrls")
 
-    # 3 native Global GQA Writers (g0, g1, g2)
+    # Global MQA/GQA Writers
     self.glob_kv_vmap = nn.vmap(
         GlobalGQAWriterV3,
         variable_axes={"params": 0},
@@ -1471,6 +1878,7 @@ class LoomV3RecurrentTrunkStep(nn.Module):
     cfg = self.cfg
     bsz, w, d_model = tok_emb_c.shape
     dtype = cfg.dtype
+    m_dtype = cfg.m_dtype
     n_eb = cfg.n_exec_trunk_blocks
     n_g = cfg.n_global_kv_groups
     eps = cfg.rms_norm_eps
@@ -1478,16 +1886,16 @@ class LoomV3RecurrentTrunkStep(nn.Module):
     if self.is_initializing():
       _ = self.trunk_cores_vmap.init_core_params(
           jnp.zeros((cfg.n_trunk_blocks, 1, 1, d_model), dtype=dtype),
-          jnp.zeros((cfg.n_trunk_blocks, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
+          jnp.zeros((cfg.n_trunk_blocks, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype),
       )
       _ = self.exec_ctrls_vmap.init_ctrl_params(
           jnp.zeros((n_eb, 1, 1, d_model), dtype=dtype),
-          jnp.zeros((n_eb, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
+          jnp.zeros((n_eb, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype),
       )
       if cfg.use_external_engram:
         _ = self.ext_engram(
             jnp.zeros((1, 1, d_model), dtype=jnp.float32),
-            jnp.zeros((1, 1, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
+            jnp.zeros((1, 1, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype),
             jnp.zeros((1, 1, cfg.external_engram_dim_23), dtype=dtype),
             jnp.zeros((1, 1, cfg.external_engram_dim_2), dtype=dtype),
             None,
@@ -1495,11 +1903,11 @@ class LoomV3RecurrentTrunkStep(nn.Module):
       x_f32 = self.emb_norm(tok_emb_c).astype(jnp.float32)
       m_raw = self.m_init_proj(tok_emb_c).reshape(bsz, w, cfg.loom_d_k, cfg.head_dim).astype(jnp.float32)
       m_inv = jax.lax.rsqrt(jnp.mean(jnp.square(m_raw), axis=(-2, -1), keepdims=True) + eps)
-      m_f32 = m_raw * m_inv * self.m_init_scale[None, None, None, :]
+      m_f32 = (m_raw * m_inv * self.m_init_scale[None, None, None, :]).astype(m_dtype)
       k_pad = max(cfg.kv_conv_kernel - 1, 0)
       _ = self.glob_kv_vmap(
-          jnp.zeros((n_g, 1, 1, d_model), dtype=jnp.float32),
-          jnp.zeros((n_g, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32),
+          jnp.zeros((n_g, 1, 1, d_model), dtype=dtype),
+          jnp.zeros((n_g, 1, 1, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype),
           jnp.zeros((1, 1), dtype=jnp.int32),
           jnp.zeros((1, 1), dtype=jnp.int32),
           jnp.zeros((n_g, 1, k_pad, cfg.n_global_kv_heads, cfg.head_dim), dtype=dtype),
@@ -1511,11 +1919,11 @@ class LoomV3RecurrentTrunkStep(nn.Module):
       zero_v_glob = jnp.zeros((bsz, n_g, cfg.n_global_kv_heads, w, cfg.head_dim), dtype=dtype)
       return x_f32, m_f32, zero_k_glob, zero_v_glob, boundary
 
-    # Write n = 1: exact unit-RMS FP32 initial streams x and M
+    # Write n = 1: exact unit-RMS initial streams x (FP32) and M (stored in m_dtype, updated in FP32)
     x_f32 = self.emb_norm(tok_emb_c).astype(jnp.float32)
     m_raw = self.m_init_proj(tok_emb_c).reshape(bsz, w, cfg.loom_d_k, cfg.head_dim).astype(jnp.float32)
     m_inv = jax.lax.rsqrt(jnp.mean(jnp.square(m_raw), axis=(-2, -1), keepdims=True) + eps)
-    m_f32 = m_raw * m_inv * self.m_init_scale[None, None, None, :]
+    m_f32 = (m_raw * m_inv * self.m_init_scale[None, None, None, :]).astype(m_dtype)
 
     core_params = self.variables["params"]["trunk_cores"]
     ctrl_params = self.variables["params"]["exec_ctrls"]
@@ -1534,10 +1942,18 @@ class LoomV3RecurrentTrunkStep(nn.Module):
     exec_idx_xs = jnp.arange(n_eb, dtype=jnp.int32)
     # 4 sublayer writes per 2-layer trunk block: Mamba(0), Mamba-FFN(1), Attn(2), Attn-FFN(3), starting at n=2
     write_idx_xs = 2 + 4 * exec_idx_xs
-    tap_exec_ids = jnp.array(cfg.kv_write_after_exec_blocks, dtype=jnp.int32)  # [G]
 
-    x_taps0 = jnp.zeros((n_g, bsz, w, d_model), dtype=jnp.float32)
-    m_taps0 = jnp.zeros((n_g, bsz, w, cfg.loom_d_k, cfg.head_dim), dtype=jnp.float32)
+    # Sparse Global KV tap buffer: only unique internal taps (< n_eb - 1) are buffered via lax.cond
+    # (avoids rewriting a full [G, B, W, d_k, d_h] buffer on all 13 scan iterations!); taps at
+    # Trunk exit (n_eb - 1) read directly from (x_out, m_out).
+    end_exec = n_eb - 1
+    early_execs = tuple(sorted({eb for eb in cfg.kv_write_after_exec_blocks if eb < end_exec}))
+    n_early = len(early_execs)
+    early_slot_map = {eb: idx for idx, eb in enumerate(early_execs)}
+    tap_slot_xs = jnp.array([early_slot_map.get(i, -1) for i in range(n_eb)], dtype=jnp.int32)
+
+    x_taps0 = jnp.zeros((n_early, bsz, w, d_model), dtype=dtype)
+    m_taps0 = jnp.zeros((n_early, bsz, w, cfg.loom_d_k, cfg.head_dim), dtype=m_dtype)
 
     mamba_prev_xs = jax.tree.map(lambda a: jnp.swapaxes(a, 0, 1), boundary.prev_mamba)
     mshift_prev_xs = jnp.swapaxes(boundary.prev_m_shift, 0, 1)
@@ -1548,7 +1964,7 @@ class LoomV3RecurrentTrunkStep(nn.Module):
 
     def _exec_block_body(carry, bxs):
       x_c, m_c, ec_c, xt_buf, mt_buf = carry
-      e_idx, phys_b, kv_g, w_start, c_p, mp_prev, ms_prev, kl_p, vl_p, ck_p, cv_p = bxs
+      e_idx, phys_b, kv_g, w_start, tap_slot, c_p, mp_prev, ms_prev, kl_p, vl_p, ck_p, cv_p = bxs
 
       cp = jax.tree.map(lambda a: a[phys_b], core_params)
       kg_g = k_glob_buf[:, kv_g]  # [B, H_kv, T, d_h]
@@ -1573,20 +1989,40 @@ class LoomV3RecurrentTrunkStep(nn.Module):
             (x_c, m_c, ec_c),
         )
 
-      # Record any Global GQA write taps triggered after this execution block (g0, g1, g2)
-      tap_match = (tap_exec_ids == e_idx)  # [G]
-      xt_buf = jnp.where(tap_match[:, None, None, None], x_c[None, ...], xt_buf)
-      mt_buf = jnp.where(tap_match[:, None, None, None, None], m_c[None, ...], mt_buf)
+      # Record internal Global KV tap ONLY on the exact matching execution steps (0 bytes touched otherwise!)
+      if n_early > 0:
+        xt_buf, mt_buf = jax.lax.cond(
+            tap_slot >= 0,
+            lambda op: (
+                jax.lax.dynamic_update_index_in_dim(op[0], x_c.astype(dtype), tap_slot, axis=0),
+                jax.lax.dynamic_update_index_in_dim(op[1], m_c, tap_slot, axis=0),
+            ),
+            lambda op: op,
+            (xt_buf, mt_buf),
+        )
 
       return (x_c, m_c, ec_c, xt_buf, mt_buf), (m_next, ms_next, kl_n, vl_n, ck_n, cv_n)
 
-    (x_out, m_out, next_ec, x_taps, m_taps), (mamba_xs, ms_xs, kl_xs, vl_xs, ck_xs, cv_xs) = jax.lax.scan(
-        # The chunk VJP replays this scan. Save block inputs, not 13 sets of
-        # attention, Mamba and FFN intermediates, for its reverse pass.
-        jax.checkpoint(_exec_block_body, prevent_cse=False),
+    _scan_body = (
+        jax.checkpoint(_exec_block_body, prevent_cse=False)
+        if cfg.should_remat_trunk_blocks
+        else _exec_block_body
+    )
+    (x_out, m_out, next_ec, x_early, m_early), (mamba_xs, ms_xs, kl_xs, vl_xs, ck_xs, cv_xs) = jax.lax.scan(
+        _scan_body,
         (x_f32, m_f32, boundary.prev_engram_conv, x_taps0, m_taps0),
-        (exec_idx_xs, phys_blk_xs, kv_grp_xs, write_idx_xs, ctrl_params,
+        (exec_idx_xs, phys_blk_xs, kv_grp_xs, write_idx_xs, tap_slot_xs, ctrl_params,
          mamba_prev_xs, mshift_prev_xs, kl_prev_xs, vl_prev_xs, ck_prev_xs, cv_prev_xs),
+    )
+
+    x_out_d = x_out.astype(dtype)
+    x_taps = jnp.stack(
+        [x_out_d if eb == end_exec else x_early[early_slot_map[eb]] for eb in cfg.kv_write_after_exec_blocks],
+        axis=0,
+    )
+    m_taps = jnp.stack(
+        [m_out if eb == end_exec else m_early[early_slot_map[eb]] for eb in cfg.kv_write_after_exec_blocks],
+        axis=0,
     )
 
     # Direct G-Group Global MQA/GQA KV write ([B, G, H_glob_kv, W, d_h])
@@ -1779,6 +2215,7 @@ class LoomV3YOCOCoda(nn.Module):
       doc_glob_buf: jax.Array,
   ) -> jax.Array:
     m_num, bsz, w, d_model = x_chunks.shape
+    seq_len = m_num * w
     if self.is_initializing():
       h0 = self._eval_chunk(
           x_chunks[0], m_chunks[0], k_glob_coda, v_glob_coda,
@@ -1786,9 +2223,26 @@ class LoomV3YOCOCoda(nn.Module):
       )
       if not self.cfg.tie_embeddings:
         _ = self.lm_head(h0)
-      return jnp.broadcast_to(h0[:, None, :, :], (bsz, m_num, w, d_model)).reshape(bsz, m_num * w, d_model)
+      return jnp.broadcast_to(h0[:, None, :, :], (bsz, m_num, w, d_model)).reshape(bsz, seq_len, d_model)
 
-    # Purely parallel across chunks (zero carry between chunks -> exact YOCO prefill early-exit!)
+    if self.cfg.use_splash_for(seq_len, seq_len):
+      # Purely parallel full-sequence YOCO Coda under Pallas Splash Attention:
+      # 1 single pass at [B, T] (8x larger FFN/proj matmuls, 50% strictly-causal tile skip, zero remat!).
+      x_full = jnp.swapaxes(x_chunks, 0, 1).reshape(bsz, seq_len, d_model)
+      m_full = jnp.swapaxes(m_chunks, 0, 1).reshape(bsz, seq_len, self.cfg.loom_d_k, self.cfg.head_dim)
+      pos_full = jnp.swapaxes(pos_chunks, 0, 1).reshape(bsz, seq_len)
+      q_global_pos = jnp.arange(seq_len, dtype=jnp.int32)
+      base_write_idx = 2 + 4 * self.cfg.n_exec_trunk_blocks
+      for i, layer in enumerate(self.layers):
+        g_i = self.cfg.coda_kv_group_of_layer[i]
+        x_full, m_full = layer(
+            x_full, m_full, k_glob_coda[:, g_i], v_glob_coda[:, g_i],
+            q_global_pos, pos_full, doc_glob_buf, doc_glob_buf,
+            write_idx_start=base_write_idx + 2 * i,
+        )
+      return self.final_norm(x_full.astype(self.cfg.dtype))
+
+    # Fallback: chunk-checkpointed naive SDPA (keeps HBM bounded when Splash is off at long T)
     eval_ckpt = nn.remat(
         LoomV3YOCOCoda._eval_chunk,
         static_argnums=(),

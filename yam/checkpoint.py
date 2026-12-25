@@ -111,6 +111,9 @@ def arch_signature(model_cfg: Any) -> dict[str, Any]:
   `dtype_str`, `rope_theta`, `kv_hop_gamma`, `remat_coda_layers`) so checkpoints can
   be resumed cleanly across backend changes or long-context extension stages.
   """
+  if hasattr(model_cfg, "use_value_embeddings"):
+    from yam.loom_v4 import loom_v4_arch_signature
+    return loom_v4_arch_signature(model_cfg)
   if hasattr(model_cfg, "n_global_kv_groups"):
     from yam.loom_v3 import loom_v3_arch_signature
     return loom_v3_arch_signature(model_cfg)
@@ -596,17 +599,17 @@ def save_checkpoint(
 
   out_dir = (Path(ckpt_dir) / f"step_{int(step):06d}").resolve()
   out_dir.parent.mkdir(parents=True, exist_ok=True)
-  ckptr = ocp.StandardCheckpointer()
-  ckptr.save(
-      out_dir,
-      {
-          "step": jnp.array(int(step), dtype=jnp.int32),
-          "params": params,
-          "opt_state": opt_state,
-      },
-      force=True,
-  )
-  ckptr.wait_until_finished()
+  with ocp.StandardCheckpointer() as ckptr:
+    ckptr.save(
+        out_dir,
+        {
+            "step": jnp.array(int(step), dtype=jnp.int32),
+            "params": params,
+            "opt_state": opt_state,
+        },
+        force=True,
+    )
+    ckptr.wait_until_finished()
 
   now_unix = time.time()
   meta: dict[str, Any] = {
