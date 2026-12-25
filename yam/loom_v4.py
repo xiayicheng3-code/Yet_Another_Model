@@ -59,6 +59,7 @@ from yam.nn_ops import (
     apply_partial_rope,
     causal_conv1d_short,
     identity_conv_init,
+    yarn_mscale,
 )
 from yam.optim import _muon_dim_numbers, make_wsd_schedule
 from yam.train import _run_shard_map, make_zero1_sharding_for_tree
@@ -118,6 +119,12 @@ class LoomYAMv4Config:
   head_dim: int = 128
   rope_fraction: float = 0.25
   rope_theta: float = 10_000.0
+  # Default long-context extrapolation: YaRN with mscale (`rope_yarn_factor <= 1.0` = exact standard RoPE)
+  rope_yarn_factor: float = 1.0
+  rope_yarn_original_max_pos: int = 2048
+  rope_yarn_beta_fast: float = 32.0
+  rope_yarn_beta_slow: float = 1.0
+  rope_yarn_mscale: float = 1.0
   coda_rope: bool = True
   attn_xsa_mode: Literal["none", "xsa", "xsa_relu"] = "xsa_relu"
   kv_conv_kernel: int = 4
@@ -205,6 +212,11 @@ class LoomYAMv4Config:
       raise ValueError("coda_rope=False requires coda_kv_group_of_layer not to overlap with trunk_kv_group_of_block")
     if self.use_external_engram and not (0 <= self.external_engram_after_exec_block < n_eb):
       raise ValueError(f"external_engram_after_exec_block={self.external_engram_after_exec_block} out of [0, {n_eb})")
+
+  @property
+  def attn_softmax_scale(self) -> float:
+    ms = yarn_mscale(self.rope_yarn_factor, self.rope_yarn_mscale)
+    return (ms * ms) * (self.head_dim ** -0.5)
 
   @property
   def dtype(self) -> jnp.dtype:
@@ -546,7 +558,7 @@ def _sinkless_joint_chunk_attn_v4(
   g_loc = cfg.kv_groups
   n_glob_kv = cfg.n_global_kv_heads
   g_glob = cfg.global_kv_groups
-  scale = head_dim ** -0.5
+  scale = cfg.attn_softmax_scale
   t_glob = k_glob_buf.shape[2]
   m_chunks = t_glob // w
   kv_len = w if m_chunks == 1 else (m_chunks + 1) * w
@@ -886,10 +898,24 @@ def _apply_trunk_block_v4(
   )
 
   q = apply_partial_rope(
-      qk_norm_mod.apply({"params": core_params["q_norm"]}, q), doc_pos_c, cfg.rope_fraction, cfg.rope_theta
+      qk_norm_mod.apply({"params": core_params["q_norm"]}, q),
+      doc_pos_c,
+      cfg.rope_fraction,
+      cfg.rope_theta,
+      yarn_factor=cfg.rope_yarn_factor,
+      yarn_original_max_pos=cfg.rope_yarn_original_max_pos,
+      yarn_beta_fast=cfg.rope_yarn_beta_fast,
+      yarn_beta_slow=cfg.rope_yarn_beta_slow,
   )
   k_loc = apply_partial_rope(
-      qk_norm_mod.apply({"params": core_params["k_loc_norm"]}, k_loc), doc_pos_c, cfg.rope_fraction, cfg.rope_theta
+      qk_norm_mod.apply({"params": core_params["k_loc_norm"]}, k_loc),
+      doc_pos_c,
+      cfg.rope_fraction,
+      cfg.rope_theta,
+      yarn_factor=cfg.rope_yarn_factor,
+      yarn_original_max_pos=cfg.rope_yarn_original_max_pos,
+      yarn_beta_fast=cfg.rope_yarn_beta_fast,
+      yarn_beta_slow=cfg.rope_yarn_beta_slow,
   )
 
   q_h = jnp.swapaxes(q, 1, 2)
@@ -990,7 +1016,16 @@ class GlobalMQAWriterV4(nn.Module):
     )
 
     k_normed = RMSNorm(eps=eps, name="k_glob_norm")(k_raw)
-    k_rope = apply_partial_rope(k_normed, doc_pos_c, cfg.rope_fraction, cfg.rope_theta)
+    k_rope = apply_partial_rope(
+        k_normed,
+        doc_pos_c,
+        cfg.rope_fraction,
+        cfg.rope_theta,
+        yarn_factor=cfg.rope_yarn_factor,
+        yarn_original_max_pos=cfg.rope_yarn_original_max_pos,
+        yarn_beta_fast=cfg.rope_yarn_beta_fast,
+        yarn_beta_slow=cfg.rope_yarn_beta_slow,
+    )
     k_out = jnp.where(jnp.asarray(apply_rope, dtype=jnp.bool_), k_rope, k_normed)
     return jnp.swapaxes(k_out, 1, 2), jnp.swapaxes(v_raw, 1, 2), next_ck, next_cv
 
@@ -1093,10 +1128,20 @@ def _apply_coda_layer_v4(
   q = g_q * q_m + w_q_ctrl_mod.apply({"params": layer_params["w_q_ctrl"]}, x_n).reshape(bsz, w, hq, dh)
   q = q_norm_mod.apply({"params": layer_params["q_norm"]}, q)
   if cfg.coda_rope:
-    q = apply_partial_rope(q, doc_pos_q, cfg.rope_fraction, cfg.rope_theta)
+    q = apply_partial_rope(
+        q,
+        doc_pos_q,
+        cfg.rope_fraction,
+        cfg.rope_theta,
+        yarn_factor=cfg.rope_yarn_factor,
+        yarn_original_max_pos=cfg.rope_yarn_original_max_pos,
+        yarn_beta_fast=cfg.rope_yarn_beta_fast,
+        yarn_beta_slow=cfg.rope_yarn_beta_slow,
+    )
 
   t_glob = k_glob.shape[2]
   q_h = jnp.swapaxes(q, 1, 2)
+  scale = cfg.attn_softmax_scale
 
   if w == t_glob and cfg.use_splash_for(t_glob, t_glob):
     from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel
@@ -1105,7 +1150,7 @@ def _apply_coda_layer_v4(
     kern = _make_v3_coda_splash_kernel(
         hq, t_glob, is_mqa=is_mqa, block_size=cfg.splash_block_size, interpret=cfg.splash_interpret
     )
-    q_scaled = (q_h * (dh ** -0.5)).astype(q.dtype)
+    q_scaled = (q_h * scale).astype(q.dtype)
 
     def _run_coda_one(qi, ki, vi, di):
       seg = splash_attention_kernel.SegmentIds(q=di, kv=di)
@@ -1123,7 +1168,7 @@ def _apply_coda_layer_v4(
     same_doc = doc_ids_q[:, :, None] == doc_glob_buf[:, None, :]
     mask = causal[None, :, :] & same_doc
     has_any = jnp.any(mask, axis=-1)[:, None, None, :]
-    out_f32, _ = _masked_sdpa_with_lse(q_g, k_glob, v_glob, mask[:, None, None, :, :], dh ** -0.5)
+    out_f32, _ = _masked_sdpa_with_lse(q_g, k_glob, v_glob, mask[:, None, None, :, :], scale)
     out_h = jnp.where(has_any[..., None], out_f32, 0.0).reshape(bsz, hq, w, dh)
     v_self_h = jax.lax.dynamic_slice(v_glob, (0, 0, q_global_pos[0], 0), (bsz, hkv, w, dh))
 

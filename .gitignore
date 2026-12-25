@@ -16,6 +16,7 @@ wandb/
 *.npy
 *.npz
 .DS_Store
+.idea/
 
 # Local environment secrets
 .env

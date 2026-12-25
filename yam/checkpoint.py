@@ -599,17 +599,17 @@ def save_checkpoint(
 
   out_dir = (Path(ckpt_dir) / f"step_{int(step):06d}").resolve()
   out_dir.parent.mkdir(parents=True, exist_ok=True)
-  ckptr = ocp.StandardCheckpointer()
-  ckptr.save(
-      out_dir,
-      {
-          "step": jnp.array(int(step), dtype=jnp.int32),
-          "params": params,
-          "opt_state": opt_state,
-      },
-      force=True,
-  )
-  ckptr.wait_until_finished()
+  with ocp.StandardCheckpointer() as ckptr:
+    ckptr.save(
+        out_dir,
+        {
+            "step": jnp.array(int(step), dtype=jnp.int32),
+            "params": params,
+            "opt_state": opt_state,
+        },
+        force=True,
+    )
+    ckptr.wait_until_finished()
 
   now_unix = time.time()
   meta: dict[str, Any] = {

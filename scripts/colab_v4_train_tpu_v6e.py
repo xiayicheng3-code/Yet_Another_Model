@@ -528,7 +528,7 @@ def _download_latest_ckpt_from_hf(
     snapshot_download(
         repo_id=hf_ckpt_repo,
         repo_type="model",
-        allow_patterns=[f"{run_name}/{latest}/**"],
+        allow_patterns=[f"{run_name}/{latest}/*", f"{run_name}/{latest}/**"],
         local_dir=str(stage_dir),
         token=token,
     )
@@ -1248,6 +1248,11 @@ def main() -> None:
     run_pick_batch(args)
   else:
     run_training(args)
+    # Bypass Python/libtpu/ThreadPoolExecutor atexit futex deadlocks after final HF upload completes.
+    print("[done] Training finished cleanly; exiting process.", flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
