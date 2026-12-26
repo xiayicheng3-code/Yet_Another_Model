@@ -217,3 +217,89 @@ def test_end_to_end_synthetic_train_and_resume(tmp_path: Path) -> None:
   assert sum2["tokens_seen"] > sum1["tokens_seen"]
   lines = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text().splitlines() if ln.strip()]
   assert any(r["event"] == "eval" and r["step"] == 5 for r in lines)
+
+
+@pytest.mark.parametrize(
+    ("src_mode", "dst_mode"),
+    [("mimo_k2", "mimo_k3"), ("mimo_k2", "mimo_k4"), ("controlless_k1", "mimo_k2")],
+)
+def test_upcycle_95pct_manifold_bit_exact_and_grads(tmp_path: Path, src_mode: str, dst_mode: str) -> None:
+  """Verify exact 95% SVD active energy, orthonormal new ports, bit-exact step-0 parity, and DDP-safe grads."""
+  torch.manual_seed(11)
+  src_dir = tmp_path / f"src_{src_mode}"
+  args_src = exp.parse_args(
+      [
+          "--mode", src_mode,
+          "--synthetic", "--tiny", "--no-compile",
+          "--max-steps", "2", "--ckpt-every", "2",
+          "--out-dir", str(src_dir),
+      ]
+  )
+  exp.run_training(args_src)
+  src_ckpt = src_dir / "latest.pt"
+  ck = torch.load(src_ckpt, map_location="cpu", weights_only=False)
+  src_cfg = exp.MimoLoomConfig(**ck["cfg"])
+  src_model = exp.MimoLoomLM(src_cfg).eval()
+  src_model.load_state_dict(ck["model"])
+
+  dst_cfg, dst_sd, meta = exp.upcycle_from_checkpoint(src_ckpt, dst_mode, active_energy=0.95, seed=1042, fp16_m_bmm=False)
+  assert dst_cfg.d_ff == src_cfg.d_ff
+  assert dst_cfg.mimo_base_k == src_cfg.mimo_k
+  assert meta["src_k"] == src_cfg.mimo_k and meta["target_k"] == dst_cfg.mimo_k
+  dst_model = exp.MimoLoomLM(dst_cfg).eval()
+  dst_model.load_state_dict(dst_sd, strict=True)
+
+  # 1. Exact 95% energy inside active SVD manifold & exact internal orthonormality per new branch
+  n_old = src_cfg.mimo_k * src_cfg.n_vec_slots
+  n_new_b = dst_cfg.mimo_k - src_cfg.mimo_k
+  for li in range(dst_cfg.n_layers):
+    r_all = dst_model.layers[li].ffn_read_ports.static_ports.detach().double()
+    r_old = r_all[:n_old]
+    r_old_n = r_old / (r_old.norm(dim=-1, keepdim=True) + 1e-12)
+    _, _, vt = torch.linalg.svd(r_old_n, full_matrices=True)
+    v_act = vt[:n_old]
+    for b in range(n_new_b):
+      rb = r_all[n_old + b * src_cfg.n_vec_slots : n_old + (b + 1) * src_cfg.n_vec_slots]
+      gram = rb @ rb.T
+      assert torch.allclose(gram, torch.eye(src_cfg.n_vec_slots, dtype=torch.float64), atol=1e-5)
+      act_energy = (rb @ v_act.T).pow(2).sum(dim=-1)
+      assert torch.allclose(act_energy, torch.full_like(act_energy, 0.95), atol=1e-4)
+
+  # 2. Bit-exact step-0 forward parity (`alpha_new == 0.0`)
+  x = torch.randint(0, src_cfg.vocab_size, (2, 16))
+  y = torch.randint(0, src_cfg.vocab_size, (2, 16))
+  with torch.no_grad():
+    lg_src, loss_src, _ = src_model(x, y)
+    lg_dst, loss_dst, cos_dst = dst_model(x, y, record_cos=True)
+  assert (lg_src - lg_dst).abs().max().item() < 1e-5
+  assert abs(float(loss_src.item()) - float(loss_dst.item())) < 1e-5
+  assert len(cos_dst) == dst_cfg.n_layers
+
+  # 3. DDP `find_unused_parameters=False` safety: EVERY parameter has non-None finite grad at step 0,
+  # and `ffn_new_branch_gates` has non-zero grad so it immediately moves on step 1!
+  dst_model.train()
+  _, loss_bwd, _ = dst_model(x, y)
+  loss_bwd.backward()
+  gate_grad_max = 0.0
+  for name, p in dst_model.named_parameters():
+    assert p.grad is not None, f"DDP unsafe: None grad on {name}"
+    assert torch.isfinite(p.grad).all(), f"Non-finite grad on {name}"
+    if "ffn_new_branch_gates" in name:
+      gate_grad_max = max(gate_grad_max, float(p.grad.abs().max().item()))
+  assert gate_grad_max > 0.0, "Zero-init branch gate must have immediate non-zero gradient at step 0!"
+
+  # 4. End-to-end upcycled training smoke test (2 steps)
+  up_dir = tmp_path / f"up_{src_mode}_to_{dst_mode}"
+  args_up = exp.parse_args(
+      [
+          "--mode", dst_mode,
+          "--upcycle-from", str(src_ckpt),
+          "--upcycle-active-energy", "0.95",
+          "--synthetic", "--tiny", "--no-compile",
+          "--max-steps", "2", "--ckpt-every", "2",
+          "--out-dir", str(up_dir),
+      ]
+  )
+  summ = exp.run_training(args_up)
+  assert summ["final_step"] == 2
+  assert summ["last_upcycle_gate_abs_mean"] is not None and summ["last_upcycle_gate_abs_mean"] > 0.0

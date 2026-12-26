@@ -54,18 +54,24 @@ def build_single_arm_notebook(
     eval_every: int = 250,
     ckpt_every: int = 2000,
     seed: int = 42,
+    upcycle_from_kernel: str | None = None,
+    upcycle_active_energy: float = 0.95,
+    upcycle_gate_lr_mult: float = 5.0,
+    out_subdir: str | None = None,
 ) -> dict:
   b64 = _pack_script_b64()
   tok_per_step = global_batch_seqs * seq_len
   max_steps = (max_tokens + tok_per_step - 1) // tok_per_step
+  run_sub = out_subdir or f"mimo_loom_{mode}"
 
   cell1 = f"""\
 # =============================================================================
-# CELL 1: ENVIRONMENT SETUP & CONFIG [{mode}] (2x T4 DDP, 1.0B tok iso-token)
+# CELL 1: ENVIRONMENT SETUP & CONFIG [{mode}] (2x T4 DDP)
 # =============================================================================
 import importlib.util, subprocess, sys
 
 MODE = {mode!r}
+OUT_SUBDIR = {run_sub!r}
 MAX_TOKENS = {max_tokens}
 MAX_STEPS = {max_steps}
 MAX_HOURS = {max_hours}
@@ -78,6 +84,9 @@ BASELINE_D_FF = {baseline_d_ff}
 EVAL_EVERY = {eval_every}
 CKPT_EVERY = {ckpt_every}
 SEED = {seed}
+UPCYCLE_FROM_KERNEL = {upcycle_from_kernel!r}
+UPCYCLE_ACTIVE_ENERGY = {upcycle_active_energy}
+UPCYCLE_GATE_LR_MULT = {upcycle_gate_lr_mult}
 
 def _has(m: str) -> bool:
   try:
@@ -132,8 +141,20 @@ print(f"8K assets ready in {time.perf_counter() - t0:.1f}s", flush=True)
 # =============================================================================
 import json, os, pathlib, subprocess, sys, torch
 
-OUT_DIR = pathlib.Path(f"/kaggle/working/mimo_loom_{MODE}")
+OUT_DIR = pathlib.Path(f"/kaggle/working/{OUT_SUBDIR}")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+upcycle_args = []
+if UPCYCLE_FROM_KERNEL:
+  cands = sorted(pathlib.Path("/kaggle/input").rglob("latest.pt"))
+  if not cands:
+    raise FileNotFoundError(f"Could not locate mounted latest.pt under /kaggle/input for {UPCYCLE_FROM_KERNEL}")
+  print(f"Found source upcycle checkpoint: {cands[0]} ({cands[0].stat().st_size / 1e6:.1f} MB)", flush=True)
+  upcycle_args = [
+      "--upcycle-from", str(cands[0]),
+      "--upcycle-active-energy", str(UPCYCLE_ACTIVE_ENERGY),
+      "--upcycle-gate-lr-mult", str(UPCYCLE_GATE_LR_MULT),
+  ]
 
 n_gpus = max(1, torch.cuda.device_count())
 grad_accum = max(1, GLOBAL_BATCH_SEQS // (BATCH_SIZE * n_gpus))
@@ -170,6 +191,7 @@ script_args = [
     "--no-triton-m-ops",
     "--fp16-m-bmm",
     "--resume", "auto",
+    *upcycle_args,
 ]
 
 if n_gpus >= 2:
@@ -210,14 +232,40 @@ def stage_kernel(
     user: str = DEFAULT_USER,
     max_tokens: int = 1_000_000_000,
     max_hours: float = 10.5,
+    batch_size: int = 16,
+    lr: float = 1.0e-3,
+    warmup_steps: int = 300,
+    eval_every: int = 250,
+    ckpt_every: int = 2000,
+    seed: int = 42,
+    upcycle_from_kernel: str | None = None,
+    upcycle_active_energy: float = 0.95,
+    upcycle_gate_lr_mult: float = 5.0,
+    slug_override: str | None = None,
+    title_override: str | None = None,
+    out_subdir: str | None = None,
 ) -> Path:
   slug_mode = mode.replace("_", "-")
-  slug = f"yam-mimo-loom-{slug_mode}-t4x2"
-  title = f"Yam Mimo Loom {mode.replace('_', ' ').title()} T4x2"
+  slug = slug_override or f"yam-mimo-loom-{slug_mode}-t4x2"
+  title = title_override or f"Yam Mimo Loom {mode.replace('_', ' ').title()} T4x2"
   nb_name = f"{slug}.ipynb"
 
   stage_dir.mkdir(parents=True, exist_ok=True)
-  nb = build_single_arm_notebook(mode, max_tokens=max_tokens, max_hours=max_hours)
+  nb = build_single_arm_notebook(
+      mode,
+      max_tokens=max_tokens,
+      max_hours=max_hours,
+      batch_size=batch_size,
+      lr=lr,
+      warmup_steps=warmup_steps,
+      eval_every=eval_every,
+      ckpt_every=ckpt_every,
+      seed=seed,
+      upcycle_from_kernel=upcycle_from_kernel,
+      upcycle_active_energy=upcycle_active_energy,
+      upcycle_gate_lr_mult=upcycle_gate_lr_mult,
+      out_subdir=out_subdir or slug.replace("-", "_"),
+  )
   (stage_dir / nb_name).write_text(json.dumps(nb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
   meta = {
@@ -232,24 +280,51 @@ def stage_kernel(
       "enable_internet": True,
       "keywords": ["gpu"],
       "dataset_sources": [],
-      "kernel_sources": [],
+      "kernel_sources": [upcycle_from_kernel] if upcycle_from_kernel else [],
       "competition_sources": [],
       "model_sources": [],
       "machine_shape": "NvidiaTeslaT4",
   }
   (stage_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-  print(f"Staged {user}/{slug} -> {stage_dir}")
+  print(f"Staged {user}/{slug} -> {stage_dir} (kernel_sources={meta['kernel_sources']})")
   return stage_dir
 
 
 def main() -> None:
   ap = argparse.ArgumentParser()
-  ap.add_argument("--mode", choices=("baseline", "controlless_k1", "mimo_k2", "mimo_k4"), required=True)
+  ap.add_argument("--mode", choices=("baseline", "controlless_k1", "mimo_k2", "mimo_k3", "mimo_k4"), required=True)
   ap.add_argument("--stage-dir", required=True)
   ap.add_argument("--max-tokens", type=int, default=1_000_000_000)
   ap.add_argument("--max-hours", type=float, default=10.5)
+  ap.add_argument("--batch-size", type=int, default=16)
+  ap.add_argument("--lr", type=float, default=1.0e-3)
+  ap.add_argument("--warmup-steps", type=int, default=300)
+  ap.add_argument("--eval-every", type=int, default=250)
+  ap.add_argument("--ckpt-every", type=int, default=2000)
+  ap.add_argument("--seed", type=int, default=42)
+  ap.add_argument("--upcycle-from-kernel", default=None)
+  ap.add_argument("--upcycle-active-energy", type=float, default=0.95)
+  ap.add_argument("--upcycle-gate-lr-mult", type=float, default=5.0)
+  ap.add_argument("--slug", default=None)
+  ap.add_argument("--title", default=None)
   args = ap.parse_args()
-  stage_kernel(args.mode, Path(args.stage_dir), max_tokens=args.max_tokens, max_hours=args.max_hours)
+  stage_kernel(
+      args.mode,
+      Path(args.stage_dir),
+      max_tokens=args.max_tokens,
+      max_hours=args.max_hours,
+      batch_size=args.batch_size,
+      lr=args.lr,
+      warmup_steps=args.warmup_steps,
+      eval_every=args.eval_every,
+      ckpt_every=args.ckpt_every,
+      seed=args.seed,
+      upcycle_from_kernel=args.upcycle_from_kernel,
+      upcycle_active_energy=args.upcycle_active_energy,
+      upcycle_gate_lr_mult=args.upcycle_gate_lr_mult,
+      slug_override=args.slug,
+      title_override=args.title,
+  )
 
 
 if __name__ == "__main__":
