@@ -1,0 +1,36 @@
+{
+  "cfg": {
+    "mode": "baseline",
+    "vocab_size": 8192,
+    "eos_id": 256,
+    "seq_len": 1024,
+    "d_model": 384,
+    "n_layers": 12,
+    "d_ff": 1328,
+    "d_slot": 96,
+    "d_rope": 32,
+    "n_heads": 4,
+    "n_kv_heads": 1,
+    "m_slots": 8,
+    "ctrl_rank": 96,
+    "dyn_gate_init_bias": -2.0,
+    "baseline_m_norm": "per_slot",
+    "mimo_k": 1,
+    "ffn_m_writes": 4,
+    "ffn_act_cap": 8.0,
+    "rope_theta": 10000.0,
+    "tie_embeddings": true,
+    "rms_norm_eps": 1e-05,
+    "pad_v_for_sdpa": true
+  },
+  "params": {
+    "total": 30989328,
+    "non_embed": 27843600,
+    "embed": 3145728,
+    "ffn": 23972352,
+    "attn": 2544576,
+    "routing": 1326672
+  },
+  "flops_per_tok": 218966112.0,
+  "world_size": 2
+}

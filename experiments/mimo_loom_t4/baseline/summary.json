@@ -1,0 +1,16 @@
+{
+  "mode": "baseline",
+  "params_total": 30989328,
+  "d_ff": 1328,
+  "m_slots": 8,
+  "ffn_m_writes": 4,
+  "total_residual_dim": 1152,
+  "mimo_k": 1,
+  "world_size": 2,
+  "final_step": 15259,
+  "tokens_seen": 1000013824,
+  "wall_clock_s": 17578.37,
+  "last_train_loss": 2.69109,
+  "last_val_loss": 3.10724,
+  "last_mimo_cos_mean": null
+}

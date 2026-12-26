@@ -1,0 +1,16 @@
+{
+  "mode": "controlless_k1",
+  "params_total": 30979492,
+  "d_ff": 1624,
+  "m_slots": 12,
+  "ffn_m_writes": 6,
+  "total_residual_dim": 1152,
+  "mimo_k": 1,
+  "world_size": 2,
+  "final_step": 15259,
+  "tokens_seen": 1000013824,
+  "wall_clock_s": 18987.72,
+  "last_train_loss": 2.68355,
+  "last_val_loss": 3.09834,
+  "last_mimo_cos_mean": null
+}

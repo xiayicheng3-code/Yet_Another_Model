@@ -1,0 +1,50 @@
+[
+  {
+    "name": "V0_planB_default",
+    "status": "OK",
+    "bs_accum": "16x2",
+    "compile": "default",
+    "compile_s": 132.4,
+    "tok_s_1gpu": 23112.0,
+    "est_2gpu_tok_s": 43451.0,
+    "est_1b_h": 6.39,
+    "peak_vram_gb": 11.54,
+    "last_loss": 1.3199
+  },
+  {
+    "name": "V1_fused_fp32M",
+    "status": "OK",
+    "bs_accum": "16x2",
+    "compile": "default",
+    "compile_s": 101.4,
+    "tok_s_1gpu": 22129.0,
+    "est_2gpu_tok_s": 41603.0,
+    "est_1b_h": 6.68,
+    "peak_vram_gb": 10.89,
+    "last_loss": 1.3249
+  },
+  {
+    "name": "V2_fused_fp16M",
+    "status": "OK",
+    "bs_accum": "16x2",
+    "compile": "default",
+    "compile_s": 86.2,
+    "tok_s_1gpu": 22127.0,
+    "est_2gpu_tok_s": 41599.0,
+    "est_1b_h": 6.68,
+    "peak_vram_gb": 10.08,
+    "last_loss": 1.3246
+  },
+  {
+    "name": "V3_fp16M_bs32x1",
+    "status": "FAIL: CUDA out of memory. Tried to allocate 48.00 MiB. GPU 0 has a total capacity of 14.56 GiB of which 30"
+  },
+  {
+    "name": "V4_fp16M_cudagraph",
+    "status": "FAIL: Error: accessing tensor output of CUDAGraphs that has been overwritten by a subsequent run. Stack tr"
+  },
+  {
+    "name": "V5_fp32M_bs32x1",
+    "status": "FAIL: CUDA out of memory. Tried to allocate 404.00 MiB. GPU 0 has a total capacity of 14.56 GiB of which 2"
+  }
+]

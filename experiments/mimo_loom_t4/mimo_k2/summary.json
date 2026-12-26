@@ -1,0 +1,16 @@
+{
+  "mode": "mimo_k2",
+  "params_total": 31001788,
+  "d_ff": 1616,
+  "m_slots": 12,
+  "ffn_m_writes": 6,
+  "total_residual_dim": 1152,
+  "mimo_k": 2,
+  "world_size": 2,
+  "final_step": 15259,
+  "tokens_seen": 1000013824,
+  "wall_clock_s": 27623.04,
+  "last_train_loss": 2.6518,
+  "last_val_loss": 3.07716,
+  "last_mimo_cos_mean": 0.07286
+}
