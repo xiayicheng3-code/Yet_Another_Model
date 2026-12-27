@@ -138,6 +138,7 @@ Designed for a clean, single-shot **Modal for Builders** (`$1,000–$5,000` cred
 ## 6. Key References
 * **LoomFormer:** Da Xiao et al., *"Rewirable Circuits in Transformers with Loom Attention"*, [arXiv:2611.30634](https://arxiv.org/abs/2611.30634)
 * **Block Recurrent Full-Bandwidth Transformer (Block FBT):** Max Yu, Zheyang Xiong, Xi Wang, [alphaXiv:2612.block-recurrent-full-bandwidth-transformer](https://www.alphaxiv.org/abs/2612.block-recurrent-full-bandwidth-transformer) (`doi:10.83249/n61d-w517`)
+* **Attention Latent Feedback (ALF):** Xuyuan Xiong, Siyu Chen, et al., *"Attention Latent Feedback"*, [arXiv:2611.31154](https://arxiv.org/abs/2611.31154) *(per-token deeper-to-shallow depth-softmax feedback + top-layer input injection; more distinct from chunkwise/block-recurrent feedback than Block FBT)*
 * **WhiteMatter:** Wenbo Zhang, Xiang Ren, *"All-to-All Cross-Layer Connections via KV Source Mixing"*, [arXiv:2608.18486](https://arxiv.org/abs/2608.18486)
 * **Orthogonal Looped Transformer (OLT):** Zijie Yu, Teng Long, Yue Song, [arXiv:2612.24410](https://arxiv.org/abs/2612.24410)
 * **OmegaLoop:** Jingbo Zhou et al. (Baidu), *"Towards Scalable Deep Looping in Language Models"*, [arXiv:2612.35519](https://arxiv.org/abs/2612.35519)
