@@ -144,4 +144,6 @@ Designed for a clean, single-shot **Modal for Builders** (`$1,000–$5,000` cred
 * **OmegaLoop:** Jingbo Zhou et al. (Baidu), *"Towards Scalable Deep Looping in Language Models"*, [arXiv:2612.35519](https://arxiv.org/abs/2612.35519)
 * **Polyphase Looped Language Models:** Zekun Wang et al., *"Polyphase Looped Language Models"*, [arXiv:2612.39608](https://arxiv.org/abs/2612.39608)
 * **SWGDN:** Yuchen Song, Bufan Xue, Yangbin Chen, *"Improving Gated Delta Networks with Sliding-Window Attention"*, [arXiv:2611.33257](https://arxiv.org/abs/2611.33257)
+* **Deep Delta Learning (DDL):** Yifan Zhang, Yifeng Liu, Mengdi Wang, Quanquan Gu, *"Deep Delta Learning"*, [arXiv:2601.00417](https://arxiv.org/abs/2601.00417) *(depth-wise delta-rule residual updates on expanded matrix state `X_l ∈ R^{d × d_v}` via Compress–Process–Rewrite)*
+* **Gated and Higher-Rank Delta Learning (GDL / DDL-2 / GDL-2):** Steve Ta, Yifan Zhang, Shuzhen Li, Jianyi Zhang, Hossein Valavi, *"Gated and Higher-Rank Delta Learning"*, [arXiv:2612.38228](https://arxiv.org/abs/2612.38228) *(weighted-ridge carry gate `γ_l = 1 - η_l λ_l` + rank-`≤r` Gram-corrected depth updates over recent key–value windows)*
 * **Tokenizer Myths:** Rylan Schaeffer, Sanmi Koyejo, *"Tokenizer Myths and Where To Find Them"*, [arXiv:2611.04215](https://arxiv.org/abs/2611.04215)
