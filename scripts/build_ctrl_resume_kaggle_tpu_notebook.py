@@ -68,13 +68,32 @@ _REPO_B64 = __REPO_B64__
 with tarfile.open(fileobj=io.BytesIO(base64.b64decode(_REPO_B64)), mode="r:gz") as tf:
   tf.extractall(WORK_REPO)
 
-# Detect TPU device count in an isolated probe (never hold TPU lock in parent kernel!)
-probe = subprocess.run(
-    [sys.executable, "-c", "import jax; devs = jax.devices(); print(len(devs), devs[0].platform, devs[0].device_kind)"],
-    capture_output=True, text=True, check=True,
-)
-print("[tpu probe]", probe.stdout.strip(), flush=True)
-n_dev = int(probe.stdout.strip().split()[0])
+# Detect TPU device count AND whether Pallas Splash is supported by this VM's libtpu
+# (Kaggle's older Jun-2025 libtpu triggers Pallas age-check RuntimeError -> clean fallback to pure-XLA naive!)
+probe_code = '''
+import jax, jax.numpy as jnp
+devs = jax.devices()
+pallas_ok = False
+pallas_err = ""
+try:
+  from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel, splash_attention_mask
+  q = jnp.zeros((1, 128, 128), dtype=jnp.bfloat16)
+  k = jnp.zeros((128, 128), dtype=jnp.bfloat16)
+  m = splash_attention_mask.CausalMask((128, 128))
+  fn = jax.jit(splash_attention_kernel.make_splash_mqa_single_device(m))
+  _ = fn(q, k, k).block_until_ready()
+  pallas_ok = True
+except Exception as e:
+  pallas_err = f"{type(e).__name__}: {str(e).splitlines()[0][:120]}"
+print(f"{len(devs)}|{devs[0].platform}|{devs[0].device_kind}|{int(pallas_ok)}|{pallas_err}")
+'''
+probe = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=True)
+probe_line = [l for l in probe.stdout.strip().splitlines() if "|" in l][-1]
+n_dev_s, plat, dev_kind, pallas_ok_s, pallas_err = probe_line.split("|", 4)
+n_dev = int(n_dev_s)
+pallas_ok = bool(int(pallas_ok_s))
+attn_backend = "splash" if pallas_ok else "naive"
+print(f"[tpu probe] {n_dev}x {plat} ({dev_kind}) | pallas_splash={pallas_ok} ({pallas_err or 'OK'}) -> attn_backend={attn_backend}", flush=True)
 assert n_dev >= 1
 
 # Exact 128-seq (262,144 tok/step) global batch & 128-seq fixed-8K val parity!
@@ -116,6 +135,7 @@ cmd = [
     "--data-mode", "live",
     "--overtok-workers", "16",
     "--gather-workers", "16",
+    "--attn-backend", attn_backend,
     "--splash-block-size", str(splash_bs),
     "--remat", "always",
     "--batch-per-dev", str(b_per_dev),
@@ -125,6 +145,7 @@ cmd = [
     "--eval-every", "250",
     "--ckpt-every", "250",
     "--keep-last-n-ckpts", "2",
+    "--min-resume-step", "3100",
     "--max-minutes", "480",
 ]
 if not hf_tok:

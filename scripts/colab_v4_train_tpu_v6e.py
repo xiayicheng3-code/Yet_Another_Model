@@ -132,6 +132,7 @@ def build_v4_config(
     vocab_size: int | None = None,
     seq_len: int = 2048,
     chunk_size: int = 256,
+    attn_backend: str = "auto",
     splash_block_size: int = 256,
     remat_trunk_blocks: str = "always",
     remat_mamba3_subchunks: bool = False,
@@ -161,7 +162,7 @@ def build_v4_config(
         use_external_engram=use_external_engram,
         donor_embed_dim=donor_embed_dim,
         eos_token_id=eos_token_id,
-        attn_backend="auto",
+        attn_backend=attn_backend,
         splash_block_size=splash_block_size,
         remat_trunk_blocks=remat_trunk_blocks,
         remat_mamba3_subchunks=remat_mamba3_subchunks,
@@ -191,7 +192,7 @@ def build_v4_config(
         use_external_engram=use_external_engram,
         donor_embed_dim=donor_embed_dim,
         eos_token_id=eos_token_id,
-        attn_backend="auto",
+        attn_backend=attn_backend,
         splash_block_size=splash_block_size,
         remat_trunk_blocks=remat_trunk_blocks,
         remat_mamba3_subchunks=remat_mamba3_subchunks,
@@ -490,14 +491,16 @@ def _download_latest_ckpt_from_hf(
     metrics_path: Path,
     token: str | None,
 ) -> None:
-  if not token or not hf_ckpt_repo:
+  if not hf_ckpt_repo:
     return
   from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
-  api = HfApi(token=token)
+  tok = token or None
+  api = HfApi(token=tok)
   try:
     files = api.list_repo_files(repo_id=hf_ckpt_repo, repo_type="model")
-  except Exception:
+  except Exception as exc:
+    print(f"[hf-resume] Warning: failed to list {hf_ckpt_repo}: {exc}", flush=True)
     return
 
   # Restore historical metrics.jsonl if missing locally so future uploads append instead of overwriting.
@@ -505,7 +508,7 @@ def _download_latest_ckpt_from_hf(
   if (not metrics_path.is_file()) and (metrics_remote in files):
     try:
       dl_m = Path(
-          hf_hub_download(repo_id=hf_ckpt_repo, repo_type="model", filename=metrics_remote, token=token)
+          hf_hub_download(repo_id=hf_ckpt_repo, repo_type="model", filename=metrics_remote, token=tok)
       )
       metrics_path.parent.mkdir(parents=True, exist_ok=True)
       shutil.copy2(dl_m, metrics_path)
@@ -530,7 +533,7 @@ def _download_latest_ckpt_from_hf(
         repo_type="model",
         allow_patterns=[f"{run_name}/{latest}/*", f"{run_name}/{latest}/**"],
         local_dir=str(stage_dir),
-        token=token,
+        token=tok,
     )
     src = stage_dir / run_name / latest
     if src.is_dir():
@@ -612,6 +615,7 @@ def run_training(args: argparse.Namespace) -> None:
       vocab_size=eff_vocab,
       seq_len=args.seq_len,
       chunk_size=args.chunk_size,
+      attn_backend=args.attn_backend,
       splash_block_size=args.splash_block_size,
       remat_trunk_blocks=args.remat,
       remat_mamba3_subchunks=args.remat_mamba3_subchunks,
@@ -662,6 +666,11 @@ def run_training(args: argparse.Namespace) -> None:
       step, params, opt_state = restore_checkpoint(cand.path, step, params, opt_state)
       resumed = True
       print(f"[resume] Restored step={int(step)} from {cand.path}", flush=True)
+
+  if args.min_resume_step > 0 and int(step) < args.min_resume_step:
+    raise RuntimeError(
+        f"Expected resume step >= {args.min_resume_step}, got step={int(step)} (refusing to restart from scratch!)"
+    )
 
   if (not resumed) and args.warmstart_lm_head and donor_bundle is not None:
     params = apply_svd_lm_head_warmstart(params, donor_bundle, cfg)
@@ -917,6 +926,7 @@ def run_profile_breakdown(args: argparse.Namespace) -> None:
       preset=args.preset,
       seq_len=args.seq_len,
       chunk_size=args.chunk_size,
+      attn_backend=args.attn_backend,
       splash_block_size=args.splash_block_size,
       remat_trunk_blocks=args.remat,
       remat_mamba3_subchunks=args.remat_mamba3_subchunks,
@@ -1216,6 +1226,7 @@ def main() -> None:
   ap.add_argument("--work-dir", default="/content/loom_v4_runs")
   ap.add_argument("--seq-len", type=int, default=2048)
   ap.add_argument("--chunk-size", type=int, default=256)
+  ap.add_argument("--attn-backend", choices=("auto", "splash", "naive"), default="auto")
   ap.add_argument("--splash-block-size", type=int, default=256)
   ap.add_argument("--remat", choices=("auto", "always", "never", "selective"), default="always")
   ap.add_argument("--remat-mamba3-subchunks", action="store_true")
@@ -1235,6 +1246,7 @@ def main() -> None:
   ap.add_argument("--keep-last-n-ckpts", type=int, default=2)
   ap.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop + save after N minutes (0=disabled)")
   ap.add_argument("--auto-resume", action=argparse.BooleanOptionalAction, default=True)
+  ap.add_argument("--min-resume-step", type=int, default=0, help="Fail fast if restored step < N (guards against silent step-0 restarts)")
   ap.add_argument("--no-hf-upload", action="store_true")
   args = ap.parse_args()
 
