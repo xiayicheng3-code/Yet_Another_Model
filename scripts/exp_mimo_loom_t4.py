@@ -257,7 +257,7 @@ class MimoLoomConfig:
 
   # MIMO-FFN settings: per-branch MWrite width = 50% of M slots (baseline: 4x96 / 8; controlless: 6x96 / 12 -> K=2 full-rank 12/12!)
   mimo_k: int = 1
-  mimo_base_k: int = 0  # >0 when upcycling from a K=mimo_base_k checkpoint: branches [mimo_base_k..mimo_k) get zero-init scalar gates
+  mimo_base_k: int = 0  # >0 when upcycling from a K=mimo_base_k checkpoint: branches [mimo_base_k..mimo_k) use LoRA-B zero-write init (W_write_new = 0)
   ffn_m_writes: int = 6
   ffn_act_cap: float = 8.0
 
@@ -802,14 +802,6 @@ class ControlLessMimoLayer(nn.Module):
         cfg.d_model, cfg.d_ff, d_out=cfg.ffn_m_writes * ds, act_cap=cfg.ffn_act_cap, eps=cfg.rms_norm_eps
     )
     self.post_ffn_m = nn.Parameter(torch.ones(ds, dtype=torch.float32))
-    # Zero-init learnable scalar gate(s) for newly upcycled branches [mimo_base_k..mimo_k):
-    # guarantees 100% bit-exact step-0 function preservation with immediate non-zero step-1 gradient!
-    if 0 < cfg.mimo_base_k < cfg.mimo_k:
-      self.ffn_new_branch_gates: nn.Parameter | None = nn.Parameter(
-          torch.zeros(cfg.mimo_k - cfg.mimo_base_k, dtype=torch.float32)
-      )
-    else:
-      self.ffn_new_branch_gates = None
 
   def forward(
       self,
@@ -886,14 +878,7 @@ class ControlLessMimoLayer(nn.Module):
 
     # Single batched pass through shared FFN (`[B*T*K, d_model] -> [B*T*K, ffn_m_writes * d_slot]`)
     y = self.ffn(u.reshape(bsz * t_len * cfg.mimo_k, cfg.d_model))
-    if self.ffn_new_branch_gates is not None:
-      y_b = y.reshape(bsz, t_len, cfg.mimo_k, cfg.ffn_m_writes, ds)
-      with _no_autocast(y.device):
-        ones = torch.ones((cfg.mimo_base_k,), device=y.device, dtype=torch.float32)
-        scales = torch.cat([ones, self.ffn_new_branch_gates.float()], dim=0).view(1, 1, cfg.mimo_k, 1, 1)
-        y_slots = (y_b.float() * scales).to(y.dtype).reshape(bsz, t_len, cfg.mimo_k * cfg.ffn_m_writes, ds)
-    else:
-      y_slots = y.reshape(bsz, t_len, cfg.mimo_k * cfg.ffn_m_writes, ds)
+    y_slots = y.reshape(bsz, t_len, cfg.mimo_k * cfg.ffn_m_writes, ds)
     if use_tri and _triton_mwrite_depth_scaled is not None:
       m_f32 = _triton_mwrite_depth_scaled(m_f32, w_ports, y_slots, self.post_ffn_m, self.widx_ffn, cfg.rms_norm_eps)
     else:
@@ -1429,28 +1414,32 @@ def build_optimizer(
     lr: float,
     weight_decay: float,
     device: torch.device,
-    gate_lr_mult: float = 5.0,
+    port_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
   decay_params: list[nn.Parameter] = []
   no_decay_params: list[nn.Parameter] = []
-  gate_params: list[nn.Parameter] = []
+  port_decay_params: list[nn.Parameter] = []
+  port_no_decay_params: list[nn.Parameter] = []
   seen: set[int] = set()
+  boost_ports = float(port_lr_mult) != 1.0
   for name, p in model.named_parameters():
     if not p.requires_grad or id(p) in seen:
       continue
     seen.add(id(p))
-    if "ffn_new_branch_gates" in name:
-      gate_params.append(p)
-    elif p.ndim >= 2 and "static_ports" not in name and "tok_emb" not in name:
-      decay_params.append(p)
+    is_ffn_port = boost_ports and ("ffn_write_ports" in name or "ffn_read_ports" in name)
+    is_decay = p.ndim >= 2 and "static_ports" not in name and "tok_emb" not in name
+    if is_ffn_port:
+      (port_decay_params if is_decay else port_no_decay_params).append(p)
     else:
-      no_decay_params.append(p)
+      (decay_params if is_decay else no_decay_params).append(p)
   groups: list[dict[str, Any]] = [
       {"params": decay_params, "weight_decay": weight_decay, "lr_mult": 1.0},
       {"params": no_decay_params, "weight_decay": 0.0, "lr_mult": 1.0},
   ]
-  if gate_params:
-    groups.append({"params": gate_params, "weight_decay": 0.0, "lr_mult": float(gate_lr_mult)})
+  if port_decay_params:
+    groups.append({"params": port_decay_params, "weight_decay": weight_decay, "lr_mult": float(port_lr_mult)})
+  if port_no_decay_params:
+    groups.append({"params": port_no_decay_params, "weight_decay": 0.0, "lr_mult": float(port_lr_mult)})
   use_fused = device.type == "cuda"
   try:
     return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
@@ -1557,8 +1546,9 @@ def upcycle_from_checkpoint(
 
   Preserves exact `d_ff`, `d_model`, `n_layers`, `m_slots`, `ffn_m_writes` from the source checkpoint,
   expands `mimo_k` to `default_mode_k(target_mode)`, initializes new FFN read ports with exact
-  `active_energy` (default `0.95`) in the trained FFN's active manifold, QR-orthonormalizes new write ports,
-  and sets `ffn_new_branch_gates = 0.0` for 100% bit-exact step-0 function preservation!
+  `active_energy` (default `0.95`) in the trained FFN's active manifold, and zero-initializes the new
+  branch's write ports (`W_write_new = 0`, LoRA-B / ControlNet style) for 100% bit-exact step-0
+  function preservation with immediate full-rank step-1 gradient alignment (zero scalar-gate saddle point!).
   """
   ck = torch.load(src_ckpt_path, map_location="cpu", weights_only=False)
   src_cfg_dict = dict(ck["cfg"])
@@ -1617,17 +1607,11 @@ def upcycle_from_checkpoint(
       new_r_gb = torch.full((n_new_branches * n_vec,), float(dst_cfg.dyn_gate_init_bias), dtype=src_r_gb.dtype)
       dst_sd[f"{r_pref}.w_dyn_gate.bias"] = torch.cat([src_r_gb, new_r_gb], dim=0)
 
-      # FFN Write ports: fresh block-QR orthonormal rows
+      # FFN Write ports: LoRA-B zero-init (`W_write_new = 0`, static + dyn) ->
+      # bit-exact step-0 preservation AND immediate full-rank 6x12 gradient alignment on step 1!
       w_pref = f"layers.{li}.ffn_write_ports"
       src_w_static = src_sd[f"{w_pref}.static_ports"]
-      # Deterministic block-QR using our seeded generator
-      w_rows: list[torch.Tensor] = []
-      rem = n_new_w
-      while rem > 0:
-        take = min(rem, m_slots)
-        w_rows.append(_sample_orthonormal(take, m_slots, gen).to(torch.float32))
-        rem -= take
-      new_w_static = torch.cat(w_rows, dim=0)
+      new_w_static = torch.zeros((n_new_w, m_slots), dtype=torch.float32)
       dst_sd[f"{w_pref}.static_ports"] = torch.cat([src_w_static.float(), new_w_static], dim=0)
 
       src_w_up = src_sd[f"{w_pref}.w_ports_up.weight"]
@@ -1642,9 +1626,6 @@ def upcycle_from_checkpoint(
       new_w_gb = torch.full((n_new_w,), float(dst_cfg.dyn_gate_init_bias), dtype=src_w_gb.dtype)
       dst_sd[f"{w_pref}.w_dyn_gate.bias"] = torch.cat([src_w_gb, new_w_gb], dim=0)
 
-      # Zero-init scalar gate(s) for newly upcycled branches
-      dst_sd[f"layers.{li}.ffn_new_branch_gates"] = torch.zeros((n_new_branches,), dtype=torch.float32)
-
   meta = {
       "src_mode": src_cfg_dict["mode"],
       "src_k": src_k,
@@ -1656,13 +1637,21 @@ def upcycle_from_checkpoint(
   return dst_cfg, dst_sd, meta
 
 
-def collect_upcycle_gates(model: MimoLoomLM) -> list[float]:
-  out: list[float] = []
+def collect_upcycle_write_norms(model: MimoLoomLM) -> tuple[list[float], list[float]]:
+  """Return per-branch Frobenius norms of newly upcycled vs base FFN write ports across all layers."""
+  cfg = model.cfg
+  if not (0 < cfg.mimo_base_k < cfg.mimo_k):
+    return [], []
+  n_old = cfg.mimo_base_k * cfg.ffn_m_writes
+  new_norms: list[float] = []
+  base_norms: list[float] = []
   for layer in model.layers:
-    g = getattr(layer, "ffn_new_branch_gates", None)
-    if g is not None:
-      out.extend(float(x) for x in g.detach().float().cpu().tolist())
-  return out
+    ws = layer.ffn_write_ports.static_ports.detach().float()
+    for b in range(cfg.mimo_base_k):
+      base_norms.append(float(ws[b * cfg.ffn_m_writes : (b + 1) * cfg.ffn_m_writes].norm().item()))
+    for b in range(cfg.mimo_base_k, cfg.mimo_k):
+      new_norms.append(float(ws[b * cfg.ffn_m_writes : (b + 1) * cfg.ffn_m_writes].norm().item()))
+  return new_norms, base_norms
 
 
 def get_lr(step: int, max_steps: int, warmup_steps: int, base_lr: float, min_lr_ratio: float = 0.1) -> float:
@@ -1834,11 +1823,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   p.add_argument("--log-every", type=int, default=20)
   p.add_argument("--eval-every", type=int, default=250)
   p.add_argument("--eval-steps", type=int, default=32)
+  p.add_argument("--eval-tokens", type=int, default=0, help="Fixed validation token budget independent of train batch_size (0 = use eval_steps * batch_size * seq_len)")
   p.add_argument("--ckpt-every", type=int, default=1000)
   p.add_argument("--resume", default=None, help="Checkpoint path to resume from (or 'auto')")
   p.add_argument("--upcycle-from", default=None, help="Source checkpoint path to upcycle K_old -> K_new (with fresh optimizer)")
   p.add_argument("--upcycle-active-energy", type=float, default=0.95, help="Energy fraction in familiar SVD active manifold for new read ports")
-  p.add_argument("--upcycle-gate-lr-mult", type=float, default=5.0, help="LR multiplier on newly added zero-init branch gate(s)")
+  p.add_argument("--upcycle-port-lr-mult", "--upcycle-gate-lr-mult", dest="upcycle_port_lr_mult", type=float, default=3.0, help="LR multiplier on FFN read/write ports during upcycling (default 3.0x)")
   return p.parse_args(argv)
 
 
@@ -1923,7 +1913,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     eff_vocab = tok.vocab_size
     eff_eos = tok.eos_token_id
-    val_batches = build_fixed_val_batches(val_arr, args.batch_size, args.seq_len, args.eval_steps) if is_main else []
+    eff_eval_steps = (
+        max(1, (args.eval_tokens + args.batch_size * args.seq_len - 1) // (args.batch_size * args.seq_len))
+        if args.eval_tokens > 0
+        else args.eval_steps
+    )
+    val_batches = build_fixed_val_batches(val_arr, args.batch_size, args.seq_len, eff_eval_steps) if is_main else []
     loader = SingleSourceParquetStreamer(
         args.data_repo,
         tok,
@@ -2009,7 +2004,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
       print(
           f"  Upcycle    : {upcycle_meta['src_mode']} (K={upcycle_meta['src_k']}, step={upcycle_meta['src_step']:,d}, "
           f"tok={upcycle_meta['src_tokens_seen']/1e9:.3f}B) -> {cfg.mode} (K={cfg.mimo_k}, base_k={cfg.mimo_base_k}) | "
-          f"active_energy={upcycle_meta['active_energy']:.2f} | gate_lr_mult={args.upcycle_gate_lr_mult:.1f}x",
+          f"active_energy={upcycle_meta['active_energy']:.2f} | init=zero_write (LoRA-B) | port_lr_mult={args.upcycle_port_lr_mult:.1f}x",
           flush=True,
       )
     if device.type == "cuda":
@@ -2038,8 +2033,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
 
+  eff_port_lr_mult = args.upcycle_port_lr_mult if (0 < cfg.mimo_base_k < cfg.mimo_k) else 1.0
   optimizer = build_optimizer(
-      model, lr=args.lr, weight_decay=args.weight_decay, device=device, gate_lr_mult=args.upcycle_gate_lr_mult
+      model, lr=args.lr, weight_decay=args.weight_decay, device=device, port_lr_mult=eff_port_lr_mult
   )
   scaler = torch.amp.GradScaler("cuda", enabled=use_amp_fp16)
 
@@ -2230,15 +2226,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
           last_eval_step = step
           cos_mean = float(np.mean(cos_layers)) if cos_layers else None
           cos_str = f" | cos_u={cos_mean:.4f} (min={min(cos_layers):.3f}, max={max(cos_layers):.3f})" if cos_layers else ""
-          up_gates = collect_upcycle_gates(model)
-          gate_str = (
-              f" | gate_abs={float(np.mean(np.abs(up_gates))):.3f} (min={min(up_gates):+.3f}, max={max(up_gates):+.3f})"
-              if up_gates
+          w_new_norms, w_base_norms = collect_upcycle_write_norms(model)
+          wn_str = (
+              f" | w_new_norm={float(np.mean(w_new_norms)):.3f} (min={min(w_new_norms):.3f}, max={max(w_new_norms):.3f} vs base={float(np.mean(w_base_norms)):.2f})"
+              if w_new_norms
               else ""
           )
           print(
               f"  [eval @ step {step:6d} | tok {tokens_seen/1e6:7.2f}M | t={elapsed_s/60:5.1f}m] "
-              f"val_loss={val_loss:.4f}{cos_str}{gate_str}",
+              f"val_loss={val_loss:.4f}{cos_str}{wn_str}",
               flush=True,
           )
           with open(metrics_path, "a", encoding="utf-8") as fp:
@@ -2253,7 +2249,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         "val_loss": round(val_loss, 5),
                         "mimo_cos_mean": round(cos_mean, 5) if cos_mean is not None else None,
                         "mimo_cos_per_layer": [round(x, 4) for x in cos_layers] if cos_layers else None,
-                        "upcycle_gates": [round(x, 4) for x in up_gates] if up_gates else None,
+                        "upcycle_w_new_norms": [round(x, 4) for x in w_new_norms] if w_new_norms else None,
+                        "upcycle_w_base_norm_mean": round(float(np.mean(w_base_norms)), 4) if w_base_norms else None,
                     }
                 )
                 + "\n"
@@ -2312,7 +2309,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
           )
       if args.ckpt_every > 0:
         save_checkpoint(ckpt_path, model, optimizer, scaler, cfg, step, tokens_seen, final_elapsed)
-      up_gates_fin = collect_upcycle_gates(model)
+      w_new_fin, w_base_fin = collect_upcycle_write_norms(model)
       summary = {
           "mode": cfg.mode,
           "upcycle_from": upcycle_meta,
@@ -2330,8 +2327,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
           "last_train_loss": round(last_train_loss, 5),
           "last_val_loss": round(last_val_loss, 5),
           "last_mimo_cos_mean": round(float(np.mean(last_cos_layers)), 5) if last_cos_layers else None,
-          "last_upcycle_gate_abs_mean": round(float(np.mean(np.abs(up_gates_fin))), 5) if up_gates_fin else None,
-          "last_upcycle_gates": [round(x, 4) for x in up_gates_fin] if up_gates_fin else None,
+          "last_upcycle_w_new_norm_mean": round(float(np.mean(w_new_fin)), 5) if w_new_fin else None,
+          "last_upcycle_w_base_norm_mean": round(float(np.mean(w_base_fin)), 5) if w_base_fin else None,
+          "last_upcycle_w_new_norms": [round(x, 4) for x in w_new_fin] if w_new_fin else None,
       }
       (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if is_ddp:

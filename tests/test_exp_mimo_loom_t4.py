@@ -276,30 +276,33 @@ def test_upcycle_95pct_manifold_bit_exact_and_grads(tmp_path: Path, src_mode: st
   assert len(cos_dst) == dst_cfg.n_layers
 
   # 3. DDP `find_unused_parameters=False` safety: EVERY parameter has non-None finite grad at step 0,
-  # and `ffn_new_branch_gates` has non-zero grad so it immediately moves on step 1!
+  # and newly zero-initialized `ffn_write_ports.static_ports[n_old_w:]` receives full-rank non-zero grad on step 1!
   dst_model.train()
   _, loss_bwd, _ = dst_model(x, y)
   loss_bwd.backward()
-  gate_grad_max = 0.0
+  n_old_w = src_cfg.mimo_k * src_cfg.ffn_m_writes
+  w_new_grad_max = 0.0
   for name, p in dst_model.named_parameters():
     assert p.grad is not None, f"DDP unsafe: None grad on {name}"
     assert torch.isfinite(p.grad).all(), f"Non-finite grad on {name}"
-    if "ffn_new_branch_gates" in name:
-      gate_grad_max = max(gate_grad_max, float(p.grad.abs().max().item()))
-  assert gate_grad_max > 0.0, "Zero-init branch gate must have immediate non-zero gradient at step 0!"
+    if name.endswith("ffn_write_ports.static_ports"):
+      assert float(p.detach()[n_old_w:].abs().max().item()) == 0.0
+      w_new_grad_max = max(w_new_grad_max, float(p.grad[n_old_w:].abs().max().item()))
+  assert w_new_grad_max > 0.0, "LoRA-B zero-init write ports must have immediate non-zero gradient at step 0!"
 
-  # 4. End-to-end upcycled training smoke test (2 steps)
+  # 4. End-to-end upcycled training smoke test (2 steps -> verify new write ports wake up cleanly!)
   up_dir = tmp_path / f"up_{src_mode}_to_{dst_mode}"
   args_up = exp.parse_args(
       [
           "--mode", dst_mode,
           "--upcycle-from", str(src_ckpt),
           "--upcycle-active-energy", "0.95",
+          "--upcycle-port-lr-mult", "3.0",
           "--synthetic", "--tiny", "--no-compile",
-          "--max-steps", "2", "--ckpt-every", "2",
+          "--max-steps", "4", "--ckpt-every", "4",
           "--out-dir", str(up_dir),
       ]
   )
   summ = exp.run_training(args_up)
-  assert summ["final_step"] == 2
-  assert summ["last_upcycle_gate_abs_mean"] is not None and summ["last_upcycle_gate_abs_mean"] > 0.0
+  assert summ["final_step"] == 4
+  assert summ["last_upcycle_w_new_norm_mean"] is not None and summ["last_upcycle_w_new_norm_mean"] > 0.0
