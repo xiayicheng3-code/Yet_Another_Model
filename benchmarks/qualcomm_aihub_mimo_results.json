@@ -1,0 +1,4655 @@
+{
+  "devices": [
+    "Samsung Galaxy S26 Ultra",
+    "Snapdragon X2 Elite CRD",
+    "Snapdragon 8 Elite Gen 6 QRD",
+    "Snapdragon 7 Gen 4 QRD"
+  ],
+  "layers_profiled": 2,
+  "scale_to_24L": 12.0,
+  "m_list": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128
+  ],
+  "precisions": [
+    "w4a16",
+    "w4a8",
+    "w8a8",
+    "fp16"
+  ],
+  "weights_type": "incompressible_full_entropy_normal_fp16",
+  "exp_a": {
+    "Samsung Galaxy S26 Ultra": {
+      "w4a16": [
+        {
+          "m": 1,
+          "ms_24L_est": 6.096,
+          "ratio_m1": 1.0,
+          "tflops": 0.27246462992125986,
+          "eff_gbps": 68.11615748031495,
+          "inference_ms": 0.508,
+          "peak_mem_bytes": 120635392,
+          "first_load_peak_range": [
+            43347968,
+            52891632
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.737
+          },
+          "conv_us": [
+            93.0,
+            90.0,
+            94.0,
+            84.0,
+            89.0,
+            93.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104ok75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvx095/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 6.6240000000000006,
+          "ratio_m1": 1.0866141732283465,
+          "tflops": 0.5014928695652173,
+          "eff_gbps": 62.68660869565216,
+          "inference_ms": 0.552,
+          "peak_mem_bytes": 153903104,
+          "first_load_peak_range": [
+            7974912,
+            18188816
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.879
+          },
+          "conv_us": [
+            88.0,
+            93.0,
+            90.0,
+            83.0,
+            88.0,
+            91.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6yz5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kow4p/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 6.216,
+          "ratio_m1": 1.0196850393700787,
+          "tflops": 1.06881877992278,
+          "eff_gbps": 66.80117374517374,
+          "inference_ms": 0.518,
+          "peak_mem_bytes": 152010752,
+          "first_load_peak_range": [
+            43155456,
+            51987344
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.797
+          },
+          "conv_us": [
+            85.0,
+            84.0,
+            90.0,
+            84.0,
+            85.0,
+            94.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyo19p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18x7g/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 6.144,
+          "ratio_m1": 1.0078740157480315,
+          "tflops": 2.162688,
+          "eff_gbps": 67.584,
+          "inference_ms": 0.512,
+          "peak_mem_bytes": 157200384,
+          "first_load_peak_range": [
+            8155136,
+            17830880
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.887
+          },
+          "conv_us": [
+            89.0,
+            78.0,
+            165.0,
+            78.0,
+            83.0,
+            123.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qle61g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzoj6g/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 6.204000000000001,
+          "ratio_m1": 1.0177165354330708,
+          "tflops": 4.283544510638298,
+          "eff_gbps": 66.9303829787234,
+          "inference_ms": 0.517,
+          "peak_mem_bytes": 152236032,
+          "first_load_peak_range": [
+            43307008,
+            52605120
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.912
+          },
+          "conv_us": [
+            91.0,
+            83.0,
+            184.0,
+            81.0,
+            86.0,
+            141.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk08lg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjxxg/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 6.228,
+          "ratio_m1": 1.0216535433070866,
+          "tflops": 8.534075190751444,
+          "eff_gbps": 66.67246242774566,
+          "inference_ms": 0.519,
+          "peak_mem_bytes": 152481792,
+          "first_load_peak_range": [
+            43241472,
+            52749232
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.014
+          },
+          "conv_us": [
+            90.0,
+            82.0,
+            202.0,
+            82.0,
+            97.0,
+            173.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn919g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze642g/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 6.672000000000001,
+          "ratio_m1": 1.094488188976378,
+          "tflops": 15.932320230215826,
+          "eff_gbps": 62.23562589928056,
+          "inference_ms": 0.556,
+          "peak_mem_bytes": 152678400,
+          "first_load_peak_range": [
+            43282432,
+            52132048
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.397
+          },
+          "conv_us": [
+            111.0,
+            101.0,
+            309.0,
+            102.0,
+            107.0,
+            261.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn261dqg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864y45/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 7.704000000000001,
+          "ratio_m1": 1.263779527559055,
+          "tflops": 27.596168373831777,
+          "eff_gbps": 53.89876635514018,
+          "inference_ms": 0.642,
+          "peak_mem_bytes": 152887296,
+          "first_load_peak_range": [
+            7970816,
+            17420720
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.248
+          },
+          "conv_us": [
+            171.0,
+            181.0,
+            462.0,
+            165.0,
+            137.0,
+            424.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxm75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwx8p/"
+        }
+      ],
+      "w4a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 6.0,
+          "ratio_m1": 1.0,
+          "tflops": 0.27682406400000004,
+          "eff_gbps": 69.20601599999999,
+          "inference_ms": 0.5,
+          "peak_mem_bytes": 135196672,
+          "first_load_peak_range": [
+            43028480,
+            53252560
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.594
+          },
+          "conv_us": [
+            77.0,
+            78.0,
+            86.0,
+            79.0,
+            75.0,
+            83.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28koqqp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yo705/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 6.492000000000001,
+          "ratio_m1": 1.082,
+          "tflops": 0.5116895822550832,
+          "eff_gbps": 63.96119778188539,
+          "inference_ms": 0.541,
+          "peak_mem_bytes": 152207360,
+          "first_load_peak_range": [
+            43048960,
+            52302624
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.665
+          },
+          "conv_us": [
+            67.0,
+            74.0,
+            83.0,
+            76.0,
+            87.0,
+            117.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18klg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjo9l5/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 6.396000000000001,
+          "ratio_m1": 1.066,
+          "tflops": 1.0387394521575986,
+          "eff_gbps": 64.9212157598499,
+          "inference_ms": 0.533,
+          "peak_mem_bytes": 151846912,
+          "first_load_peak_range": [
+            42987520,
+            53210240
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.607
+          },
+          "conv_us": [
+            65.0,
+            68.0,
+            84.0,
+            74.0,
+            74.0,
+            91.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjdog/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2drx5/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 6.252000000000001,
+          "ratio_m1": 1.042,
+          "tflops": 2.125328706333973,
+          "eff_gbps": 66.41652207293666,
+          "inference_ms": 0.521,
+          "peak_mem_bytes": 152563712,
+          "first_load_peak_range": [
+            43016192,
+            52530912
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.607
+          },
+          "conv_us": [
+            63.0,
+            70.0,
+            83.0,
+            72.0,
+            76.0,
+            86.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzo8ng/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv362dj5/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 6.276,
+          "ratio_m1": 1.046,
+          "tflops": 4.234402508604207,
+          "eff_gbps": 66.16253919694071,
+          "inference_ms": 0.523,
+          "peak_mem_bytes": 156225536,
+          "first_load_peak_range": [
+            45080576,
+            54266768
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.71
+          },
+          "conv_us": [
+            66.0,
+            73.0,
+            164.0,
+            70.0,
+            76.0,
+            159.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze6wng/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv37xp/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 6.252000000000001,
+          "ratio_m1": 1.042,
+          "tflops": 8.501314825335893,
+          "eff_gbps": 66.41652207293666,
+          "inference_ms": 0.521,
+          "peak_mem_bytes": 152743936,
+          "first_load_peak_range": [
+            8081408,
+            17322176
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.806
+          },
+          "conv_us": [
+            72.0,
+            73.0,
+            182.0,
+            69.0,
+            78.0,
+            151.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864xo5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d6z1g/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 6.18,
+          "ratio_m1": 1.03,
+          "tflops": 17.200718539805823,
+          "eff_gbps": 67.19030679611649,
+          "inference_ms": 0.515,
+          "peak_mem_bytes": 152379392,
+          "first_load_peak_range": [
+            42917888,
+            51897184
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.753
+          },
+          "conv_us": [
+            68.0,
+            65.0,
+            167.0,
+            79.0,
+            80.0,
+            148.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwdmp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3zmkg/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 6.696000000000001,
+          "ratio_m1": 1.116,
+          "tflops": 31.750430279569894,
+          "eff_gbps": 62.01255913978494,
+          "inference_ms": 0.558,
+          "peak_mem_bytes": 152727552,
+          "first_load_peak_range": [
+            43028480,
+            52709504
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.094
+          },
+          "conv_us": [
+            82.0,
+            80.0,
+            215.0,
+            79.0,
+            84.0,
+            188.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjodn5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyl6p/"
+        }
+      ],
+      "w8a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 11.544,
+          "ratio_m1": 1.0,
+          "tflops": 0.14387945114345116,
+          "eff_gbps": 71.93972557172557,
+          "inference_ms": 0.962,
+          "peak_mem_bytes": 152788992,
+          "first_load_peak_range": [
+            77537280,
+            86708704
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.064
+          },
+          "conv_us": [
+            159.0,
+            155.0,
+            170.0,
+            155.0,
+            156.0,
+            167.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2dxk5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlozl5/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 11.964,
+          "ratio_m1": 1.0363825363825365,
+          "tflops": 0.277657035105316,
+          "eff_gbps": 69.41425877632898,
+          "inference_ms": 0.997,
+          "peak_mem_bytes": 152813568,
+          "first_load_peak_range": [
+            77656064,
+            87376896
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.114
+          },
+          "conv_us": [
+            143.0,
+            158.0,
+            168.0,
+            160.0,
+            159.0,
+            184.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv39ep/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104on25/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 11.772,
+          "ratio_m1": 1.0197505197505197,
+          "tflops": 0.5643711804281346,
+          "eff_gbps": 70.54639755351683,
+          "inference_ms": 0.981,
+          "peak_mem_bytes": 120205312,
+          "first_load_peak_range": [
+            77590528,
+            87450928
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.097
+          },
+          "conv_us": [
+            141.0,
+            156.0,
+            167.0,
+            158.0,
+            160.0,
+            169.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d6qvg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6de5/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 11.832,
+          "ratio_m1": 1.024948024948025,
+          "tflops": 1.123018515212982,
+          "eff_gbps": 70.18865720081136,
+          "inference_ms": 0.986,
+          "peak_mem_bytes": 152121344,
+          "first_load_peak_range": [
+            77545472,
+            86386592
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.09
+          },
+          "conv_us": [
+            141.0,
+            158.0,
+            167.0,
+            155.0,
+            155.0,
+            164.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3z6xg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyl3p/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 11.856,
+          "ratio_m1": 1.027027027027027,
+          "tflops": 2.241490396761134,
+          "eff_gbps": 70.04657489878542,
+          "inference_ms": 0.988,
+          "peak_mem_bytes": 154185728,
+          "first_load_peak_range": [
+            77582336,
+            88701488
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.167
+          },
+          "conv_us": [
+            150.0,
+            146.0,
+            240.0,
+            150.0,
+            151.0,
+            228.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlor85/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlozw5/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 11.783999999999999,
+          "ratio_m1": 1.020790020790021,
+          "tflops": 4.510371714867618,
+          "eff_gbps": 70.47455804480651,
+          "inference_ms": 0.982,
+          "peak_mem_bytes": 135278592,
+          "first_load_peak_range": [
+            77631488,
+            87562224
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.322
+          },
+          "conv_us": [
+            145.0,
+            163.0,
+            263.0,
+            156.0,
+            153.0,
+            233.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6kz5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104on85/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 11.7,
+          "ratio_m1": 1.0135135135135136,
+          "tflops": 9.085507741538462,
+          "eff_gbps": 70.98052923076924,
+          "inference_ms": 0.975,
+          "peak_mem_bytes": 152928256,
+          "first_load_peak_range": [
+            77643776,
+            86707168
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.276
+          },
+          "conv_us": [
+            145.0,
+            137.0,
+            269.0,
+            159.0,
+            159.0,
+            243.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyom9p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6dr5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 12.216000000000001,
+          "ratio_m1": 1.0582120582120582,
+          "tflops": 17.40347750098232,
+          "eff_gbps": 67.98233398821218,
+          "inference_ms": 1.018,
+          "peak_mem_bytes": 156868608,
+          "first_load_peak_range": [
+            77766656,
+            87330576
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.575
+          },
+          "conv_us": [
+            163.0,
+            155.0,
+            301.0,
+            155.0,
+            156.0,
+            270.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qle71g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyoevp/"
+        }
+      ],
+      "fp16": [
+        {
+          "m": 1,
+          "ms_24L_est": 22.548000000000002,
+          "ratio_m1": 1.0,
+          "tflops": 0.07366260351250666,
+          "eff_gbps": 73.66260351250665,
+          "inference_ms": 1.879,
+          "peak_mem_bytes": 152399872,
+          "first_load_peak_range": [
+            146731008,
+            155870592
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.07
+          },
+          "conv_us": [
+            328.0,
+            0.0,
+            300.0,
+            327.0,
+            0.0,
+            302.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk0qlg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qley8g/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 22.764,
+          "ratio_m1": 1.0095795635976583,
+          "tflops": 0.1459272872957301,
+          "eff_gbps": 72.96364364786504,
+          "inference_ms": 1.897,
+          "peak_mem_bytes": 152961024,
+          "first_load_peak_range": [
+            146739200,
+            156321856
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.022
+          },
+          "conv_us": [
+            302.0,
+            0.0,
+            278.0,
+            327.0,
+            0.0,
+            304.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn979g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk0l3g/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 22.68,
+          "ratio_m1": 1.0058541777541246,
+          "tflops": 0.2929355174603175,
+          "eff_gbps": 73.23387936507936,
+          "inference_ms": 1.89,
+          "peak_mem_bytes": 152403968,
+          "first_load_peak_range": [
+            146735104,
+            156193568
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.008
+          },
+          "conv_us": [
+            321.0,
+            0.0,
+            278.0,
+            326.0,
+            0.0,
+            297.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxr75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn90dg/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 22.62,
+          "ratio_m1": 1.0031931878658862,
+          "tflops": 0.5874250694960212,
+          "eff_gbps": 73.42813368700264,
+          "inference_ms": 1.885,
+          "peak_mem_bytes": 152559616,
+          "first_load_peak_range": [
+            146849792,
+            156284096
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.447
+          },
+          "conv_us": [
+            354.0,
+            0.0,
+            359.0,
+            362.0,
+            0.0,
+            376.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28ko1qp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn261zkg/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 22.644,
+          "ratio_m1": 1.0042575838211816,
+          "tflops": 1.1736049348171702,
+          "eff_gbps": 73.35030842607313,
+          "inference_ms": 1.887,
+          "peak_mem_bytes": 100003840,
+          "first_load_peak_range": [
+            146735104,
+            156533456
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.497
+          },
+          "conv_us": [
+            316.0,
+            311.0,
+            418.0,
+            321.0,
+            335.0,
+            332.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18llg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxl05/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 22.62,
+          "ratio_m1": 1.0031931878658862,
+          "tflops": 2.349700277984085,
+          "eff_gbps": 73.42813368700264,
+          "inference_ms": 1.885,
+          "peak_mem_bytes": 152727552,
+          "first_load_peak_range": [
+            146702336,
+            156617552
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.642
+          },
+          "conv_us": [
+            314.0,
+            301.0,
+            360.0,
+            314.0,
+            310.0,
+            343.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzowng/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28korrp/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 23.316000000000003,
+          "ratio_m1": 1.034060670569452,
+          "tflops": 4.55911994235718,
+          "eff_gbps": 71.23624909933092,
+          "inference_ms": 1.943,
+          "peak_mem_bytes": 156901376,
+          "first_load_peak_range": [
+            148844544,
+            157678144
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 3.566
+          },
+          "conv_us": [
+            367.0,
+            370.0,
+            320.0,
+            369.0,
+            375.0,
+            316.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjnog/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18o8g/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 25.176,
+          "ratio_m1": 1.1165513571048429,
+          "tflops": 8.444585365109628,
+          "eff_gbps": 65.97332316491897,
+          "inference_ms": 2.098,
+          "peak_mem_bytes": 153214976,
+          "first_load_peak_range": [
+            146747392,
+            155569104
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 5.294
+          },
+          "conv_us": [
+            460.0,
+            479.0,
+            513.0,
+            436.0,
+            457.0,
+            462.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864no5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzom9g/"
+        }
+      ]
+    },
+    "Snapdragon X2 Elite CRD": {
+      "w4a16": [
+        {
+          "m": 1,
+          "ms_24L_est": 3.5519999999999996,
+          "ratio_m1": 1.0,
+          "tflops": 0.4676082162162163,
+          "eff_gbps": 116.90205405405405,
+          "inference_ms": 0.296,
+          "peak_mem_bytes": 32595968,
+          "first_load_peak_range": [
+            27123712,
+            27123712
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.552
+          },
+          "conv_us": [
+            68.0,
+            66.0,
+            65.0,
+            56.0,
+            61.0,
+            65.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwjmp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjekg/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 4.0200000000000005,
+          "ratio_m1": 1.1317567567567568,
+          "tflops": 0.8263404895522388,
+          "eff_gbps": 103.29256119402984,
+          "inference_ms": 0.335,
+          "peak_mem_bytes": 32452608,
+          "first_load_peak_range": [
+            27475968,
+            27475968
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.65
+          },
+          "conv_us": [
+            69.0,
+            63.0,
+            60.0,
+            51.0,
+            57.0,
+            59.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yoky5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze62wg/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 3.7560000000000002,
+          "ratio_m1": 1.0574324324324325,
+          "tflops": 1.76884385942492,
+          "eff_gbps": 110.55274121405749,
+          "inference_ms": 0.313,
+          "peak_mem_bytes": 32391168,
+          "first_load_peak_range": [
+            27435008,
+            27435008
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.689
+          },
+          "conv_us": [
+            76.0,
+            71.0,
+            68.0,
+            60.0,
+            62.0,
+            71.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2djk5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864ln5/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 3.588,
+          "ratio_m1": 1.010135135135135,
+          "tflops": 3.703331959866221,
+          "eff_gbps": 115.7291237458194,
+          "inference_ms": 0.299,
+          "peak_mem_bytes": 32382976,
+          "first_load_peak_range": [
+            27426816,
+            27426816
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.791
+          },
+          "conv_us": [
+            71.0,
+            68.0,
+            134.0,
+            56.0,
+            57.0,
+            119.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjoyn5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwyjp/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 4.86,
+          "ratio_m1": 1.3682432432432434,
+          "tflops": 5.468129659259259,
+          "eff_gbps": 85.4395259259259,
+          "inference_ms": 0.405,
+          "peak_mem_bytes": 32792576,
+          "first_load_peak_range": [
+            27226112,
+            27226112
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.745
+          },
+          "conv_us": [
+            78.0,
+            67.0,
+            134.0,
+            53.0,
+            56.0,
+            122.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv3jep/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yo865/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 4.716,
+          "ratio_m1": 1.3277027027027029,
+          "tflops": 11.270190900763358,
+          "eff_gbps": 88.04836641221374,
+          "inference_ms": 0.393,
+          "peak_mem_bytes": 32612352,
+          "first_load_peak_range": [
+            27246592,
+            27246592
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.897
+          },
+          "conv_us": [
+            64.0,
+            60.0,
+            177.0,
+            58.0,
+            56.0,
+            177.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d6jvg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjoz35/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 4.716,
+          "ratio_m1": 1.3277027027027029,
+          "tflops": 22.540381801526717,
+          "eff_gbps": 88.04836641221374,
+          "inference_ms": 0.393,
+          "peak_mem_bytes": 32854016,
+          "first_load_peak_range": [
+            27201536,
+            27201536
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.23
+          },
+          "conv_us": [
+            103.0,
+            94.0,
+            280.0,
+            94.0,
+            91.0,
+            239.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3z1xg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2dlq5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 7.932,
+          "ratio_m1": 2.2331081081081083,
+          "tflops": 26.802935092284418,
+          "eff_gbps": 52.349482602117995,
+          "inference_ms": 0.661,
+          "peak_mem_bytes": 33402880,
+          "first_load_peak_range": [
+            27176960,
+            27176960
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.184
+          },
+          "conv_us": [
+            152.0,
+            137.0,
+            455.0,
+            140.0,
+            123.0,
+            446.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyjmp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv3622k5/"
+        }
+      ],
+      "w4a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 3.4319999999999995,
+          "ratio_m1": 1.0,
+          "tflops": 0.4839581538461539,
+          "eff_gbps": 120.98953846153847,
+          "inference_ms": 0.286,
+          "peak_mem_bytes": 32321536,
+          "first_load_peak_range": [
+            27402240,
+            27402240
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.441
+          },
+          "conv_us": [
+            46.0,
+            49.0,
+            55.0,
+            40.0,
+            53.0,
+            70.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlo685/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv33vp/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 3.936,
+          "ratio_m1": 1.146853146853147,
+          "tflops": 0.8439758048780488,
+          "eff_gbps": 105.49697560975609,
+          "inference_ms": 0.328,
+          "peak_mem_bytes": 32600064,
+          "first_load_peak_range": [
+            27086848,
+            27086848
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.47
+          },
+          "conv_us": [
+            43.0,
+            49.0,
+            56.0,
+            48.0,
+            54.0,
+            68.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104or75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d66og/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 3.8280000000000003,
+          "ratio_m1": 1.1153846153846154,
+          "tflops": 1.7355740689655172,
+          "eff_gbps": 108.47337931034482,
+          "inference_ms": 0.319,
+          "peak_mem_bytes": 32350208,
+          "first_load_peak_range": [
+            27426816,
+            27426816
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.585
+          },
+          "conv_us": [
+            62.0,
+            67.0,
+            79.0,
+            62.0,
+            75.0,
+            80.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6jz5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3zzog/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 3.588,
+          "ratio_m1": 1.0454545454545454,
+          "tflops": 3.703331959866221,
+          "eff_gbps": 115.7291237458194,
+          "inference_ms": 0.299,
+          "peak_mem_bytes": 32407552,
+          "first_load_peak_range": [
+            27430912,
+            27430912
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.462
+          },
+          "conv_us": [
+            45.0,
+            51.0,
+            59.0,
+            49.0,
+            57.0,
+            60.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qlez1g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyy3p/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 3.684,
+          "ratio_m1": 1.0734265734265735,
+          "tflops": 7.21365639087948,
+          "eff_gbps": 112.71338110749186,
+          "inference_ms": 0.307,
+          "peak_mem_bytes": 32313344,
+          "first_load_peak_range": [
+            27430912,
+            27430912
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.574
+          },
+          "conv_us": [
+            38.0,
+            39.0,
+            154.0,
+            43.0,
+            50.0,
+            131.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk0wlg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vloow5/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 3.732,
+          "ratio_m1": 1.0874125874125875,
+          "tflops": 14.24175248874598,
+          "eff_gbps": 111.26369131832796,
+          "inference_ms": 0.311,
+          "peak_mem_bytes": 32497664,
+          "first_load_peak_range": [
+            27545600,
+            27545600
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.637
+          },
+          "conv_us": [
+            50.0,
+            48.0,
+            135.0,
+            47.0,
+            51.0,
+            121.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn9j9g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104oo85/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 3.6719999999999997,
+          "ratio_m1": 1.06993006993007,
+          "tflops": 28.948921725490198,
+          "eff_gbps": 113.08172549019606,
+          "inference_ms": 0.306,
+          "peak_mem_bytes": 32866304,
+          "first_load_peak_range": [
+            27381760,
+            27381760
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.583
+          },
+          "conv_us": [
+            42.0,
+            35.0,
+            134.0,
+            44.0,
+            49.0,
+            115.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxz75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx66r5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 4.176,
+          "ratio_m1": 1.2167832167832169,
+          "tflops": 50.91017268965518,
+          "eff_gbps": 99.43393103448275,
+          "inference_ms": 0.348,
+          "peak_mem_bytes": 32944128,
+          "first_load_peak_range": [
+            27373568,
+            27373568
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.914
+          },
+          "conv_us": [
+            52.0,
+            49.0,
+            168.0,
+            50.0,
+            47.0,
+            167.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28ko2qp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyoovp/"
+        }
+      ],
+      "w8a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 6.516,
+          "ratio_m1": 1.0,
+          "tflops": 0.25490245303867404,
+          "eff_gbps": 127.45122651933698,
+          "inference_ms": 0.543,
+          "peak_mem_bytes": 32444416,
+          "first_load_peak_range": [
+            27308032,
+            27308032
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.726
+          },
+          "conv_us": [
+            106.0,
+            99.0,
+            113.0,
+            97.0,
+            95.0,
+            107.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye189lg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qlee8g/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 6.779999999999999,
+          "ratio_m1": 1.0405156537753222,
+          "tflops": 0.4899540955752213,
+          "eff_gbps": 122.48852389380531,
+          "inference_ms": 0.565,
+          "peak_mem_bytes": 32387072,
+          "first_load_peak_range": [
+            27082752,
+            27082752
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.761
+          },
+          "conv_us": [
+            86.0,
+            85.0,
+            106.0,
+            92.0,
+            97.0,
+            118.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzonng/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk003g/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 6.66,
+          "ratio_m1": 1.022099447513812,
+          "tflops": 0.9975641945945946,
+          "eff_gbps": 124.69552432432431,
+          "inference_ms": 0.555,
+          "peak_mem_bytes": 32763904,
+          "first_load_peak_range": [
+            27320320,
+            27320320
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.748
+          },
+          "conv_us": [
+            92.0,
+            94.0,
+            108.0,
+            97.0,
+            96.0,
+            115.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjlog/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn99dg/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 6.6000000000000005,
+          "ratio_m1": 1.0128913443830572,
+          "tflops": 2.01326592,
+          "eff_gbps": 125.82911999999999,
+          "inference_ms": 0.55,
+          "peak_mem_bytes": 32403456,
+          "first_load_peak_range": [
+            27336704,
+            27336704
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.73
+          },
+          "conv_us": [
+            89.0,
+            91.0,
+            112.0,
+            98.0,
+            96.0,
+            109.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze6jng/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn2611kg/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 7.38,
+          "ratio_m1": 1.1325966850828728,
+          "tflops": 3.6009634341463417,
+          "eff_gbps": 112.53010731707316,
+          "inference_ms": 0.615,
+          "peak_mem_bytes": 32485376,
+          "first_load_peak_range": [
+            27312128,
+            27312128
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.018
+          },
+          "conv_us": [
+            113.0,
+            104.0,
+            229.0,
+            104.0,
+            108.0,
+            206.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864jo5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxx05/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 6.6240000000000006,
+          "ratio_m1": 1.0165745856353592,
+          "tflops": 8.023885913043477,
+          "eff_gbps": 125.37321739130432,
+          "inference_ms": 0.552,
+          "peak_mem_bytes": 32444416,
+          "first_load_peak_range": [
+            27234304,
+            27234304
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.0
+          },
+          "conv_us": [
+            88.0,
+            101.0,
+            221.0,
+            93.0,
+            92.0,
+            184.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yo6y5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28koorp/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 6.6240000000000006,
+          "ratio_m1": 1.0165745856353592,
+          "tflops": 16.047771826086954,
+          "eff_gbps": 125.37321739130432,
+          "inference_ms": 0.552,
+          "peak_mem_bytes": 32690176,
+          "first_load_peak_range": [
+            27234304,
+            27234304
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.866
+          },
+          "conv_us": [
+            86.0,
+            83.0,
+            181.0,
+            93.0,
+            97.0,
+            171.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d69vg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye1888g/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 7.332,
+          "ratio_m1": 1.1252302025782688,
+          "tflops": 28.996301302782328,
+          "eff_gbps": 113.26680196399344,
+          "inference_ms": 0.611,
+          "peak_mem_bytes": 32985088,
+          "first_load_peak_range": [
+            27250688,
+            27250688
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.133
+          },
+          "conv_us": [
+            84.0,
+            83.0,
+            227.0,
+            80.0,
+            87.0,
+            208.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3zexg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzoo9g/"
+        }
+      ],
+      "fp16": [
+        {
+          "m": 1,
+          "ms_24L_est": 12.66,
+          "ratio_m1": 1.0,
+          "tflops": 0.13119623886255927,
+          "eff_gbps": 131.19623886255923,
+          "inference_ms": 1.055,
+          "peak_mem_bytes": 32747520,
+          "first_load_peak_range": [
+            27402240,
+            27402240
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 1.403
+          },
+          "conv_us": [
+            224.0,
+            0.0,
+            173.0,
+            217.0,
+            0.0,
+            175.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlov85/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjjkg/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 14.292000000000002,
+          "ratio_m1": 1.1289099526066353,
+          "tflops": 0.23242994458438287,
+          "eff_gbps": 116.21497229219143,
+          "inference_ms": 1.191,
+          "peak_mem_bytes": 32600064,
+          "first_load_peak_range": [
+            27172864,
+            27172864
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 1.467
+          },
+          "conv_us": [
+            218.0,
+            0.0,
+            190.0,
+            227.0,
+            0.0,
+            199.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyomp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze66wg/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 12.54,
+          "ratio_m1": 0.990521327014218,
+          "tflops": 0.5298068210526317,
+          "eff_gbps": 132.4517052631579,
+          "inference_ms": 1.045,
+          "peak_mem_bytes": 32595968,
+          "first_load_peak_range": [
+            27725824,
+            27725824
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 1.279
+          },
+          "conv_us": [
+            208.0,
+            0.0,
+            153.0,
+            201.0,
+            0.0,
+            165.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104o075/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q8644n5/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 12.648,
+          "ratio_m1": 0.9990521327014219,
+          "tflops": 1.0505657077798862,
+          "eff_gbps": 131.32071347248575,
+          "inference_ms": 1.054,
+          "peak_mem_bytes": 32636928,
+          "first_load_peak_range": [
+            27447296,
+            27447296
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 1.87
+          },
+          "conv_us": [
+            292.0,
+            0.0,
+            261.0,
+            245.0,
+            0.0,
+            251.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6wz5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwwjp/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 12.588,
+          "ratio_m1": 0.9943127962085307,
+          "tflops": 2.111146341277407,
+          "eff_gbps": 131.94664632983793,
+          "inference_ms": 1.049,
+          "peak_mem_bytes": 32747520,
+          "first_load_peak_range": [
+            27533312,
+            27533312
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 1.809
+          },
+          "conv_us": [
+            194.0,
+            223.0,
+            285.0,
+            202.0,
+            208.0,
+            229.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyoz9p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yoo65/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 13.008000000000001,
+          "ratio_m1": 1.027488151658768,
+          "tflops": 4.085964044280443,
+          "eff_gbps": 127.68637638376381,
+          "inference_ms": 1.084,
+          "peak_mem_bytes": 33071104,
+          "first_load_peak_range": [
+            27463680,
+            27463680
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 1.868
+          },
+          "conv_us": [
+            185.0,
+            182.0,
+            219.0,
+            183.0,
+            178.0,
+            223.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qleq1g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjoo35/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 14.124,
+          "ratio_m1": 1.1156398104265404,
+          "tflops": 7.526227738317757,
+          "eff_gbps": 117.59730841121494,
+          "inference_ms": 1.177,
+          "peak_mem_bytes": 33042432,
+          "first_load_peak_range": [
+            27328512,
+            27328512
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.839
+          },
+          "conv_us": [
+            232.0,
+            269.0,
+            185.0,
+            231.0,
+            232.0,
+            205.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk0vlg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2ddq5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 18.156,
+          "ratio_m1": 1.4341232227488152,
+          "tflops": 11.709676203569071,
+          "eff_gbps": 91.48184534038334,
+          "inference_ms": 1.513,
+          "peak_mem_bytes": 33542144,
+          "first_load_peak_range": [
+            27389952,
+            27389952
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 4.849
+          },
+          "conv_us": [
+            389.0,
+            466.0,
+            415.0,
+            366.0,
+            405.0,
+            391.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn9r9g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv362mk5/"
+        }
+      ]
+    },
+    "Snapdragon 8 Elite Gen 6 QRD": {
+      "w4a16": [
+        {
+          "m": 1,
+          "ms_24L_est": 5.58,
+          "ratio_m1": 1.0,
+          "tflops": 0.29766028387096777,
+          "eff_gbps": 74.41507096774193,
+          "inference_ms": 0.465,
+          "peak_mem_bytes": 122916864,
+          "first_load_peak_range": [
+            9117696,
+            16051248
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.615
+          },
+          "conv_us": [
+            94.0,
+            92.0,
+            94.0,
+            91.0,
+            94.0,
+            92.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn2612qg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv3yvp/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 6.336,
+          "ratio_m1": 1.135483870967742,
+          "tflops": 0.524288,
+          "eff_gbps": 65.53599999999999,
+          "inference_ms": 0.528,
+          "peak_mem_bytes": 123158528,
+          "first_load_peak_range": [
+            46260224,
+            53697072
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.699
+          },
+          "conv_us": [
+            94.0,
+            86.0,
+            81.0,
+            83.0,
+            85.0,
+            104.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxk75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d6xog/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 6.0,
+          "ratio_m1": 1.075268817204301,
+          "tflops": 1.1072962560000001,
+          "eff_gbps": 69.20601599999999,
+          "inference_ms": 0.5,
+          "peak_mem_bytes": 122945536,
+          "first_load_peak_range": [
+            46292992,
+            53471376
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.714
+          },
+          "conv_us": [
+            85.0,
+            84.0,
+            101.0,
+            106.0,
+            111.0,
+            96.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18elg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3zyog/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 5.699999999999999,
+          "ratio_m1": 1.021505376344086,
+          "tflops": 2.331150012631579,
+          "eff_gbps": 72.84843789473683,
+          "inference_ms": 0.475,
+          "peak_mem_bytes": 122806272,
+          "first_load_peak_range": [
+            11337728,
+            18561664
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.651
+          },
+          "conv_us": [
+            87.0,
+            82.0,
+            98.0,
+            84.0,
+            87.0,
+            102.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjoog/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyz3p/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 5.82,
+          "ratio_m1": 1.043010752688172,
+          "tflops": 4.566170127835052,
+          "eff_gbps": 71.34640824742267,
+          "inference_ms": 0.485,
+          "peak_mem_bytes": 122880000,
+          "first_load_peak_range": [
+            9027584,
+            15934272
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.649
+          },
+          "conv_us": [
+            90.0,
+            81.0,
+            95.0,
+            81.0,
+            84.0,
+            105.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q8648o5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlo2w5/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 5.843999999999999,
+          "ratio_m1": 1.047311827956989,
+          "tflops": 9.094835778234087,
+          "eff_gbps": 71.0534045174538,
+          "inference_ms": 0.487,
+          "peak_mem_bytes": 122568704,
+          "first_load_peak_range": [
+            9035776,
+            16010064
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.695
+          },
+          "conv_us": [
+            87.0,
+            91.0,
+            107.0,
+            88.0,
+            90.0,
+            89.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjo3n5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104o185/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 6.252000000000001,
+          "ratio_m1": 1.1204301075268817,
+          "tflops": 17.002629650671786,
+          "eff_gbps": 66.41652207293666,
+          "inference_ms": 0.521,
+          "peak_mem_bytes": 123551744,
+          "first_load_peak_range": [
+            44175360,
+            51344512
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.784
+          },
+          "conv_us": [
+            82.0,
+            85.0,
+            114.0,
+            81.0,
+            89.0,
+            98.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwzmp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx64r5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 6.648000000000001,
+          "ratio_m1": 1.1913978494623656,
+          "tflops": 31.979675263537906,
+          "eff_gbps": 62.460303249097464,
+          "inference_ms": 0.554,
+          "peak_mem_bytes": 124018688,
+          "first_load_peak_range": [
+            9039872,
+            16732848
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.941
+          },
+          "conv_us": [
+            85.0,
+            96.0,
+            156.0,
+            81.0,
+            105.0,
+            100.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv3mep/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyonvp/"
+        }
+      ],
+      "w4a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 5.676,
+          "ratio_m1": 1.0,
+          "tflops": 0.29262586046511635,
+          "eff_gbps": 73.15646511627907,
+          "inference_ms": 0.473,
+          "peak_mem_bytes": 122957824,
+          "first_load_peak_range": [
+            9060352,
+            16272816
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.606
+          },
+          "conv_us": [
+            103.0,
+            95.0,
+            82.0,
+            81.0,
+            77.0,
+            86.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2d0k5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qle48g/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 5.843999999999999,
+          "ratio_m1": 1.0295983086680762,
+          "tflops": 0.5684272361396304,
+          "eff_gbps": 71.0534045174538,
+          "inference_ms": 0.487,
+          "peak_mem_bytes": 140529664,
+          "first_load_peak_range": [
+            43384832,
+            54166256
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.737
+          },
+          "conv_us": [
+            84.0,
+            89.0,
+            106.0,
+            112.0,
+            88.0,
+            109.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d61vg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk0r3g/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 6.1080000000000005,
+          "ratio_m1": 1.0761099365750528,
+          "tflops": 1.087717343811395,
+          "eff_gbps": 67.98233398821218,
+          "inference_ms": 0.509,
+          "peak_mem_bytes": 122863616,
+          "first_load_peak_range": [
+            46272512,
+            53086176
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.621
+          },
+          "conv_us": [
+            77.0,
+            81.0,
+            83.0,
+            80.0,
+            75.0,
+            97.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3z9xg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn9kdg/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 5.964,
+          "ratio_m1": 1.050739957716702,
+          "tflops": 2.227960273641851,
+          "eff_gbps": 69.62375855130783,
+          "inference_ms": 0.497,
+          "peak_mem_bytes": 122810368,
+          "first_load_peak_range": [
+            44138496,
+            50903952
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.637
+          },
+          "conv_us": [
+            74.0,
+            77.0,
+            96.0,
+            91.0,
+            76.0,
+            92.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyvmp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn261qkg/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 6.048,
+          "ratio_m1": 1.06553911205074,
+          "tflops": 4.3940327619047626,
+          "eff_gbps": 68.6567619047619,
+          "inference_ms": 0.504,
+          "peak_mem_bytes": 122834944,
+          "first_load_peak_range": [
+            46350336,
+            53332016
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.675
+          },
+          "conv_us": [
+            74.0,
+            81.0,
+            128.0,
+            76.0,
+            77.0,
+            137.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlo185/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxd05/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 5.688,
+          "ratio_m1": 1.0021141649048626,
+          "tflops": 9.344272202531647,
+          "eff_gbps": 73.00212658227848,
+          "inference_ms": 0.474,
+          "peak_mem_bytes": 123043840,
+          "first_load_peak_range": [
+            46268416,
+            52896496
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.687
+          },
+          "conv_us": [
+            76.0,
+            77.0,
+            140.0,
+            76.0,
+            78.0,
+            131.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104ol75/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kodrp/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 6.48,
+          "ratio_m1": 1.1416490486257929,
+          "tflops": 16.404388977777778,
+          "eff_gbps": 64.07964444444444,
+          "inference_ms": 0.54,
+          "peak_mem_bytes": 123158528,
+          "first_load_peak_range": [
+            9064448,
+            16548880
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.797
+          },
+          "conv_us": [
+            84.0,
+            84.0,
+            128.0,
+            73.0,
+            76.0,
+            129.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyv4p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye1828g/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 6.516,
+          "ratio_m1": 1.1479915433403807,
+          "tflops": 32.62751398895028,
+          "eff_gbps": 63.72561325966849,
+          "inference_ms": 0.543,
+          "peak_mem_bytes": 123351040,
+          "first_load_peak_range": [
+            9019392,
+            15357408
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 0.923
+          },
+          "conv_us": [
+            71.0,
+            69.0,
+            157.0,
+            73.0,
+            77.0,
+            137.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlo1m5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzo99g/"
+        }
+      ],
+      "w8a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 10.788,
+          "ratio_m1": 1.0,
+          "tflops": 0.15396221579532815,
+          "eff_gbps": 76.98110789766406,
+          "inference_ms": 0.899,
+          "peak_mem_bytes": 123023360,
+          "first_load_peak_range": [
+            80924672,
+            88356848
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.069
+          },
+          "conv_us": [
+            170.0,
+            169.0,
+            165.0,
+            160.0,
+            159.0,
+            166.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104oln5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjrkg/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 11.28,
+          "ratio_m1": 1.0456062291434927,
+          "tflops": 0.294493685106383,
+          "eff_gbps": 73.62342127659574,
+          "inference_ms": 0.94,
+          "peak_mem_bytes": 122732544,
+          "first_load_peak_range": [
+            80859136,
+            87759040
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.17
+          },
+          "conv_us": [
+            180.0,
+            183.0,
+            168.0,
+            158.0,
+            157.0,
+            183.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6965/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze60wg/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 10.968,
+          "ratio_m1": 1.0166852057842046,
+          "tflops": 0.6057419343544859,
+          "eff_gbps": 75.71774179431071,
+          "inference_ms": 0.914,
+          "peak_mem_bytes": 122888192,
+          "first_load_peak_range": [
+            80867328,
+            88069856
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.125
+          },
+          "conv_us": [
+            174.0,
+            162.0,
+            166.0,
+            158.0,
+            157.0,
+            183.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyownp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q8641n5/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 11.040000000000001,
+          "ratio_m1": 1.0233592880978866,
+          "tflops": 1.2035828869565217,
+          "eff_gbps": 75.2239304347826,
+          "inference_ms": 0.92,
+          "peak_mem_bytes": 122908672,
+          "first_load_peak_range": [
+            80818176,
+            88274624
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.095
+          },
+          "conv_us": [
+            153.0,
+            167.0,
+            162.0,
+            161.0,
+            157.0,
+            168.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qleo2g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvw8jp/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 10.98,
+          "ratio_m1": 1.017797552836485,
+          "tflops": 2.420319685245902,
+          "eff_gbps": 75.63499016393442,
+          "inference_ms": 0.915,
+          "peak_mem_bytes": 122843136,
+          "first_load_peak_range": [
+            80896000,
+            88125680
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.198
+          },
+          "conv_us": [
+            202.0,
+            178.0,
+            211.0,
+            154.0,
+            156.0,
+            203.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28ko66p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yom65/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 11.100000000000001,
+          "ratio_m1": 1.028921023359288,
+          "tflops": 4.788308134054054,
+          "eff_gbps": 74.81731459459459,
+          "inference_ms": 0.925,
+          "peak_mem_bytes": 122925056,
+          "first_load_peak_range": [
+            80859136,
+            88054256
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.157
+          },
+          "conv_us": [
+            154.0,
+            160.0,
+            217.0,
+            154.0,
+            156.0,
+            209.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18w0g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjo735/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 11.676,
+          "ratio_m1": 1.082313681868743,
+          "tflops": 9.10418298869476,
+          "eff_gbps": 71.1264295991778,
+          "inference_ms": 0.973,
+          "peak_mem_bytes": 123162624,
+          "first_load_peak_range": [
+            80920576,
+            88124736
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.296
+          },
+          "conv_us": [
+            151.0,
+            152.0,
+            213.0,
+            152.0,
+            154.0,
+            254.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzo70g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2dwq5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 11.508,
+          "ratio_m1": 1.0667408231368187,
+          "tflops": 18.474181539103235,
+          "eff_gbps": 72.164771637122,
+          "inference_ms": 0.959,
+          "peak_mem_bytes": 123514880,
+          "first_load_peak_range": [
+            80908288,
+            88332000
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.411
+          },
+          "conv_us": [
+            157.0,
+            150.0,
+            239.0,
+            157.0,
+            162.0,
+            237.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjvqg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv362nk5/"
+        }
+      ],
+      "fp16": [
+        {
+          "m": 1,
+          "ms_24L_est": 20.832,
+          "ratio_m1": 1.0,
+          "tflops": 0.07973043317972352,
+          "eff_gbps": 79.7304331797235,
+          "inference_ms": 1.736,
+          "peak_mem_bytes": 122974208,
+          "first_load_peak_range": [
+            149999616,
+            157179904
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.102
+          },
+          "conv_us": [
+            338.0,
+            0.0,
+            367.0,
+            328.0,
+            0.0,
+            302.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze6mvg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv38vp/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 21.744,
+          "ratio_m1": 1.043778801843318,
+          "tflops": 0.15277266225165564,
+          "eff_gbps": 76.38633112582781,
+          "inference_ms": 1.812,
+          "peak_mem_bytes": 122175488,
+          "first_load_peak_range": [
+            149962752,
+            157176272
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.295
+          },
+          "conv_us": [
+            367.0,
+            0.0,
+            324.0,
+            358.0,
+            0.0,
+            348.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864oe5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d6nog/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 21.588,
+          "ratio_m1": 1.0362903225806452,
+          "tflops": 0.30775326737076153,
+          "eff_gbps": 76.93831684269038,
+          "inference_ms": 1.799,
+          "peak_mem_bytes": 122421248,
+          "first_load_peak_range": [
+            147771392,
+            155264784
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.2
+          },
+          "conv_us": [
+            362.0,
+            0.0,
+            295.0,
+            384.0,
+            0.0,
+            316.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2dq15/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3z0og/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 21.18,
+          "ratio_m1": 1.016705069124424,
+          "tflops": 0.6273633178470256,
+          "eff_gbps": 78.42041473087819,
+          "inference_ms": 1.765,
+          "peak_mem_bytes": 122970112,
+          "first_load_peak_range": [
+            149962752,
+            157411488
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.321
+          },
+          "conv_us": [
+            355.0,
+            0.0,
+            326.0,
+            352.0,
+            0.0,
+            387.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv362xz5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyr3p/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 21.18,
+          "ratio_m1": 1.016705069124424,
+          "tflops": 1.2547266356940512,
+          "eff_gbps": 78.42041473087819,
+          "inference_ms": 1.765,
+          "peak_mem_bytes": 122982400,
+          "first_load_peak_range": [
+            149983232,
+            157125792
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.488
+          },
+          "conv_us": [
+            316.0,
+            347.0,
+            382.0,
+            331.0,
+            402.0,
+            342.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv341p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vloqw5/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 20.892000000000003,
+          "ratio_m1": 1.0028801843317974,
+          "tflops": 2.5440465387708215,
+          "eff_gbps": 79.50145433658815,
+          "inference_ms": 1.741,
+          "peak_mem_bytes": 123219968,
+          "first_load_peak_range": [
+            149934080,
+            157681952
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 2.555
+          },
+          "conv_us": [
+            326.0,
+            297.0,
+            352.0,
+            325.0,
+            312.0,
+            404.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjo2m5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104om85/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 21.816000000000003,
+          "ratio_m1": 1.0472350230414746,
+          "tflops": 4.872590785478549,
+          "eff_gbps": 76.1342310231023,
+          "inference_ms": 1.818,
+          "peak_mem_bytes": 122880000,
+          "first_load_peak_range": [
+            149925888,
+            157112096
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 3.078
+          },
+          "conv_us": [
+            348.0,
+            305.0,
+            318.0,
+            349.0,
+            328.0,
+            318.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d638g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6mr5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 21.348,
+          "ratio_m1": 1.0247695852534562,
+          "tflops": 9.958819615514335,
+          "eff_gbps": 77.80327824620574,
+          "inference_ms": 1.779,
+          "peak_mem_bytes": 124002304,
+          "first_load_peak_range": [
+            149983232,
+            157393120
+          ],
+          "compute_unit_ops": {
+            "NPU": 18
+          },
+          "compute_unit_ms": {
+            "NPU": 4.058
+          },
+          "conv_us": [
+            348.0,
+            383.0,
+            374.0,
+            341.0,
+            389.0,
+            387.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeyn4p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyo8vp/"
+        }
+      ]
+    },
+    "Snapdragon 7 Gen 4 QRD": {
+      "w4a16": [
+        {
+          "m": 1,
+          "ms_24L_est": 13.379999999999999,
+          "ratio_m1": 1.0,
+          "tflops": 0.12413635156950675,
+          "eff_gbps": 31.034087892376682,
+          "inference_ms": 1.115,
+          "peak_mem_bytes": 158449664,
+          "first_load_peak_range": [
+            44462080,
+            51891680
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.27
+          },
+          "conv_us": [
+            250.0,
+            117.0,
+            177.0,
+            260.0,
+            100.0,
+            173.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6l65/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qle28g/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 13.847999999999999,
+          "ratio_m1": 1.0349775784753363,
+          "tflops": 0.2398822045060659,
+          "eff_gbps": 29.985275563258234,
+          "inference_ms": 1.154,
+          "peak_mem_bytes": 158203904,
+          "first_load_peak_range": [
+            39915520,
+            47073648
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.667
+          },
+          "conv_us": [
+            253.0,
+            141.0,
+            176.0,
+            174.0,
+            184.0,
+            224.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zyo3np/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk0z3g/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 13.511999999999999,
+          "ratio_m1": 1.0098654708520178,
+          "tflops": 0.4916946074600356,
+          "eff_gbps": 30.730912966252223,
+          "inference_ms": 1.126,
+          "peak_mem_bytes": 158224384,
+          "first_load_peak_range": [
+            44392448,
+            51568976
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.66
+          },
+          "conv_us": [
+            210.0,
+            163.0,
+            186.0,
+            198.0,
+            202.0,
+            228.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vloem5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn9ldg/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 13.452,
+          "ratio_m1": 1.0053811659192826,
+          "tflops": 0.9877754290811775,
+          "eff_gbps": 30.867982158786795,
+          "inference_ms": 1.121,
+          "peak_mem_bytes": 158601216,
+          "first_load_peak_range": [
+            9183232,
+            16345360
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.656
+          },
+          "conv_us": [
+            195.0,
+            195.0,
+            250.0,
+            213.0,
+            213.0,
+            231.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4qle02g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn261wkg/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 13.668,
+          "ratio_m1": 1.02152466367713,
+          "tflops": 1.9443305636523267,
+          "eff_gbps": 30.3801650570676,
+          "inference_ms": 1.139,
+          "peak_mem_bytes": 158715904,
+          "first_load_peak_range": [
+            44597248,
+            52065088
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.691
+          },
+          "conv_us": [
+            194.0,
+            195.0,
+            270.0,
+            212.0,
+            221.0,
+            269.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvk028g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvx705/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 13.788,
+          "ratio_m1": 1.030493273542601,
+          "tflops": 3.8548172532637075,
+          "eff_gbps": 30.115759791122713,
+          "inference_ms": 1.149,
+          "peak_mem_bytes": 158498816,
+          "first_load_peak_range": [
+            44539904,
+            51755200
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.817
+          },
+          "conv_us": [
+            173.0,
+            169.0,
+            341.0,
+            178.0,
+            179.0,
+            297.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrn9y7g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kozrp/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 14.544,
+          "ratio_m1": 1.0869955156950672,
+          "tflops": 7.308886178217822,
+          "eff_gbps": 28.550336633663367,
+          "inference_ms": 1.212,
+          "peak_mem_bytes": 158363648,
+          "first_load_peak_range": [
+            44429312,
+            51632336
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.21
+          },
+          "conv_us": [
+            225.0,
+            153.0,
+            504.0,
+            199.0,
+            164.0,
+            429.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn2618jg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye18y8g/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 22.572,
+          "ratio_m1": 1.6869955156950673,
+          "tflops": 9.418787929824562,
+          "eff_gbps": 18.396070175438595,
+          "inference_ms": 1.881,
+          "peak_mem_bytes": 158564352,
+          "first_load_peak_range": [
+            44523520,
+            51991104
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 3.673
+          },
+          "conv_us": [
+            278.0,
+            267.0,
+            825.0,
+            273.0,
+            270.0,
+            806.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvxjk5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzox9g/"
+        }
+      ],
+      "w4a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 13.091999999999999,
+          "ratio_m1": 1.0,
+          "tflops": 0.12686712373968836,
+          "eff_gbps": 31.716780934922088,
+          "inference_ms": 1.091,
+          "peak_mem_bytes": 158355456,
+          "first_load_peak_range": [
+            44167168,
+            51116032
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.148
+          },
+          "conv_us": [
+            173.0,
+            172.0,
+            174.0,
+            169.0,
+            172.0,
+            173.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kon6p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqjkkg/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 13.631999999999998,
+          "ratio_m1": 1.0412465627864345,
+          "tflops": 0.2436831549295775,
+          "eff_gbps": 30.460394366197185,
+          "inference_ms": 1.136,
+          "peak_mem_bytes": 158130176,
+          "first_load_peak_range": [
+            44204032,
+            51157488
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.419
+          },
+          "conv_us": [
+            192.0,
+            202.0,
+            191.0,
+            183.0,
+            184.0,
+            197.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze0xvg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze6kwg/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 13.416,
+          "ratio_m1": 1.024747937671861,
+          "tflops": 0.49521299463327373,
+          "eff_gbps": 30.950812164579602,
+          "inference_ms": 1.118,
+          "peak_mem_bytes": 158433280,
+          "first_load_peak_range": [
+            44138496,
+            51614944
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.377
+          },
+          "conv_us": [
+            187.0,
+            196.0,
+            185.0,
+            175.0,
+            180.0,
+            198.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnv8m2p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q864dn5/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 13.368000000000002,
+          "ratio_m1": 1.0210815765352887,
+          "tflops": 0.9939822764811489,
+          "eff_gbps": 31.0619461400359,
+          "inference_ms": 1.114,
+          "peak_mem_bytes": 158302208,
+          "first_load_peak_range": [
+            44208128,
+            51419008
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.375
+          },
+          "conv_us": [
+            141.0,
+            162.0,
+            185.0,
+            180.0,
+            185.0,
+            198.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j566ym4n5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvwqjp/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 13.344000000000001,
+          "ratio_m1": 1.019248395967003,
+          "tflops": 1.9915400287769782,
+          "eff_gbps": 31.11781294964028,
+          "inference_ms": 1.112,
+          "peak_mem_bytes": 158121984,
+          "first_load_peak_range": [
+            44122112,
+            51337184
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.497
+          },
+          "conv_us": [
+            195.0,
+            159.0,
+            290.0,
+            174.0,
+            178.0,
+            270.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kj70m5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566yo065/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 13.356,
+          "ratio_m1": 1.0201649862511457,
+          "tflops": 3.979501369272237,
+          "eff_gbps": 31.08985444743935,
+          "inference_ms": 1.113,
+          "peak_mem_bytes": 158461952,
+          "first_load_peak_range": [
+            44220416,
+            51416640
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.469
+          },
+          "conv_us": [
+            156.0,
+            174.0,
+            261.0,
+            173.0,
+            175.0,
+            253.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2w615/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjor35/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 14.015999999999998,
+          "ratio_m1": 1.07057745187901,
+          "tflops": 7.58422093150685,
+          "eff_gbps": 29.625863013698627,
+          "inference_ms": 1.168,
+          "peak_mem_bytes": 158289920,
+          "first_load_peak_range": [
+            44335104,
+            51818288
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.631
+          },
+          "conv_us": [
+            166.0,
+            184.0,
+            261.0,
+            178.0,
+            179.0,
+            237.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxvyn1p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2d9q5/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 14.388000000000002,
+          "ratio_m1": 1.0989917506874427,
+          "tflops": 14.776263633027524,
+          "eff_gbps": 28.85988990825688,
+          "inference_ms": 1.199,
+          "peak_mem_bytes": 158642176,
+          "first_load_peak_range": [
+            44236800,
+            51442688
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 1.982
+          },
+          "conv_us": [
+            235.0,
+            111.0,
+            371.0,
+            253.0,
+            76.0,
+            341.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9dxm8g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv362yk5/"
+        }
+      ],
+      "w8a8": [
+        {
+          "m": 1,
+          "ms_24L_est": 25.5,
+          "ratio_m1": 1.0,
+          "tflops": 0.06513507388235294,
+          "eff_gbps": 32.56753694117646,
+          "inference_ms": 2.125,
+          "peak_mem_bytes": 158224384,
+          "first_load_peak_range": [
+            78749696,
+            85956304
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.436
+          },
+          "conv_us": [
+            395.0,
+            371.0,
+            377.0,
+            366.0,
+            374.0,
+            442.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp1041zn5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv36vp/"
+        },
+        {
+          "m": 2,
+          "ms_24L_est": 26.016000000000002,
+          "ratio_m1": 1.0202352941176471,
+          "tflops": 0.12768637638376384,
+          "eff_gbps": 31.921594095940954,
+          "inference_ms": 2.168,
+          "peak_mem_bytes": 158367744,
+          "first_load_peak_range": [
+            78471168,
+            85421408
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.552
+          },
+          "conv_us": [
+            367.0,
+            362.0,
+            375.0,
+            426.0,
+            403.0,
+            392.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zynrnp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9d60og/"
+        },
+        {
+          "m": 4,
+          "ms_24L_est": 25.848,
+          "ratio_m1": 1.0136470588235293,
+          "tflops": 0.25703255710306405,
+          "eff_gbps": 32.129069637883006,
+          "inference_ms": 2.154,
+          "peak_mem_bytes": 158322688,
+          "first_load_peak_range": [
+            78729216,
+            86194608
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.539
+          },
+          "conv_us": [
+            444.0,
+            432.0,
+            357.0,
+            340.0,
+            348.0,
+            375.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4ql4r2g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3zqog/"
+        },
+        {
+          "m": 8,
+          "ms_24L_est": 25.836,
+          "ratio_m1": 1.0131764705882353,
+          "tflops": 0.514303881096145,
+          "eff_gbps": 32.143992568509056,
+          "inference_ms": 2.153,
+          "peak_mem_bytes": 158367744,
+          "first_load_peak_range": [
+            78716928,
+            86194464
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.396
+          },
+          "conv_us": [
+            367.0,
+            359.0,
+            364.0,
+            360.0,
+            367.0,
+            378.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvkro8g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woey03p/"
+        },
+        {
+          "m": 16,
+          "ms_24L_est": 25.752,
+          "ratio_m1": 1.0098823529411765,
+          "tflops": 1.0319629599254427,
+          "eff_gbps": 32.24884249767008,
+          "inference_ms": 2.146,
+          "peak_mem_bytes": 158437376,
+          "first_load_peak_range": [
+            78794752,
+            85749232
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.517
+          },
+          "conv_us": [
+            393.0,
+            366.0,
+            441.0,
+            339.0,
+            344.0,
+            422.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn26qvjg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlo7w5/"
+        },
+        {
+          "m": 32,
+          "ms_24L_est": 25.740000000000002,
+          "ratio_m1": 1.0094117647058825,
+          "tflops": 2.064888123076923,
+          "eff_gbps": 32.263876923076914,
+          "inference_ms": 2.145,
+          "peak_mem_bytes": 158552064,
+          "first_load_peak_range": [
+            78753792,
+            85693296
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.584
+          },
+          "conv_us": [
+            382.0,
+            356.0,
+            437.0,
+            337.0,
+            364.0,
+            441.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrnkx7g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx6yr5/"
+        },
+        {
+          "m": 64,
+          "ms_24L_est": 26.496000000000002,
+          "ratio_m1": 1.0390588235294118,
+          "tflops": 4.011942956521739,
+          "eff_gbps": 31.34330434782608,
+          "inference_ms": 2.208,
+          "peak_mem_bytes": 158539776,
+          "first_load_peak_range": [
+            78905344,
+            86369984
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.78
+          },
+          "conv_us": [
+            346.0,
+            361.0,
+            470.0,
+            361.0,
+            343.0,
+            406.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvd3k5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woey0mp/"
+        },
+        {
+          "m": 128,
+          "ms_24L_est": 26.748,
+          "ratio_m1": 1.0489411764705883,
+          "tflops": 7.948290756393002,
+          "eff_gbps": 31.048010767160157,
+          "inference_ms": 2.229,
+          "peak_mem_bytes": 158494720,
+          "first_load_peak_range": [
+            78802944,
+            86005280
+          ],
+          "compute_unit_ops": {
+            "NPU": 20
+          },
+          "compute_unit_ms": {
+            "NPU": 2.996
+          },
+          "conv_us": [
+            371.0,
+            357.0,
+            521.0,
+            341.0,
+            343.0,
+            479.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kdy6p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlo785/"
+        }
+      ]
+    }
+  },
+  "exp_b": {
+    "Samsung Galaxy S26 Ultra": {
+      "w4a16": [
+        {
+          "v": 1,
+          "k": 1,
+          "m": 1,
+          "ffn1L_est_ms": 0.254,
+          "m_route_est_ms": 0.03199999999999997,
+          "inference_ms": 0.286,
+          "peak_mem_bytes": 152010752,
+          "first_load_peak_range": [
+            8060928,
+            19035696
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.629
+          },
+          "conv_us": [
+            64.0,
+            68.0,
+            95.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vl2em5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqroog/"
+        },
+        {
+          "v": 1,
+          "k": 2,
+          "m": 2,
+          "ffn1L_est_ms": 0.276,
+          "m_route_est_ms": 0.01599999999999996,
+          "inference_ms": 0.292,
+          "peak_mem_bytes": 152817664,
+          "first_load_peak_range": [
+            7974912,
+            17958208
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.559
+          },
+          "conv_us": [
+            90.0,
+            109.0,
+            86.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx4lz5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze0zng/"
+        },
+        {
+          "v": 1,
+          "k": 4,
+          "m": 4,
+          "ffn1L_est_ms": 0.259,
+          "m_route_est_ms": 0.02999999999999997,
+          "inference_ms": 0.289,
+          "peak_mem_bytes": 152711168,
+          "first_load_peak_range": [
+            25833472,
+            34725952
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.55
+          },
+          "conv_us": [
+            104.0,
+            109.0,
+            84.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp1041xn5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q8618o5/"
+        },
+        {
+          "v": 4,
+          "k": 1,
+          "m": 4,
+          "ffn1L_est_ms": 0.259,
+          "m_route_est_ms": 0.03899999999999998,
+          "inference_ms": 0.298,
+          "peak_mem_bytes": 152702976,
+          "first_load_peak_range": [
+            7884800,
+            17239936
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.725
+          },
+          "conv_us": [
+            91.0,
+            110.0,
+            85.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woezn4p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnv8zmp/"
+        },
+        {
+          "v": 4,
+          "k": 2,
+          "m": 8,
+          "ffn1L_est_ms": 0.256,
+          "m_route_est_ms": 0.04899999999999999,
+          "inference_ms": 0.305,
+          "peak_mem_bytes": 152776704,
+          "first_load_peak_range": [
+            7938048,
+            17261472
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.824
+          },
+          "conv_us": [
+            93.0,
+            112.0,
+            101.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx4l65/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566ymjy5/"
+        },
+        {
+          "v": 4,
+          "k": 4,
+          "m": 16,
+          "ffn1L_est_ms": 0.2585,
+          "m_route_est_ms": 0.044499999999999984,
+          "inference_ms": 0.303,
+          "peak_mem_bytes": 120389632,
+          "first_load_peak_range": [
+            8019968,
+            17247840
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.942
+          },
+          "conv_us": [
+            127.0,
+            139.0,
+            72.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvdjk5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kj73n5/"
+        },
+        {
+          "v": 8,
+          "k": 1,
+          "m": 8,
+          "ffn1L_est_ms": 0.256,
+          "m_route_est_ms": 0.061,
+          "inference_ms": 0.317,
+          "peak_mem_bytes": 154882048,
+          "first_load_peak_range": [
+            10194944,
+            19517840
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.942
+          },
+          "conv_us": [
+            134.0,
+            114.0,
+            105.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kdn6p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2w0k5/"
+        },
+        {
+          "v": 8,
+          "k": 2,
+          "m": 16,
+          "ffn1L_est_ms": 0.2585,
+          "m_route_est_ms": 0.0615,
+          "inference_ms": 0.32,
+          "peak_mem_bytes": 152547328,
+          "first_load_peak_range": [
+            8081408,
+            16959104
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 1.18
+          },
+          "conv_us": [
+            113.0,
+            141.0,
+            76.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrnky7g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv36mor5/"
+        },
+        {
+          "v": 8,
+          "k": 4,
+          "m": 32,
+          "ffn1L_est_ms": 0.2595,
+          "m_route_est_ms": 0.1225,
+          "inference_ms": 0.382,
+          "peak_mem_bytes": 135671808,
+          "first_load_peak_range": [
+            7999488,
+            17438176
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 1.451
+          },
+          "conv_us": [
+            201.0,
+            215.0,
+            64.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn26q8jg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxvymep/"
+        }
+      ],
+      "w8a8": [
+        {
+          "v": 1,
+          "k": 1,
+          "m": 1,
+          "ffn1L_est_ms": 0.481,
+          "m_route_est_ms": 0.04500000000000004,
+          "inference_ms": 0.526,
+          "peak_mem_bytes": 152408064,
+          "first_load_peak_range": [
+            42868736,
+            52211312
+          ],
+          "compute_unit_ops": {
+            "NPU": 46
+          },
+          "compute_unit_ms": {
+            "NPU": 0.887
+          },
+          "conv_us": [
+            127.0,
+            138.0,
+            169.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yzx00g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9dx1vg/"
+        },
+        {
+          "v": 1,
+          "k": 2,
+          "m": 2,
+          "ffn1L_est_ms": 0.4985,
+          "m_route_est_ms": 0.018500000000000016,
+          "inference_ms": 0.517,
+          "peak_mem_bytes": 152129536,
+          "first_load_peak_range": [
+            7892992,
+            16862816
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.699
+          },
+          "conv_us": [
+            139.0,
+            173.0,
+            162.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9dnm8g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3y9xg/"
+        },
+        {
+          "v": 1,
+          "k": 4,
+          "m": 4,
+          "ffn1L_est_ms": 0.4905,
+          "m_route_est_ms": 0.03350000000000003,
+          "inference_ms": 0.524,
+          "peak_mem_bytes": 152129536,
+          "first_load_peak_range": [
+            7970816,
+            16799872
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.748
+          },
+          "conv_us": [
+            131.0,
+            172.0,
+            163.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze30d4g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woezvmp/"
+        },
+        {
+          "v": 4,
+          "k": 1,
+          "m": 4,
+          "ffn1L_est_ms": 0.4905,
+          "m_route_est_ms": 0.05450000000000005,
+          "inference_ms": 0.545,
+          "peak_mem_bytes": 135626752,
+          "first_load_peak_range": [
+            42921984,
+            52099760
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.831
+          },
+          "conv_us": [
+            124.0,
+            181.0,
+            166.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woer64p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vl2185/"
+        },
+        {
+          "v": 4,
+          "k": 2,
+          "m": 8,
+          "ffn1L_est_ms": 0.493,
+          "m_route_est_ms": 0.052000000000000046,
+          "inference_ms": 0.545,
+          "peak_mem_bytes": 152256512,
+          "first_load_peak_range": [
+            43008000,
+            52050384
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.859
+          },
+          "conv_us": [
+            125.0,
+            176.0,
+            164.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqkyqg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp1041l75/"
+        },
+        {
+          "v": 4,
+          "k": 4,
+          "m": 16,
+          "ffn1L_est_ms": 0.494,
+          "m_route_est_ms": 0.06700000000000006,
+          "inference_ms": 0.561,
+          "peak_mem_bytes": 153935872,
+          "first_load_peak_range": [
+            8073216,
+            18969168
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.98
+          },
+          "conv_us": [
+            163.0,
+            201.0,
+            170.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkzekxvg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwx49z5/"
+        },
+        {
+          "v": 8,
+          "k": 1,
+          "m": 8,
+          "ffn1L_est_ms": 0.493,
+          "m_route_est_ms": 0.04500000000000004,
+          "inference_ms": 0.538,
+          "peak_mem_bytes": 120389632,
+          "first_load_peak_range": [
+            42893312,
+            52754208
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.948
+          },
+          "conv_us": [
+            115.0,
+            185.0,
+            168.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vlqnm5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zynw9p/"
+        },
+        {
+          "v": 8,
+          "k": 2,
+          "m": 16,
+          "ffn1L_est_ms": 0.494,
+          "m_route_est_ms": 0.04500000000000004,
+          "inference_ms": 0.539,
+          "peak_mem_bytes": 156262400,
+          "first_load_peak_range": [
+            10006528,
+            19512688
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 1.059
+          },
+          "conv_us": [
+            168.0,
+            191.0,
+            170.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104mzn5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4ql4o1g/"
+        },
+        {
+          "v": 8,
+          "k": 4,
+          "m": 32,
+          "ffn1L_est_ms": 0.491,
+          "m_route_est_ms": 0.06700000000000006,
+          "inference_ms": 0.558,
+          "peak_mem_bytes": 152817664,
+          "first_load_peak_range": [
+            7979008,
+            17957888
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 1.388
+          },
+          "conv_us": [
+            205.0,
+            256.0,
+            156.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgdwxm165/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvkrjlg/"
+        }
+      ]
+    },
+    "Snapdragon X2 Elite CRD": {
+      "w4a16": [
+        {
+          "v": 1,
+          "k": 1,
+          "m": 1,
+          "ffn1L_est_ms": 0.148,
+          "m_route_est_ms": 0.04300000000000001,
+          "inference_ms": 0.191,
+          "peak_mem_bytes": 32317440,
+          "first_load_peak_range": [
+            27066368,
+            27066368
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.616
+          },
+          "conv_us": [
+            72.0,
+            71.0,
+            77.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j57zy8rnp/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5mrnk29g/"
+        },
+        {
+          "v": 1,
+          "k": 2,
+          "m": 2,
+          "ffn1L_est_ms": 0.1675,
+          "m_route_est_ms": 0.012499999999999983,
+          "inference_ms": 0.18,
+          "peak_mem_bytes": 32346112,
+          "first_load_peak_range": [
+            27426816,
+            27426816
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.515
+          },
+          "conv_us": [
+            84.0,
+            85.0,
+            56.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp4ql2r2g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn26qyqg/"
+        },
+        {
+          "v": 1,
+          "k": 4,
+          "m": 4,
+          "ffn1L_est_ms": 0.1565,
+          "m_route_est_ms": 0.023499999999999993,
+          "inference_ms": 0.18,
+          "peak_mem_bytes": 32292864,
+          "first_load_peak_range": [
+            27185152,
+            27185152
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.499
+          },
+          "conv_us": [
+            89.0,
+            84.0,
+            49.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkv73k5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jprkvdq75/"
+        },
+        {
+          "v": 4,
+          "k": 1,
+          "m": 4,
+          "ffn1L_est_ms": 0.1565,
+          "m_route_est_ms": 0.036500000000000005,
+          "inference_ms": 0.193,
+          "peak_mem_bytes": 32251904,
+          "first_load_peak_range": [
+            27443200,
+            27443200
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.697
+          },
+          "conv_us": [
+            90.0,
+            85.0,
+            64.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpxvkzo8g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kd6qp/"
+        },
+        {
+          "v": 4,
+          "k": 2,
+          "m": 8,
+          "ffn1L_est_ms": 0.1495,
+          "m_route_est_ms": 0.0925,
+          "inference_ms": 0.242,
+          "peak_mem_bytes": 32493568,
+          "first_load_peak_range": [
+            27320320,
+            27320320
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.713
+          },
+          "conv_us": [
+            72.0,
+            78.0,
+            79.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgn26wvjg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye12wlg/"
+        },
+        {
+          "v": 4,
+          "k": 4,
+          "m": 16,
+          "ffn1L_est_ms": 0.2025,
+          "m_route_est_ms": 0.024499999999999994,
+          "inference_ms": 0.227,
+          "peak_mem_bytes": 32514048,
+          "first_load_peak_range": [
+            27250688,
+            27250688
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.888
+          },
+          "conv_us": [
+            137.0,
+            123.0,
+            48.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp28kzy6p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp0yz9qng/"
+        },
+        {
+          "v": 8,
+          "k": 1,
+          "m": 8,
+          "ffn1L_est_ms": 0.1495,
+          "m_route_est_ms": 0.0605,
+          "inference_ms": 0.21,
+          "peak_mem_bytes": 32485376,
+          "first_load_peak_range": [
+            27381760,
+            27381760
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 0.874
+          },
+          "conv_us": [
+            93.0,
+            79.0,
+            83.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpye1y30g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp8oqr9og/"
+        },
+        {
+          "v": 8,
+          "k": 2,
+          "m": 16,
+          "ffn1L_est_ms": 0.2025,
+          "m_route_est_ms": 0.04149999999999998,
+          "inference_ms": 0.244,
+          "peak_mem_bytes": 32595968,
+          "first_load_peak_range": [
+            27357184,
+            27357184
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 1.081
+          },
+          "conv_us": [
+            134.0,
+            129.0,
+            46.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkzekevg/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgkze0nng/"
+        },
+        {
+          "v": 8,
+          "k": 4,
+          "m": 32,
+          "ffn1L_est_ms": 0.1965,
+          "m_route_est_ms": 0.1745,
+          "inference_ms": 0.371,
+          "peak_mem_bytes": 32870400,
+          "first_load_peak_range": [
+            27226112,
+            27226112
+          ],
+          "compute_unit_ops": {
+            "NPU": 48
+          },
+          "compute_unit_ms": {
+            "NPU": 1.544
+          },
+          "conv_us": [
+            213.0,
+            219.0,
+            64.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnvqv2p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q861ko5/"
+        }
+      ],
+      "w8a8": [
+        {
+          "v": 1,
+          "k": 1,
+          "m": 1,
+          "ffn1L_est_ms": 0.2715,
+          "m_route_est_ms": 0.0685,
+          "inference_ms": 0.34,
+          "peak_mem_bytes": 32374784,
+          "first_load_peak_range": [
+            27455488,
+            27455488
+          ],
+          "compute_unit_ops": {
+            "NPU": 46
+          },
+          "compute_unit_ms": {
+            "NPU": 0.819
+          },
+          "conv_us": [
+            90.0,
+            100.0,
+            142.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j566y0yn5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jglnv8rmp/"
+        },
+        {
+          "v": 1,
+          "k": 2,
+          "m": 2,
+          "ffn1L_est_ms": 0.2825,
+          "m_route_est_ms": 0.013500000000000012,
+          "inference_ms": 0.296,
+          "peak_mem_bytes": 32768000,
+          "first_load_peak_range": [
+            27676672,
+            27676672
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.532
+          },
+          "conv_us": [
+            88.0,
+            112.0,
+            108.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kjrjm5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j566ymly5/"
+        },
+        {
+          "v": 1,
+          "k": 4,
+          "m": 4,
+          "ffn1L_est_ms": 0.2775,
+          "m_route_est_ms": 0.01849999999999996,
+          "inference_ms": 0.296,
+          "peak_mem_bytes": 32284672,
+          "first_load_peak_range": [
+            27455488,
+            27455488
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.594
+          },
+          "conv_us": [
+            79.0,
+            111.0,
+            105.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5q86d6e5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jp3kj72n5/"
+        },
+        {
+          "v": 4,
+          "k": 1,
+          "m": 4,
+          "ffn1L_est_ms": 0.2775,
+          "m_route_est_ms": 0.07149999999999995,
+          "inference_ms": 0.349,
+          "peak_mem_bytes": 32325632,
+          "first_load_peak_range": [
+            27480064,
+            27480064
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.85
+          },
+          "conv_us": [
+            107.0,
+            172.0,
+            169.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxv8v1p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgoy2wqk5/"
+        },
+        {
+          "v": 4,
+          "k": 2,
+          "m": 8,
+          "ffn1L_est_ms": 0.275,
+          "m_route_est_ms": 0.062,
+          "inference_ms": 0.337,
+          "peak_mem_bytes": 32743424,
+          "first_load_peak_range": [
+            27172864,
+            27172864
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.697
+          },
+          "conv_us": [
+            75.0,
+            119.0,
+            112.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9dnd8g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv36mxr5/"
+        },
+        {
+          "v": 4,
+          "k": 4,
+          "m": 16,
+          "ffn1L_est_ms": 0.3075,
+          "m_route_est_ms": 0.028500000000000025,
+          "inference_ms": 0.336,
+          "peak_mem_bytes": 32317440,
+          "first_load_peak_range": [
+            27516928,
+            27516928
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.854
+          },
+          "conv_us": [
+            127.0,
+            152.0,
+            118.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv36n6z5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpe9dx3vg/"
+        },
+        {
+          "v": 8,
+          "k": 1,
+          "m": 8,
+          "ffn1L_est_ms": 0.275,
+          "m_route_est_ms": 0.056999999999999995,
+          "inference_ms": 0.332,
+          "peak_mem_bytes": 32407552,
+          "first_load_peak_range": [
+            27488256,
+            27488256
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.785
+          },
+          "conv_us": [
+            76.0,
+            123.0,
+            115.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3034g/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze3ykxg/"
+        },
+        {
+          "v": 8,
+          "k": 2,
+          "m": 16,
+          "ffn1L_est_ms": 0.3075,
+          "m_route_est_ms": 0.024500000000000022,
+          "inference_ms": 0.332,
+          "peak_mem_bytes": 32415744,
+          "first_load_peak_range": [
+            27435008,
+            27435008
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 0.89
+          },
+          "conv_us": [
+            128.0,
+            126.0,
+            106.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woere4p/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/j5woeznmp/"
+        },
+        {
+          "v": 8,
+          "k": 4,
+          "m": 32,
+          "ffn1L_est_ms": 0.276,
+          "m_route_est_ms": 0.10999999999999999,
+          "inference_ms": 0.386,
+          "peak_mem_bytes": 32460800,
+          "first_load_peak_range": [
+            27541504,
+            27541504
+          ],
+          "compute_unit_ops": {
+            "NPU": 47
+          },
+          "compute_unit_ms": {
+            "NPU": 1.273
+          },
+          "conv_us": [
+            197.0,
+            199.0,
+            97.0
+          ],
+          "non_npu_ops": [],
+          "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jp104m4n5/",
+          "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jg9vl2e85/"
+        }
+      ]
+    }
+  },
+  "exp_a_params": 69206016,
+  "exp_a_model_id": "mq3ezywll"
+}
