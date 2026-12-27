@@ -72,7 +72,23 @@ All models evaluated on identical deterministic prompts (`seed=2026`): `Loom-YAM
 | `JugnuLM-110M-R2plus` *(YaRN ×4)* | `17.3 KiB/tok` *(8.6×)* | 25B *(21×)* | **100 / 100** | `4,673` | 56.7 / 20.0 | 0.989 (22%) | 1.250 (34%) |
 | `Supra-50M-Base` *(YaRN ×8)* | `~12 KiB/tok` *(6×)* | 20B *(17×)* | 100 / 20.0 | `4,936` | 26.7 / 10.0 | 1.246 (6%) | 1.501 (5%) |
 
-### 2. Causal Value-Embedding Attribution (`v3` No-VE vs. `v4` VE Knockout)
+### 2. Paired `post_loop` vs. `control_pre_attn` A/B Ablation (`4,600` Steps = `1.206B` Tokens)
+
+FLOPs- and parameter-matched (`59.78M` params, identical init & `ablation_8k_k3` config) comparison of **Pure Post-Loop Global MQA** (`kv_write_after_exec_blocks=(6,6,6,6), kv_write_point="post_block"`) vs. **First-Use Pre-Attn Global MQA** (`(0,1,2,6), "pre_attn"`) evaluated on the fixed held-out 8K validation split (`262,144` tokens; full logs & Orbax checkpoints in [`YichengXia/loom-yam-v4-tpu-v6e`](https://huggingface.co/YichengXia/loom-yam-v4-tpu-v6e)):
+
+| Step | Tokens | `post_loop` Val Loss | `control_pre_attn` Val Loss | Δ (`Post − Ctrl`) | Segment |
+| ---: | ---: | ---: | ---: | ---: | :--- |
+| `500` | `131.1M` | **`2.82745`** | `2.84501` | **`-17.56` mnats** | Identical stream (TPU v6e-1) |
+| `1,000` | `262.1M` | **`2.54728`** | `2.55375` | **`-6.47` mnats** | Identical stream (TPU v6e-1) |
+| `2,000` | `524.3M` | **`2.40035`** | `2.40627` | **`-5.92` mnats** | Identical stream (TPU v6e-1) |
+| **`3,000`** | **`786.4M`** | **`2.32707`** | `2.33524` | **`-8.17` mnats** | **Strictly identical stream (`12/12` wins)** |
+| `4,000` | `1,048.6M` | **`2.29042`** | `2.29635` | `-5.93` mnats | Post-resume tail\* |
+| `4,500` | `1,179.6M` | **`2.22977`** | `2.24113` | `-11.36` mnats | WSD cooldown\* |
+| **`4,600`** | **`1,205.9M`** | **`2.22101`** | `2.23296` | **`-11.95` mnats** | **Final (`19/19` wins; PPL `9.217` vs `9.327`)** |
+
+> \* `post_loop` also ran `+1.16%` faster on TPU v6e-1 (`38,409` vs `37,970 tok/s`) by eliminating mid-block KV tap buffers. Note that `control_pre_attn` resumed after step `3,000`/`3,100` (with a live HF stream reset), whereas steps `1–3,000` (`786.4M` tokens) are 100% identical-stream and already show `12/12` wins (`-8.17` mnats at step `3,000`).
+
+### 3. Causal Value-Embedding Attribution (`v3` No-VE vs. `v4` VE Knockout)
 
 To isolate how much of `Loom-YAM-v4`'s verbatim copy advantage comes from the base chunkwise-recurrent Loom architecture vs. v4's Per-Layer Gated Value Embeddings ([`scripts/eval_v3_and_ve_ablation.py`](scripts/eval_v3_and_ve_ablation.py)):
 
@@ -83,7 +99,7 @@ To isolate how much of `Loom-YAM-v4`'s verbatim copy advantage comes from the ba
 | **`Loom-YAM-v4-60M` (`VE_ALL_OFF`)** | 0.379 (23%) | 0.390 (33%) | 0.500 (24%) | **100.0%** | Copy degrades `38×` while NIAH stays `100%` — NIAH uses base NoPE+YaRN attention |
 | `Chunkwise-Recurrent-76M` *(v3, trained w/o VE, 164M tok)* | 0.108 (70%) | 0.175 (65%) | 0.294 (48%) | **100.0%** | Base Loom-YAM alone already beats 2T `SmolLM2-135M` (`0.443 / 27%`) on Copy-1024; Trunk VE multiplies it `22.6×` further |
 
-### 3. General LM Benchmarks (`lm-evaluation-harness` + Post-Cutoff Fresh arXiv BPB)
+### 4. General LM Benchmarks (`lm-evaluation-harness` + Post-Cutoff Fresh arXiv BPB)
 
 ![General LM Token Efficiency](release/loom_yam_v4/assets/token_efficiency_general.png)
 
@@ -96,7 +112,7 @@ To isolate how much of `Loom-YAM-v4`'s verbatim copy advantage comes from the ba
 | `Supra-50M-Base` | 52M | 20B | 1.2929 | 31.80 | 62.24 | 46.09 | 25.00 | 51.38 | 25.93 | 68.10 | 76.50 | 48.38 |
 | **`Loom-YAM-v4-60M`** | **60M (E51M / A86M)** | **1.2B** | **1.2911** | 29.65 | 58.43 | 38.64 | 22.44 | 50.83 | **34.68** | **72.80** | 76.06 | **47.94** |
 
-### 4. Standalone PyTorch Runtime Verification & Numerical Parity
+### 5. Standalone PyTorch Runtime Verification & Numerical Parity
 
 - **JAX ↔ PyTorch FP32 Prefill Parity** (`T=512`, crossing `W=256`): `max_abs = 2.86e-5` (`mean_abs = 2.45e-6`)
 - **JAX ↔ PyTorch YaRN + `mscale` Parity** (`s=2.0 → 4096`): `max_abs = 3.24e-5`
