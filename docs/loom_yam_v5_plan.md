@@ -56,6 +56,14 @@ Bridges 1-pass chunkwise pretraining efficiency with *Block Recurrent Full-Bandw
 * **Total Training Compute Overhead:** `0.92 × 1.0 + 0.08 × 2.0 = 1.08×` FLOPs (**+8% total compute** vs. +30–50% for full-sequence multi-pass FBT/Block FBT), while retaining exact 1-pass cross-macro-chunk recurrence and unlocking `1.6–2.9×` speculative decode speedup with Soft-MTP / EAGLE-3 drafters.
 * **Hardware Selection Rule:** Pick the smallest `W_base` that stays near peak training + prefill/decode kernel efficiency (e.g., on TPU SplashAttention `W >= 128` aligns to `128×128` MXU tiles; on CUDA H100/B200 with `FlexAttention`/Triton, `W = 128` or `64` may already saturate Tensor Cores with a `2×–4×` smaller L2 working set).
 
+### 1.4 Per-Branch Smooth SwiGLU Softcap (Inherited from v3/v4, `SiTU-GLU` Generalization)
+Explicitly carries forward v3/v4's **per-branch pre-multiply softcap** (`ffn_act_cap = 8.0`) on every SwiGLU FFN layer (and supports asymmetric `(β_gate, β_up)` bounds as in Kimi K3's **SiTU-GLU**):
+
+$$h(g, u) = \operatorname{SiLU}\!\Big(\beta_1 \tanh\!\big(\tfrac{g}{\beta_1}\big)\Big) \cdot \Big(\beta_2 \tanh\!\big(\tfrac{u}{\beta_2}\big)\Big), \qquad \text{default } \beta_1 = \beta_2 = 8.0 \ (\text{bound } 64)$$
+
+* **Why pre-multiply per-branch:** Bounding both `g` and `u` *before* multiplication prevents outlier spikes and FP16/BF16/FP8/MXFP8/W4A8 intermediate overflow while remaining locally identical to standard SwiGLU near `0`.
+* **Optional Asymmetric Tuning:** Can tighten to asymmetric **SiTU-GLU** ratios (e.g., `β₁ = 4, β₂ = 7` or Kimi K3's `4 / 25`, using $\sigma(g)$ directly) as a zero-overhead drop-in hyperparameter if low-bit activation quantization (`MXFP8` / `W4A8`) benefits from a tighter gate ceiling.
+
 ---
 
 ## 2. Grant-Gated Architecture Ablations (Deliberately Unlocked Until Credits Arrive)
