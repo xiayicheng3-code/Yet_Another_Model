@@ -1654,6 +1654,12 @@ def collect_upcycle_write_norms(model: MimoLoomLM) -> tuple[list[float], list[fl
   return new_norms, base_norms
 
 
+def wsd_decay_start_step(max_steps: int, warmup_steps: int, wsd_decay_frac: float = 0.25) -> int:
+  """Return the exact step index where WSD cosine decay begins (0-indexed; last stable step is 1-indexed == return value)."""
+  decay_steps = max(1, int(round(max_steps * float(wsd_decay_frac))))
+  return max(warmup_steps, max_steps - decay_steps)
+
+
 def get_lr(
     step: int,
     max_steps: int,
@@ -1668,8 +1674,7 @@ def get_lr(
   if max_steps <= warmup_steps:
     return base_lr
   if schedule == "wsd":
-    decay_steps = max(1, int(round(max_steps * float(wsd_decay_frac))))
-    decay_start = max(warmup_steps, max_steps - decay_steps)
+    decay_start = wsd_decay_start_step(max_steps, warmup_steps, wsd_decay_frac)
     if step < decay_start:
       return base_lr
     progress = min(1.0, float(step - decay_start) / float(max(1, max_steps - decay_start)))
@@ -2150,6 +2155,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
   last_train_loss = float("nan")
   step = start_step
   last_eval_step = start_step
+  pre_decay_step = (
+      wsd_decay_start_step(args.max_steps, args.warmup_steps, args.wsd_decay_frac)
+      if args.lr_schedule == "wsd"
+      else -1
+  )
 
   run_model.train()
   try:
@@ -2285,6 +2295,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             )
         if is_ddp:
           dist.barrier()
+
+      if is_main and pre_decay_step > 0 and step == pre_decay_step:
+        pre_decay_path = out_dir / "pre_decay.pt"
+        save_checkpoint(pre_decay_path, model, optimizer, scaler, cfg, step, tokens_seen, elapsed_s)
+        print(f"  [ckpt] Saved WSD pre-decay checkpoint -> {pre_decay_path.name} @ step={step:,d} (tok={tokens_seen/1e6:.2f}M)", flush=True)
 
       if is_main and args.ckpt_every > 0 and step % args.ckpt_every == 0:
         save_checkpoint(ckpt_path, model, optimizer, scaler, cfg, step, tokens_seen, elapsed_s)

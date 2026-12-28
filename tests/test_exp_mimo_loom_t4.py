@@ -339,3 +339,22 @@ def test_wsd_lr_schedule_and_k3_continuation(tmp_path: Path) -> None:
     l2, _, _ = m_dst(x, None)
   assert (l1 - l2).abs().max().item() == 0.0
 
+  # 3. Verify WSD run automatically saves BOTH pre_decay.pt (at exact decay_start step) AND latest.pt
+  wsd_out = tmp_path / "wsd_run"
+  exp.run_training(exp.parse_args([
+      "--mode", "mimo_k2",
+      "--synthetic", "--tiny",
+      "--device", "cpu", "--no-fp16", "--no-compile",
+      "--batch-size", "2", "--grad-accum", "1",
+      "--lr-schedule", "wsd", "--warmup-steps", "1", "--wsd-decay-frac", "0.25",
+      "--max-steps", "4", "--eval-every", "4", "--ckpt-every", "4",
+      "--out-dir", str(wsd_out),
+  ]))
+  pre_decay_ckpt = wsd_out / "pre_decay.pt"
+  final_ckpt = wsd_out / "latest.pt"
+  assert pre_decay_ckpt.exists() and final_ckpt.exists()
+  ck_pre = torch.load(pre_decay_ckpt, map_location="cpu", weights_only=False)
+  ck_fin = torch.load(final_ckpt, map_location="cpu", weights_only=False)
+  assert ck_pre["step"] == exp.wsd_decay_start_step(4, 1, 0.25) == 3
+  assert ck_fin["step"] == 4
+
