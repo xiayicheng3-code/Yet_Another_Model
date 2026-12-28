@@ -1,0 +1,75 @@
+{
+  "architecture": "LFM2.5-270M (10 ShortConv L_cache=3 + 6 GQA 16:8 @ ctx=512, d=1024)",
+  "ddl_spec": "M [12x256], Per-256 RMSNorm, Slot-0 routing (no pooling), Post-RMSNorm before Higher-Rank DDL write, 4 slots in/out per FFN branch",
+  "layers_profiled": 8,
+  "scale_to_16L": 2.0,
+  "devices": [
+    "Samsung Galaxy S26 Ultra"
+  ],
+  "variants": [
+    "vanilla",
+    "ddl_k2"
+  ],
+  "vs": [
+    1
+  ],
+  "precisions": [
+    "w4a8"
+  ],
+  "params_8L": {
+    "vanilla": 101219328,
+    "ddl_k2": 100255072
+  },
+  "uploaded_model_ids": {
+    "vanilla": "mmdy1z49o",
+    "ddl_k2": "mqkkr71gw"
+  },
+  "runs": {
+    "Samsung Galaxy S26 Ultra": {
+      "w4a8": {
+        "vanilla": {
+          "V1": {
+            "inference_ms_8L": 0.881,
+            "inference_ms_16L_est": 1.762,
+            "peak_mem_bytes": 154054656,
+            "first_load_peak_range": [
+              60252160,
+              69681808
+            ],
+            "compute_unit_ops": {
+              "NPU": 327
+            },
+            "compute_unit_ms": {
+              "NPU": 3.571
+            },
+            "non_npu_ops": [],
+            "profile_url": "https://workbench.aihub.qualcomm.com/jobs/jgze2dx4g/",
+            "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jpv3qk1z5/",
+            "eff_gbps": 57.45
+          }
+        },
+        "ddl_k2": {
+          "V1": {
+            "inference_ms_8L": 0.921,
+            "inference_ms_16L_est": 1.842,
+            "peak_mem_bytes": 154361856,
+            "first_load_peak_range": [
+              60329984,
+              69733824
+            ],
+            "compute_unit_ops": {
+              "NPU": 980
+            },
+            "compute_unit_ms": {
+              "NPU": 3.951
+            },
+            "non_npu_ops": [],
+            "profile_url": "https://workbench.aihub.qualcomm.com/jobs/j5wow6d4p/",
+            "compile_url": "https://workbench.aihub.qualcomm.com/jobs/jgjxdn01p/",
+            "eff_gbps": 54.43
+          }
+        }
+      }
+    }
+  }
+}

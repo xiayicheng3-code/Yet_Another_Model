@@ -306,3 +306,36 @@ def test_upcycle_95pct_manifold_bit_exact_and_grads(tmp_path: Path, src_mode: st
   summ = exp.run_training(args_up)
   assert summ["final_step"] == 4
   assert summ["last_upcycle_w_new_norm_mean"] is not None and summ["last_upcycle_w_new_norm_mean"] > 0.0
+
+
+def test_wsd_lr_schedule_and_k3_continuation(tmp_path: Path) -> None:
+  from dataclasses import asdict
+
+  # 1. Verify WSD warmup -> constant plateau -> cosine decay
+  lr_w0 = exp.get_lr(0, max_steps=1000, warmup_steps=100, base_lr=3e-4, min_lr_ratio=0.1, schedule="wsd", wsd_decay_frac=0.25)
+  lr_s1 = exp.get_lr(100, max_steps=1000, warmup_steps=100, base_lr=3e-4, min_lr_ratio=0.1, schedule="wsd", wsd_decay_frac=0.25)
+  lr_s2 = exp.get_lr(749, max_steps=1000, warmup_steps=100, base_lr=3e-4, min_lr_ratio=0.1, schedule="wsd", wsd_decay_frac=0.25)
+  lr_mid = exp.get_lr(875, max_steps=1000, warmup_steps=100, base_lr=3e-4, min_lr_ratio=0.1, schedule="wsd", wsd_decay_frac=0.25)
+  lr_end = exp.get_lr(1000, max_steps=1000, warmup_steps=100, base_lr=3e-4, min_lr_ratio=0.1, schedule="wsd", wsd_decay_frac=0.25)
+  assert abs(lr_w0 - 3e-6) < 1e-9
+  assert abs(lr_s1 - 3e-4) < 1e-9 and abs(lr_s2 - 3e-4) < 1e-9
+  assert abs(lr_mid - 1.65e-4) < 1e-6
+  assert abs(lr_end - 3e-5) < 1e-9
+
+  # 2. Verify K=3 -> K=3 continuation preserves mimo_base_k=2 and exact weights
+  cfg = exp.make_aligned_config("mimo_k3", d_model=192, n_layers=2, vocab_size=256, seq_len=32, d_slot=48, d_rope=16, baseline_d_ff=256)
+  cfg.mimo_base_k = 2
+  m_src = exp.MimoLoomLM(cfg)
+  ckpt = tmp_path / "k3_src.pt"
+  torch.save({"cfg": asdict(cfg), "step": 3052, "tokens_seen": 200_000_000, "model": m_src.state_dict()}, ckpt)
+  dst_cfg, dst_sd, meta = exp.upcycle_from_checkpoint(ckpt, "mimo_k3", seed=99)
+  assert dst_cfg.mimo_k == 3 and dst_cfg.mimo_base_k == 2
+  assert meta["src_k"] == 3 and meta["target_k"] == 3
+  m_dst = exp.MimoLoomLM(dst_cfg)
+  m_dst.load_state_dict(dst_sd, strict=True)
+  x = torch.randint(0, 256, (2, 16))
+  with torch.no_grad():
+    l1, _, _ = m_src(x, None)
+    l2, _, _ = m_dst(x, None)
+  assert (l1 - l2).abs().max().item() == 0.0
+

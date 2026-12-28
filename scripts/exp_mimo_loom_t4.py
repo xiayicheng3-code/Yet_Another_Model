@@ -1563,7 +1563,7 @@ def upcycle_from_checkpoint(
   dst_cfg_dict = dict(src_cfg_dict)
   dst_cfg_dict["mode"] = target_mode
   dst_cfg_dict["mimo_k"] = target_k
-  dst_cfg_dict["mimo_base_k"] = src_k if target_k > src_k else 0
+  dst_cfg_dict["mimo_base_k"] = src_k if target_k > src_k else int(src_cfg_dict.get("mimo_base_k", 0))
   dst_cfg_dict["fp16_m_bmm"] = fp16_m_bmm
   dst_cfg_dict["use_triton_m_ops"] = use_triton_m_ops
   dst_cfg = MimoLoomConfig(**dst_cfg_dict)
@@ -1654,11 +1654,27 @@ def collect_upcycle_write_norms(model: MimoLoomLM) -> tuple[list[float], list[fl
   return new_norms, base_norms
 
 
-def get_lr(step: int, max_steps: int, warmup_steps: int, base_lr: float, min_lr_ratio: float = 0.1) -> float:
+def get_lr(
+    step: int,
+    max_steps: int,
+    warmup_steps: int,
+    base_lr: float,
+    min_lr_ratio: float = 0.1,
+    schedule: str = "cosine",
+    wsd_decay_frac: float = 0.25,
+) -> float:
   if step < warmup_steps:
     return base_lr * float(step + 1) / float(max(1, warmup_steps))
   if max_steps <= warmup_steps:
     return base_lr
+  if schedule == "wsd":
+    decay_steps = max(1, int(round(max_steps * float(wsd_decay_frac))))
+    decay_start = max(warmup_steps, max_steps - decay_steps)
+    if step < decay_start:
+      return base_lr
+    progress = min(1.0, float(step - decay_start) / float(max(1, max_steps - decay_start)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
   progress = min(1.0, float(step - warmup_steps) / float(max(1, max_steps - warmup_steps)))
   cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
   return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
@@ -1794,6 +1810,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   p.add_argument("--max-hours", type=float, default=0.0, help="Graceful wall-clock stop in hours (0 = unlimited)")
   p.add_argument("--lr", type=float, default=1.0e-3)
   p.add_argument("--min-lr-ratio", type=float, default=0.1)
+  p.add_argument("--lr-schedule", choices=["cosine", "wsd"], default="cosine", help="LR schedule: cosine (default) or wsd (Warmup-Stable-Decay)")
+  p.add_argument("--wsd-decay-frac", type=float, default=0.25, help="Fraction of max_steps spent in final cosine decay for --lr-schedule wsd")
   p.add_argument("--warmup-steps", type=int, default=300)
   p.add_argument("--weight-decay", type=float, default=0.1)
   p.add_argument("--grad-clip", type=float, default=1.0)
@@ -2029,7 +2047,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     print(
         f"  Schedule   : batch={args.batch_size} x world={world_size} x accum={args.grad_accum} x seq={cfg.seq_len} = "
-        f"{tok_per_step:,d} tok/step | est={flops_per_tok/1e9:.4f} GFLOP/tok",
+        f"{tok_per_step:,d} tok/step | lr={args.lr:.2e} ({args.lr_schedule}"
+        + (f", decay={args.wsd_decay_frac:.2f}" if args.lr_schedule == "wsd" else "")
+        + f") | est={flops_per_tok/1e9:.4f} GFLOP/tok",
         flush=True,
     )
 
@@ -2134,7 +2154,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
   run_model.train()
   try:
     for step in range(start_step + 1, args.max_steps + 1):
-      lr = get_lr(step - 1, args.max_steps, args.warmup_steps, args.lr, args.min_lr_ratio)
+      lr = get_lr(
+          step - 1,
+          args.max_steps,
+          args.warmup_steps,
+          args.lr,
+          args.min_lr_ratio,
+          schedule=args.lr_schedule,
+          wsd_decay_frac=args.wsd_decay_frac,
+      )
       for pg in optimizer.param_groups:
         pg["lr"] = lr * float(pg.get("lr_mult", 1.0))
 
