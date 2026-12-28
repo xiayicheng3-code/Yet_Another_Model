@@ -7,8 +7,8 @@
 - **Other LR Schedules:** This dual-checkpoint rule applies **only to WSD**; for cosine, linear, or other learning-rate schedules, checkpoint strategy remains open to discussion per experiment.
 
 ## 2. Benchmarking & Compute Discipline
-- **Qualcomm AI Hub:** Default to a **single target device** (e.g., `Samsung Galaxy S26 Ultra`) and minimal targeted precisions rather than multi-device sweeps, to be respectful of shared device-farm queues. Always use **100% full-entropy incompressible weights** (never tiled/low-entropy blocks) and verify realistic DRAM bandwidth physics to avoid Hexagon HTP weight-compression or VTCM-caching artifacts.
-- **Kaggle Scheduling:** Submit at most **one GPU job at a time** sequentially, and never cancel, overwrite, or modify unrelated TPU jobs or TPU scripts.
+- **Qualcomm AI Hub:** Default to a **single target device** (e.g., `Samsung Galaxy S26 Ultra`) and minimal targeted precisions rather than multi-device sweeps, to be respectful of shared device-farm queues. Always use **100% full-entropy random weights** (never tiled/repeating blocks) and verify realistic DRAM bandwidth (`eff_gbps`) so results are not distorted by Hexagon HTP hardware weight compression or VTCM caching.
+- **Kaggle TPU Isolation:** Never cancel, overwrite, or modify unrelated TPU jobs or TPU scripts.
 
 ## 3. Public Documentation & Ethics
 - Never publish or cite unpublished third-party remarks or internal results in any `README.md`, documentation, or commit unless explicitly instructed by the user.
