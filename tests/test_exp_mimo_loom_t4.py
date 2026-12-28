@@ -357,4 +357,6 @@ def test_wsd_lr_schedule_and_k3_continuation(tmp_path: Path) -> None:
   ck_fin = torch.load(final_ckpt, map_location="cpu", weights_only=False)
   assert ck_pre["step"] == exp.wsd_decay_start_step(4, 1, 0.25) == 3
   assert ck_fin["step"] == 4
+  wsd_summ = json.loads((wsd_out / "summary.json").read_text())
+  assert wsd_summ["last_val_ppl"] is not None and wsd_summ["last_val_ppl"] > 1.0
 

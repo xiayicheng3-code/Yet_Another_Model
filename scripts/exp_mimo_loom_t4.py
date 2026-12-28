@@ -2126,9 +2126,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
   last_cos_layers: list[float] = []
   if start_step == 0 and is_main:
     v0, c0 = evaluate_model(model, val_batches, device, use_amp_fp16, record_cos=(cfg.mimo_k >= 2))
+    v0_ppl = math.exp(min(v0, 20.0))
     last_val_loss, last_cos_layers = v0, c0
     c_str = f" | cos_u={float(np.mean(c0)):.4f}" if c0 else ""
-    print(f"  [eval @ step      0 | tok        0] val_loss={v0:.4f}{c_str}", flush=True)
+    print(f"  [eval @ step      0 | tok        0] val_loss={v0:.4f} | val_ppl={v0_ppl:.2f}{c_str}", flush=True)
     with open(metrics_path, "a", encoding="utf-8") as fp:
       fp.write(
           json.dumps(
@@ -2139,6 +2140,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                   "tokens_seen": 0,
                   "wall_clock_s": round(prior_elapsed_s, 2),
                   "val_loss": round(v0, 5),
+                  "val_ppl": round(v0_ppl, 4),
                   "mimo_cos_mean": round(float(np.mean(c0)), 5) if c0 else None,
                   "mimo_cos_per_layer": [round(x, 4) for x in c0] if c0 else None,
               }
@@ -2260,6 +2262,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
           val_loss, cos_layers = evaluate_model(
               model, val_batches, device, use_amp_fp16, record_cos=(cfg.mimo_k >= 2)
           )
+          val_ppl = math.exp(min(val_loss, 20.0))
           last_val_loss, last_cos_layers = val_loss, cos_layers
           last_eval_step = step
           cos_mean = float(np.mean(cos_layers)) if cos_layers else None
@@ -2272,7 +2275,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
           )
           print(
               f"  [eval @ step {step:6d} | tok {tokens_seen/1e6:7.2f}M | t={elapsed_s/60:5.1f}m] "
-              f"val_loss={val_loss:.4f}{cos_str}{wn_str}",
+              f"val_loss={val_loss:.4f} | val_ppl={val_ppl:.2f}{cos_str}{wn_str}",
               flush=True,
           )
           with open(metrics_path, "a", encoding="utf-8") as fp:
@@ -2285,6 +2288,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         "tokens_seen": tokens_seen,
                         "wall_clock_s": round(elapsed_s, 2),
                         "val_loss": round(val_loss, 5),
+                        "val_ppl": round(val_ppl, 4),
                         "mimo_cos_mean": round(cos_mean, 5) if cos_mean is not None else None,
                         "mimo_cos_per_layer": [round(x, 4) for x in cos_layers] if cos_layers else None,
                         "upcycle_w_new_norms": [round(x, 4) for x in w_new_norms] if w_new_norms else None,
@@ -2326,12 +2330,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         val_loss, cos_layers = evaluate_model(
             model, val_batches, device, use_amp_fp16, record_cos=(cfg.mimo_k >= 2)
         )
+        val_ppl = math.exp(min(val_loss, 20.0))
         last_val_loss, last_cos_layers = val_loss, cos_layers
         cos_mean = float(np.mean(cos_layers)) if cos_layers else None
         cos_str = f" | cos_u={cos_mean:.4f}" if cos_mean is not None else ""
         print(
             f"  [final eval @ step {step:6d} | tok {tokens_seen/1e6:7.2f}M | t={final_elapsed/60:5.1f}m] "
-            f"val_loss={val_loss:.4f}{cos_str}",
+            f"val_loss={val_loss:.4f} | val_ppl={val_ppl:.2f}{cos_str}",
             flush=True,
         )
         with open(metrics_path, "a", encoding="utf-8") as fp:
@@ -2344,6 +2349,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                       "tokens_seen": tokens_seen,
                       "wall_clock_s": round(final_elapsed, 2),
                       "val_loss": round(val_loss, 5),
+                      "val_ppl": round(val_ppl, 4),
                       "mimo_cos_mean": round(cos_mean, 5) if cos_mean is not None else None,
                       "mimo_cos_per_layer": [round(x, 4) for x in cos_layers] if cos_layers else None,
                   }
@@ -2369,6 +2375,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
           "wall_clock_s": round(final_elapsed, 2),
           "last_train_loss": round(last_train_loss, 5),
           "last_val_loss": round(last_val_loss, 5),
+          "last_val_ppl": round(math.exp(min(last_val_loss, 20.0)), 4) if math.isfinite(last_val_loss) else None,
           "last_mimo_cos_mean": round(float(np.mean(last_cos_layers)), 5) if last_cos_layers else None,
           "last_upcycle_w_new_norm_mean": round(float(np.mean(w_new_fin)), 5) if w_new_fin else None,
           "last_upcycle_w_base_norm_mean": round(float(np.mean(w_base_fin)), 5) if w_base_fin else None,
