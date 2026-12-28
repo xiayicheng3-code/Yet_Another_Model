@@ -64,6 +64,13 @@ $$h(g, u) = \operatorname{SiLU}\!\Big(\beta_1 \tanh\!\big(\tfrac{g}{\beta_1}\big
 * **Why pre-multiply per-branch:** Bounding both `g` and `u` *before* multiplication prevents outlier spikes and FP16/BF16/FP8/MXFP8/W4A8 intermediate overflow while remaining locally identical to standard SwiGLU near `0`.
 * **Optional Asymmetric Tuning:** Can tighten to asymmetric **SiTU-GLU** ratios (e.g., `β₁ = 4, β₂ = 7` or Kimi K3's `4 / 25`, using $\sigma(g)$ directly) as a zero-overhead drop-in hyperparameter if low-bit activation quantization (`MXFP8` / `W4A8`) benefits from a tighter gate ceiling.
 
+### 1.5 Zero-Centered RMSNorm & SSMax (Scalable-Softmax) for Global Attention
+Two near-zero-cost stability and length-extrapolation upgrades carried into every v5 run:
+
+* **Zero-Centered RMSNorm (`1 + w`, `w_init = 0`):** Parameterizes all learned RMSNorm gains (Per-128 `M` norms, QK-Norm, FFN `in_norm`, and post-branch scales) as $(1 + w) \odot \operatorname{RMSNorm}(x)$ with $w$ initialized to $0$. This lets standard AdamW weight decay pull gains gently toward identity `1.0` instead of shrinking toward `0.0`, preventing norm-gain drift and outlier blow-up across `K = 4` loops and improving FP8/INT8 quantization.
+* **SSMax (Scalable-Softmax, `arXiv:2501.19399`) on Global Attention:** Scales attention logits by $s_h \log(n_t)$ (with a learnable per-head scalar $s_h$ and causal attended length $n_t = t + 1$) to eliminate attention fading on long contexts (`4K → 32K+`), directly complementing v5's global NoPE / YaRN extrapolation in the YOCO Coda and global cross-chunk KV streams.
+  * **Zero-Kernel-Change Implementation:** Pre-multiply queries by $s_h \log(t + 1)$ (clamped at $t \ge 1$) before SDPA — 100% drop-in compatible with TPU SplashAttention, cuDNN SDPA, FlashAttention-2/3, and `FlexAttention` with no custom softmax kernel needed.
+
 ---
 
 ## 2. Grant-Gated Architecture Ablations (Deliberately Unlocked Until Credits Arrive)
@@ -154,4 +161,5 @@ Designed for a clean, single-shot **Modal for Builders** (`$1,000–$5,000` cred
 * **SWGDN:** Yuchen Song, Bufan Xue, Yangbin Chen, *"Improving Gated Delta Networks with Sliding-Window Attention"*, [arXiv:2611.33257](https://arxiv.org/abs/2611.33257)
 * **Deep Delta Learning (DDL):** Yifan Zhang, Yifeng Liu, Mengdi Wang, Quanquan Gu, *"Deep Delta Learning"*, [arXiv:2601.00417](https://arxiv.org/abs/2601.00417) *(depth-wise delta-rule residual updates on expanded matrix state `X_l ∈ R^{d × d_v}` via Compress–Process–Rewrite)*
 * **Gated and Higher-Rank Delta Learning (GDL / DDL-2 / GDL-2):** Steve Ta, Yifan Zhang, Shuzhen Li, Jianyi Zhang, Hossein Valavi, *"Gated and Higher-Rank Delta Learning"*, [arXiv:2612.38228](https://arxiv.org/abs/2612.38228) *(weighted-ridge carry gate `γ_l = 1 - η_l λ_l` + rank-`≤r` Gram-corrected depth updates over recent key–value windows)*
+* **Scalable-Softmax (SSMax):** Ken M. Nakanishi, *"Scalable-Softmax Is Superior for Attention"*, [arXiv:2501.19399](https://arxiv.org/abs/2501.19399)
 * **Tokenizer Myths:** Rylan Schaeffer, Sanmi Koyejo, *"Tokenizer Myths and Where To Find Them"*, [arXiv:2611.04215](https://arxiv.org/abs/2611.04215)
